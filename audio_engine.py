@@ -171,6 +171,11 @@ class PcAudioEngine:
     INPUT_SAMPLE_RATE = 16000
     OUTPUT_SAMPLE_RATE = 24000
     MIC_BLOCK_MS = 60
+    # Half-duplex echo guard (Run 15): after Rose's voice stops playing
+    # on the local speakers, hold the PC mic for this long — the tail
+    # of her last chunk is still in the room and would otherwise be
+    # fed back into Gemini as if the user said it.
+    ECHO_GUARD_TAIL_S = 0.30
 
     def __init__(
         self,
@@ -201,6 +206,18 @@ class PcAudioEngine:
         self._last_speaker_ts = 0.0
         self._last_mic_rms = 0.0
         self._last_amp_emit = 0.0
+
+    def _speaker_active(self) -> bool:
+        """True while Rose's voice is playing on the local speakers, or
+        finished so recently its tail is still in the room.
+
+        Only meaningful while the output stream runs; in output-only
+        sessions there is no mic callback to gate, and with the
+        speakers idle the mic flows freely.
+        """
+        with self._out_lock:
+            queued = self._out_total_samples > 0
+        return queued or (time.monotonic() - self._last_speaker_ts) < self.ECHO_GUARD_TAIL_S
 
     def set_muted(self, muted: bool) -> None:
         self._muted = muted
@@ -371,6 +388,22 @@ class PcAudioEngine:
         if self._muted:
             self._last_mic_rms = 0.0
             if now - self._last_amp_emit >= 0.065:
+                self._last_amp_emit = now
+                self.on_amplitude(0.0, self._last_speaker_rms)
+            return
+
+        if self._speaker_active():
+            # Half-duplex echo guard (Run 15): Rose's voice is on the
+            # local speakers right now, so the PC mic would hear her,
+            # not the user — drop the chunk instead of feeding Gemini
+            # its own voice back. The mic meter reads 0 while gated
+            # (that sound is Rose, not the user). No AEC exists in the
+            # sounddevice path, so this gate — not cancellation — is
+            # what keeps the loop from forming. Barge-in while she
+            # speaks is the trade-off: the user waits, or stops the
+            # session from the dashboard.
+            self._last_mic_rms = 0.0
+            if now - self._last_amp_emit >= 0.055:
                 self._last_amp_emit = now
                 self.on_amplitude(0.0, self._last_speaker_rms)
             return

@@ -256,6 +256,17 @@ export function SettingsPanel({
           Play Rose&apos;s voice on PC speakers (dashboard stays silent while speakers are active)
         </label>
 
+        <label className="toggle-row">
+          <input
+            type="checkbox"
+            checked={draft.local_mic_input ?? false}
+            onChange={(e) =>
+              setDraft({ ...draft, local_mic_input: e.target.checked })
+            }
+          />
+          Use PC microphone for live sessions (no browser tab needed to talk; her voice plays on PC speakers, and she can&apos;t hear you while she&apos;s speaking)
+        </label>
+
         <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 4 }}>
           <div className="form-group" style={{ marginBottom: 4 }}>
             <label className="form-label">Real Google Chrome Profile (agent-browser)</label>

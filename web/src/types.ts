@@ -43,6 +43,7 @@ export interface PcSettings {
   wake_word_multi_align: boolean;
   mic_noise_gate: number;
   local_speaker_playback: boolean;
+  local_mic_input: boolean;
 }
 
 export interface ChromeProfileInfo {
@@ -228,6 +229,7 @@ export interface SnapshotPayload {
   wsPort: number;
   settings: PcSettings;
   localSpeakerActive?: boolean;
+  localMicActive?: boolean;
   envSources?: EnvSources;
   availableVoices: string[];
   languageModes: string[];

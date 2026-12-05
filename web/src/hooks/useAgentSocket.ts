@@ -45,6 +45,7 @@ const DEFAULT_SETTINGS: PcSettings = {
   wake_word_multi_align: true,
   mic_noise_gate: 0.0,
   local_speaker_playback: true,
+  local_mic_input: false,
 };
 
 const DEFAULT_TELEMETRY: TelemetryData = {
@@ -72,6 +73,10 @@ export function useAgentSocket() {
   // the WS server is loopback-only, so the browser is always on this
   // PC and playing both would double the voice.
   const [localSpeakerActive, setLocalSpeakerActive] = useState(false);
+  // True while the PC mic feeds Gemini (Run 15). The dashboard then
+  // sends no browser-mic PCM (exactly one live input) and takes its
+  // mic meter from the backend engine.
+  const [localMicActive, setLocalMicActive] = useState(false);
 
   const [settings, setSettings] = useState<PcSettings>(DEFAULT_SETTINGS);
   const [envSources, setEnvSources] = useState<EnvSources>({
@@ -137,6 +142,7 @@ export function useAgentSocket() {
   const settingsRef = useRef<PcSettings>(DEFAULT_SETTINGS);
   const mutedRef = useRef(false);
   const localSpeakerActiveRef = useRef(false);
+  const localMicActiveRef = useRef(false);
   const toastSeq = useRef(0);
 
   const pushToast = useCallback((level: ToastItem["level"], message: string) => {
@@ -157,6 +163,7 @@ export function useAgentSocket() {
     setSettings(snap.settings);
     settingsRef.current = snap.settings;
     if (typeof snap.localSpeakerActive === "boolean") setLocalSpeakerActive(snap.localSpeakerActive);
+    if (typeof snap.localMicActive === "boolean") setLocalMicActive(snap.localMicActive);
     if (snap.envSources) setEnvSources(snap.envSources);
     setAvailableVoices(snap.availableVoices);
     setLanguageModes(snap.languageModes);
@@ -231,6 +238,12 @@ export function useAgentSocket() {
         deviceId: settingsRef.current.input_device,
         muted: mutedRef.current,
         onMicPcm: (buf) => {
+          // PC-mic mode: the backend engine owns the mic — a tab
+          // whose browser mic was already running (e.g. wake
+          // listening) must not send PCM the backend will ignore.
+          // The backend gate is the backstop; this just saves the
+          // round-trip.
+          if (localMicActiveRef.current) return;
           const ws = wsRef.current;
           if (ws && ws.readyState === WebSocket.OPEN) {
             ws.send(buf);
@@ -252,7 +265,13 @@ export function useAgentSocket() {
 
   const startLiveSession = useCallback(async () => {
     if (!clientId.current) throw new Error("Wait for the dashboard to connect.");
-    if (!(await ensureBrowserAudioStarted())) return;
+    // PC-mic mode: the backend engine owns the mic — opening the
+    // browser mic too would feed Gemini two interleaved inputs.
+    // (If the PC mic then fails to open, the backend falls back to
+    // browser mode and the auto-start effect below opens it.)
+    if (!settingsRef.current.local_mic_input) {
+      if (!(await ensureBrowserAudioStarted())) return;
+    }
     if (settingsRef.current.wake_word_enabled) {
       setWakeArmed(true);
     }
@@ -314,6 +333,10 @@ export function useAgentSocket() {
   }, [localSpeakerActive]);
 
   useEffect(() => {
+    localMicActiveRef.current = localMicActive;
+  }, [localMicActive]);
+
+  useEffect(() => {
     const activeVoice = ownsAudio && (liveConnected || state === "connecting");
     const passiveWake =
       wakeArmed &&
@@ -322,6 +345,15 @@ export function useAgentSocket() {
       wsConnected &&
       (state === "idle" || state === "error");
     if (!activeVoice && !passiveWake) {
+      if (audioRef.current.isRunning) {
+        audioRef.current.stop();
+        setActiveInput("");
+      }
+    } else if (activeVoice && localMicActive) {
+      // PC mic owns the session input — stop the browser mic (it may
+      // have started for wake listening) so it neither sends PCM the
+      // backend ignores nor overwrites the Active Input label. Wake
+      // listening restarts it when the session ends, via passiveWake.
       if (audioRef.current.isRunning) {
         audioRef.current.stop();
         setActiveInput("");
@@ -337,6 +369,7 @@ export function useAgentSocket() {
     settings.wake_word_enabled,
     wakeAvailable,
     wsConnected,
+    localMicActive,
     ensureBrowserAudioStarted,
   ]);
 
@@ -416,6 +449,9 @@ export function useAgentSocket() {
               if (typeof msg.localSpeakerActive === "boolean") {
                 setLocalSpeakerActive(msg.localSpeakerActive);
               }
+              if (typeof msg.localMicActive === "boolean") {
+                setLocalMicActive(msg.localMicActive);
+              }
               break;
             case "audio_flush":
               audioRef.current.flushPlayback();
@@ -438,6 +474,12 @@ export function useAgentSocket() {
               break;
             case "amplitude":
               if (!audioRef.current.isRunning) {
+                setMicAmp(Number(msg.mic || 0));
+                setSpeakerAmp(Number(msg.speaker || 0));
+              } else if (localMicActiveRef.current) {
+                // PC mic owns input — the browser mic meter would lie
+                // (its PCM is ignored), so both meters come from the
+                // backend engine instead.
                 setMicAmp(Number(msg.mic || 0));
                 setSpeakerAmp(Number(msg.speaker || 0));
               } else if (localSpeakerActiveRef.current) {

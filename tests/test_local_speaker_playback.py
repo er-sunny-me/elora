@@ -287,6 +287,17 @@ class TestAppLocalSpeakerWiring(unittest.TestCase):
         _FAKE["input_streams"].clear()
         _FAKE["output_streams"].clear()
         _FAKE["output_start_raises"] = False
+        # Never touch the real Gemini API or the real .env key:
+        # save_settings() re-applies env overrides, which would put
+        # the REAL api key back into the test settings — a session
+        # thread that then runs the real run_session connects to
+        # Google for real (Run 15 diagnosis: that thread's on_setup
+        # screenshot imports mss -> ldconfig Popen, which a later
+        # test's global Popen mock records and its assert trips on).
+        self._env_patch = patch("gemini_live.get_env_overrides", return_value={})
+        self._env_patch.start()
+        self._app_env_patch = patch("app.get_env_overrides", return_value={})
+        self._app_env_patch.start()
         from app import RosePcBackend
 
         self.backend = RosePcBackend(http_port=18773, ws_port=18774)
@@ -326,12 +337,23 @@ class TestAppLocalSpeakerWiring(unittest.TestCase):
         self._bytes_patch.start()
 
     def tearDown(self):
-        self._bytes_patch.stop()
-        self._run_patch.stop()
+        # Join the session thread BEFORE stopping the run_session
+        # patch: the thread looks run_session up when it first runs,
+        # and if it runs after the patch is gone it starts a REAL
+        # Gemini session in a lingering thread (see the setUp note).
+        # Joining here forces the lookup under the patch; the noop
+        # exits at once, so the join is fast.
         try:
             self.backend.stop_all()
         except Exception:
             pass
+        thread = self.b._session_thread
+        if thread is not None:
+            thread.join(timeout=5)
+        self._bytes_patch.stop()
+        self._run_patch.stop()
+        self._env_patch.stop()
+        self._app_env_patch.stop()
 
     def _start(self):
         res = self.b.start_session("c1")

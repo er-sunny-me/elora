@@ -197,6 +197,17 @@ class PcSettings:
     # browser is always on this PC — playing both would double the
     # voice). Off = browser-only, as before. Mute stays mic-only.
     local_speaker_playback: bool = True
+    # PC microphone input (Run 15): when True, the live session feeds
+    # the PC mic (PcAudioEngine full start) into Gemini instead of the
+    # browser mic — no dashboard tab needs to stay open to talk. Off
+    # by default: the browser mic stays the input, as before. In
+    # PC-mic mode Rose's voice always plays on the PC speakers, even
+    # if local_speaker_playback is off — the half-duplex echo guard in
+    # audio_engine keys off her voice on the engine queue, and a
+    # browser tab playing her into the same room would feed back
+    # into the PC mic. While she speaks the mic is held, so barge-in
+    # by voice doesn't work in this mode (dashboard stop still does).
+    local_mic_input: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -231,6 +242,7 @@ class PcSettings:
             wake_word_multi_align=bool(data.get("wake_word_multi_align", True)),
             mic_noise_gate=float(data.get("mic_noise_gate", 0.0) or 0.0),
             local_speaker_playback=bool(data.get("local_speaker_playback", True)),
+            local_mic_input=bool(data.get("local_mic_input", False)),
         )
 
     def with_env_overrides(self, env_path: str = ENV_PATH) -> "PcSettings":
