@@ -1,0 +1,1644 @@
+import argparse
+import asyncio
+from collections import deque
+from datetime import datetime
+import hashlib
+from http import HTTPStatus
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import json
+import mimetypes
+import os
+import socket
+import threading
+import tempfile
+import time
+import urllib.parse
+import urllib.request
+import webbrowser
+from typing import Any, Deque, Dict, List, Optional, Set
+
+import psutil
+import pyautogui
+from pynput import keyboard
+import websockets
+
+import agent_caller
+from audio_engine import PcAudioEngine, list_audio_devices
+from browser_provider import BrowserProvider
+from cron_scheduler import PcCronScheduler
+from intelligence import UserIntelligenceEngine
+from gemini_live import (
+    AVAILABLE_VOICES,
+    DEFAULT_PC_MODELS,
+    LANGUAGE_MODES,
+    GeminiLivePcClient,
+    PcSettings,
+    fetch_live_models,
+    get_env_overrides,
+)
+from inception_client import (
+    DEFAULT_INCEPTION_MODELS,
+    InceptionPcClient,
+    fetch_inception_models,
+)
+from memory_store import MemoryVectorStore
+from pc_controller import PcController
+from vault_manager import BlindPasswordVault
+from wake_word import WakeWordDetector
+from workspace_manager import (
+    append_agent_log_file,
+    append_cron_history_file,
+    export_full_intelligence_file,
+    get_workspace_paths,
+    initialize_desktop_workspace,
+    save_intelligence_snapshot_files,
+)
+
+LEGACY_SETTINGS_PATH = os.path.join(os.path.expanduser("~"), ".gema_pc", "settings.json")
+LEGACY_ROSE_SETTINGS_PATH = os.path.join(os.path.expanduser("~"), ".rose_pc", "settings.json")
+SETTINGS_PATH = get_workspace_paths()["settings_path"]
+WEB_DIST_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web", "dist")
+
+DEFAULT_HTTP_PORT = 8765
+DEFAULT_WS_PORT = 8766
+
+
+def _now_label() -> str:
+    return datetime.now().strftime("%H:%M:%S")
+
+
+SECRET_FIELDS = ("api_key", "inception_api_key", "tavily_api_key")
+SAVED_KEY = "••••••••"
+
+
+def public_settings(settings):
+    data = settings.to_dict()
+    for field in SECRET_FIELDS:
+        if data[field]:
+            data[field] = SAVED_KEY
+    return data
+
+
+def dashboard_origins(port):
+    return {f"http://{host}:{p}" for host in ("localhost", "127.0.0.1")
+            for p in (port, 5173)}
+
+
+class RosePcBackend:
+    def __init__(self, http_port: int = DEFAULT_HTTP_PORT, ws_port: int = DEFAULT_WS_PORT):
+        self.http_port = http_port
+        self.ws_port = ws_port
+        self.workspace_info = initialize_desktop_workspace()
+
+        self.settings = self._load_settings()
+        self.discovered_models: List[str] = list(DEFAULT_PC_MODELS)
+        if self.settings.model_id not in self.discovered_models:
+            self.discovered_models.insert(0, self.settings.model_id)
+        self.discovered_inception_models: List[str] = list(DEFAULT_INCEPTION_MODELS)
+        if self.settings.inception_model_id not in self.discovered_inception_models:
+            self.discovered_inception_models.insert(0, self.settings.inception_model_id)
+
+        self.state = "idle"  # idle, connecting, listening, speaking, acting, error
+        self.status_text = "Tap arc core or press Ctrl+Alt+G to start"
+        self.mic_amp = 0.0
+        self.speaker_amp = 0.0
+        self.muted = False
+
+        self._lock = threading.RLock()
+        self._log_seq = 0
+        self._logs: Deque[Dict[str, Any]] = deque(maxlen=300)
+        self._active_in_log_id: Optional[int] = None
+        self._active_out_log_id: Optional[int] = None
+        self._text_history: List[Dict[str, str]] = []
+        self._pending_tasks = deque()
+        self._task_cancel = None
+        self._voice_shell_failures = 0
+        self._voice_blocker = ""
+        self._session_thread: Optional[threading.Thread] = None
+        self._stop_after_turn = False
+        self._stop_timer: Optional[threading.Timer] = None
+
+        self._ws_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._ws_clients: Set[Any] = set()
+        self._audio_owner = None
+        self._running = True
+
+        self.live_client = GeminiLivePcClient()
+        self.inception_client = InceptionPcClient()
+        self.memory_store = MemoryVectorStore(api_key_getter=lambda: self.settings.api_key)
+        self.audio_engine = PcAudioEngine(
+            on_mic_chunk=self.live_client.send_audio_threadsafe,
+            on_amplitude=self._on_amplitude,
+        )
+        self.browser_provider = BrowserProvider(
+            profile_getter=lambda: self.settings.chrome_profile,
+            headed_getter=lambda: self.settings.browser_headed,
+        )
+        self.wake_detector = WakeWordDetector(
+            threshold=self.settings.wake_word_threshold,
+            mode=self.settings.wake_word_mode,
+        )
+        self.intelligence = UserIntelligenceEngine(
+            self.memory_store,
+            settings_getter=lambda: self.settings,
+            on_update=lambda: self._broadcast({"type": "intelligence_changed"}),
+        )
+        self.memory_store.intelligence_engine = self.intelligence
+        self.vault = BlindPasswordVault(self.memory_store)
+        self.controller = PcController(
+            should_send_screenshots=lambda: self.settings.send_screenshots,
+            send_video_frame=self._emit_vision_frame,
+            memory_store=self.memory_store,
+            tavily_key_getter=lambda: self.settings.tavily_api_key,
+            gemini_key_getter=lambda: self.settings.api_key,
+            on_stop_session=self._schedule_self_stop,
+            confirm_sensitive=lambda: self.settings.confirm_sensitive,
+            approval_level=lambda: self.settings.approval_level,
+            on_progress=self._tool_progress,
+            browser_provider=self.browser_provider,
+            on_profile_change=self.set_chrome_profile,
+            intelligence_engine=self.intelligence,
+            vault_manager=self.vault,
+        )
+        self.cron_scheduler = PcCronScheduler(
+            store=self.memory_store,
+            on_trigger=self._on_cron_triggered,
+        )
+        self._wire_client()
+        threading.Thread(
+            target=lambda: self._sync_external_sessions_bg(),
+            daemon=True,
+            name="RoseExtSessionsSync",
+        ).start()
+        try:
+            save_intelligence_snapshot_files(self.intelligence.get_overview(), root=self.workspace_info["root"])
+        except Exception:
+            pass
+        self._append_log(
+            "System",
+            f"Rose Workspace active at {self.workspace_info['root']} (all DB, configs & files saved here).",
+            kind="system",
+        )
+
+    def _sync_external_sessions_bg(self) -> None:
+        try:
+            self.intelligence.projects.discover_external_sessions(sync_into_db=True)
+            save_intelligence_snapshot_files(self.intelligence.get_overview(), root=self.workspace_info["root"])
+        except Exception:
+            pass
+
+    def _load_settings(self) -> PcSettings:
+        base = PcSettings()
+        settings_path = get_workspace_paths()["settings_path"]
+        try:
+            if not os.path.isfile(settings_path):
+                for legacy in (LEGACY_ROSE_SETTINGS_PATH, LEGACY_SETTINGS_PATH):
+                    if os.path.isfile(legacy):
+                        os.makedirs(os.path.dirname(settings_path), exist_ok=True)
+                        with open(legacy, "r", encoding="utf-8") as src, open(settings_path, "w", encoding="utf-8") as dst:
+                            dst.write(src.read())
+                        break
+            if os.path.isfile(settings_path):
+                with open(settings_path, "r", encoding="utf-8") as f:
+                    base = PcSettings.from_dict(json.load(f))
+        except Exception:
+            pass
+        return base.with_env_overrides()
+
+    def _refresh_env_settings(self) -> None:
+        with self._lock:
+            self.settings = self.settings.with_env_overrides()
+
+    def save_settings(self, updated: PcSettings) -> None:
+        settings_path = get_workspace_paths()["settings_path"]
+        folder = os.path.dirname(settings_path)
+        os.makedirs(folder, exist_ok=True)
+        data = updated.to_dict()
+        for field in SECRET_FIELDS:
+            if field in get_env_overrides():
+                data.pop(field, None)
+        temp_name = None
+        try:
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=folder, delete=False) as f:
+                temp_name = f.name
+                json.dump(data, f, indent=2)
+            os.replace(temp_name, settings_path)
+        finally:
+            if temp_name and os.path.exists(temp_name):
+                os.unlink(temp_name)
+        effective = updated.with_env_overrides()
+        profile_changed = False
+        with self._lock:
+            prev = self.settings
+            profile_changed = (
+                prev.chrome_profile != effective.chrome_profile
+                or bool(prev.browser_headed) != bool(effective.browser_headed)
+            )
+            self.settings = effective
+            self.wake_detector.threshold = max(0.15, min(0.95, float(effective.wake_word_threshold)))
+            self.wake_detector.mode = effective.wake_word_mode
+            if effective.model_id and effective.model_id not in self.discovered_models:
+                self.discovered_models.insert(0, effective.model_id)
+            if (
+                effective.inception_model_id
+                and effective.inception_model_id not in self.discovered_inception_models
+            ):
+                self.discovered_inception_models.insert(0, effective.inception_model_id)
+        if profile_changed:
+            self.browser_provider.close_all_sessions()
+        self._broadcast_state()
+        self._broadcast({"type": "settings", "settings": public_settings(effective)})
+
+    def set_chrome_profile(self, profile_id: str) -> None:
+        clean = self.browser_provider.resolve_profile(profile_id)
+        updated = PcSettings.from_dict({**self.settings.to_dict(), "chrome_profile": clean})
+        self.save_settings(updated)
+        self._append_log("System", f"Chrome profile switched to {clean}.", kind="system")
+
+    def _tool_progress(self, message):
+        self._append_log("Action", message, kind="system")
+        self._set_state("acting", message)
+
+    def _new_voice_request(self):
+        self._voice_shell_failures = 0
+        self._voice_blocker = ""
+
+    def _wire_client(self) -> None:
+        def on_setup():
+            self._set_state("listening", "Listening — bolna shuru karein")
+            self._append_log("System", f"Connected ({self.settings.model_id}).", kind="system")
+            if self.settings.send_screenshots:
+                b64 = self.controller.capture_screenshot_base64()
+                if b64:
+                    self.live_client.send_video_frame_threadsafe(b64)
+
+        def on_audio(pcm24k: bytes):
+            if self.state not in ("acting", "speaking"):
+                self._set_state("speaking", "Rose bol rahi hai...")
+            self._broadcast_bytes(pcm24k)
+
+        def on_in_trans(text: str, finished: bool):
+            if text.strip():
+                self._new_voice_request()
+            self._upsert_stream_log("You", text, "_active_in_log_id", finished, other_attr="_active_out_log_id")
+            if finished and text.strip():
+                self.intelligence.observe(source="voice_user", content=text.strip())
+
+        def on_out_trans(text: str, finished: bool):
+            self._upsert_stream_log("Rose", text, "_active_out_log_id", finished, other_attr="_active_in_log_id")
+
+        def on_interrupted():
+            self._reset_stream_logs()
+            self._broadcast({"type": "audio_flush"})
+            if self.state != "acting":
+                self._set_state("listening", "Listening...")
+
+        def on_turn_complete():
+            self._reset_stream_logs()
+            if self._stop_after_turn:
+                self._stop_after_turn = False
+                if self._stop_timer:
+                    self._stop_timer.cancel()
+                    self._stop_timer = None
+                t = threading.Timer(0.4, self.stop_session)
+                t.daemon = True
+                t.start()
+                return
+            if self.state not in ("idle", "acting"):
+                self._set_state("listening", "Listening...")
+
+        def on_tool(name: str, args: dict):
+            if self._voice_blocker:
+                return {"ok": False, "blocked": True, "error": self._voice_blocker}
+            self._reset_stream_logs()
+            self._set_state("acting", f"Executing {name}...")
+            self._append_log("Action", f"▶ {name}", kind="action")
+            res = self.controller.execute(name, args)
+            status = "✓" if res.get("ok") else "✗"
+            reason = ""
+            cur_level = getattr(getattr(self, "settings", None), "approval_level", "balanced")
+            if res.get("declined") and res.get("approval") == "declined":
+                reason = res["error"]
+                self._voice_blocker = reason + " Wait for a new user instruction."
+            elif res.get("timedOut") and cur_level in ("ask", "balanced"):
+                reason = res["error"]
+                self._voice_blocker = reason + " Wait for a new user instruction."
+            elif name == "run_powershell" and not res.get("ok"):
+                self._voice_shell_failures += 1
+                reason = res.get("failureReason") or "PowerShell command failed."
+                if cur_level in ("ask", "balanced") and self._voice_shell_failures >= 2:
+                    self._voice_blocker = f"Two PowerShell attempts failed. {reason} Explain the blocker and wait for the user."
+            elif name == "run_powershell":
+                self._voice_shell_failures = 0
+            if self._voice_blocker:
+                res.update(blocked=True, nextStep=self._voice_blocker)
+            self._append_log("Action", f"{status} {name} {self._voice_blocker or reason}".strip(), kind="action")
+            if name not in ("vault_list_sites", "vault_blind_autofill"):
+                self.intelligence.observe(
+                    source="voice_tool",
+                    content=f"Executed tool {name}",
+                    tool_name=name,
+                    success=bool(res.get("ok", True)),
+                    metadata={"ok": res.get("ok")},
+                )
+            else:
+                self._broadcast({"type": "vault_changed"})
+            if name in ("save_memory", "delete_memory", "create_reminder_or_cron", "delete_cron_job", "set_user_profile"):
+                self._broadcast({"type": "data_changed"})
+            if self._audio_owner is not None:
+                self._set_state("listening", self._voice_blocker or "Listening...")
+            return res
+
+        def on_error(msg: str):
+            self._append_log("Error", msg, kind="error")
+            self._set_state("error", f"Error: {msg[:80]}")
+
+        def on_reconnecting(attempt: int, limit: int):
+            self._reset_stream_logs()
+            self._broadcast({"type": "audio_flush"})
+            self._set_state("connecting", f"Gemini connection interrupted. Reconnecting ({attempt}/{limit})...")
+
+        def on_disc():
+            self.stop_session(preserve_error=True)
+
+        self.live_client.on_setup_complete = on_setup
+        self.live_client.on_audio_out = on_audio
+        self.live_client.on_input_transcript = on_in_trans
+        self.live_client.on_output_transcript = on_out_trans
+        self.live_client.on_interrupted = on_interrupted
+        self.live_client.on_turn_complete = on_turn_complete
+        self.live_client.on_tool_call = on_tool
+        self.live_client.on_error = on_error
+        self.live_client.on_reconnecting = on_reconnecting
+        self.live_client.on_disconnected = on_disc
+
+    def _on_amplitude(self, mic: float, spk: float) -> None:
+        self.mic_amp = float(mic)
+        self.speaker_amp = float(spk)
+
+    def start_background_workers(self) -> None:
+        self.memory_store.interrupt_unfinished_tasks()
+        self.cron_scheduler.start()
+        self._start_global_hotkey()
+        threading.Thread(target=self._amplitude_loop, daemon=True, name="RoseAmpLoop").start()
+        threading.Thread(target=self._telemetry_loop, daemon=True, name="RoseTelemetryLoop").start()
+        threading.Thread(target=self._vision_loop, daemon=True, name="RoseVisionLoop").start()
+        threading.Thread(target=self._start_browser_dashboard_bg, daemon=True, name="RoseBrowserDash").start()
+
+    def _emit_vision_frame(self, b64: str) -> None:
+        if not b64:
+            return
+        self.live_client.send_video_frame_threadsafe(b64)
+        try:
+            active_win = self.controller.get_active_window_title() or "Desktop"
+        except Exception:
+            active_win = "Desktop"
+        self._broadcast(
+            {
+                "type": "vision_frame",
+                "imageBase64": b64,
+                "activeWindow": active_win,
+                "ts": _now_label(),
+            }
+        )
+
+    def _vision_loop(self) -> None:
+        last_hash = ""
+        last_sent_ts = 0.0
+        while self._running:
+            try:
+                if self.live_client.is_connected and self.settings.send_screenshots and self.state not in ("idle", "error"):
+                    b64 = self.controller.capture_screenshot_base64(max_width=1024, quality=55)
+                    if b64:
+                        digest = hashlib.sha1(b64.encode("ascii")).hexdigest()
+                        now = time.monotonic()
+                        if digest != last_hash or (now - last_sent_ts) >= 10.0:
+                            self._emit_vision_frame(b64)
+                            last_hash = digest
+                            last_sent_ts = now
+                else:
+                    last_hash = ""
+                    last_sent_ts = 0.0
+            except Exception:
+                pass
+            time.sleep(2.5)
+
+    def _start_browser_dashboard_bg(self) -> None:
+        if not self.browser_provider.is_available():
+            return
+        res = self.browser_provider.start_dashboard(port=4848)
+        if res.get("ok"):
+            self._append_log(
+                "System",
+                f"agent-browser dashboard active at {self.browser_provider.DASHBOARD_URL} (Real Chrome: {self.settings.chrome_profile}, headed={self.settings.browser_headed})",
+                kind="system",
+            )
+
+    def stop_all(self) -> None:
+        self._running = False
+        self.cron_scheduler.stop()
+        self.stop_session()
+        if getattr(self, "intelligence", None) is not None:
+            self.intelligence.stop()
+
+    def _start_global_hotkey(self) -> None:
+        try:
+            self._hotkey_listener = keyboard.GlobalHotKeys({"<ctrl>+<alt>+g": self._hotkey_wake})
+            self._hotkey_listener.daemon = True
+            self._hotkey_listener.start()
+        except Exception:
+            pass
+
+    def _hotkey_wake(self) -> None:
+        if self.state in ("idle", "error"):
+            self.start_session()
+        else:
+            self.stop_session()
+
+    def _amplitude_loop(self) -> None:
+        last_sent_zero = True
+        while self._running:
+            active = self.audio_engine._running and self.state not in ("idle", "error")
+            if active or not last_sent_zero:
+                mic = round(self.mic_amp if active else 0.0, 4)
+                spk = round(self.speaker_amp if active else 0.0, 4)
+                self._broadcast({"type": "amplitude", "mic": mic, "speaker": spk})
+                last_sent_zero = not active
+            time.sleep(0.05)
+
+    def get_telemetry(self) -> Dict[str, Any]:
+        vm = psutil.virtual_memory()
+        bat = psutil.sensors_battery()
+        try:
+            w, h = pyautogui.size()
+        except Exception:
+            w, h = 0, 0
+        try:
+            active_win = self.controller.get_active_window_title()
+        except Exception:
+            active_win = ""
+        return {
+            "cpuPercent": round(psutil.cpu_percent(interval=None), 1),
+            "ramPercent": round(vm.percent, 1),
+            "ramUsedGB": round((vm.total - vm.available) / (1024**3), 2),
+            "ramTotalGB": round(vm.total / (1024**3), 2),
+            "batteryPercent": round(bat.percent, 0) if bat else None,
+            "powerPlugged": bool(bat.power_plugged) if bat else None,
+            "screenWidth": w,
+            "screenHeight": h,
+            "activeWindow": active_win or "Desktop",
+        }
+
+    def _telemetry_loop(self) -> None:
+        psutil.cpu_percent(interval=None)
+        while self._running:
+            try:
+                if self._ws_clients:
+                    self._broadcast({"type": "telemetry", "telemetry": self.get_telemetry()})
+            except Exception:
+                pass
+            time.sleep(2.0)
+
+    def _broadcast(self, payload: Dict[str, Any]) -> None:
+        loop = self._ws_loop
+        if loop is None or loop.is_closed() or not self._ws_clients:
+            return
+        msg = json.dumps(payload)
+        clients = list(self._ws_clients)
+
+        async def _send_all():
+            stale = []
+            for ws in clients:
+                try:
+                    await ws.send(msg)
+                except Exception:
+                    stale.append(ws)
+            for ws in stale:
+                self._ws_clients.discard(ws)
+
+        try:
+            asyncio.run_coroutine_threadsafe(_send_all(), loop)
+        except Exception:
+            pass
+
+    def _broadcast_bytes(self, data: bytes) -> None:
+        loop = self._ws_loop
+        ws = self._audio_owner
+        if loop is None or loop.is_closed() or ws is None or not data:
+            return
+
+        async def _send_bin():
+            if ws is self._audio_owner:
+                try:
+                    await ws.send(data)
+                except Exception:
+                    return
+
+        try:
+            asyncio.run_coroutine_threadsafe(_send_bin(), loop)
+        except Exception:
+            pass
+
+    def _broadcast_state(self) -> None:
+        self._broadcast(
+            {
+                "type": "state",
+                "state": self.state,
+                "status": self.status_text,
+                "muted": self.muted,
+                "modelId": self.settings.model_id,
+                "audioOwner": str(self._audio_owner.id) if self._audio_owner else None,
+                "inceptionModelId": self.settings.inception_model_id,
+                "liveConnected": self.live_client.is_connected,
+                "activeInput": self.audio_engine.active_input_label,
+                "activeOutput": self.audio_engine.active_output_label,
+            }
+        )
+
+    def _set_state(self, state: str, status: str) -> None:
+        with self._lock:
+            self.state = state
+            self.status_text = status
+        self._broadcast_state()
+
+    def _reset_stream_logs(self) -> None:
+        flushed: List[Dict[str, Any]] = []
+        with self._lock:
+            for attr in ("_active_in_log_id", "_active_out_log_id"):
+                aid = getattr(self, attr, None)
+                if aid is not None:
+                    for e in reversed(self._logs):
+                        if e["id"] == aid and not e.get("_file_flushed"):
+                            e["_file_flushed"] = True
+                            flushed.append(dict(e))
+                            break
+            self._active_in_log_id = None
+            self._active_out_log_id = None
+        root = self.workspace_info.get("root") if isinstance(getattr(self, "workspace_info", None), dict) else None
+        for item in flushed:
+            append_agent_log_file(item["who"], item["text"], item.get("kind", "chat"), item.get("ts"), root=root)
+
+    def _upsert_stream_log(
+        self,
+        who: str,
+        chunk: str,
+        active_attr: str,
+        finished: bool,
+        other_attr: Optional[str] = None,
+    ) -> None:
+        if not chunk:
+            return
+        clean_chunk = chunk.replace("\r", " ").replace("\n", " ")
+        event_type = "log"
+        target_entry: Optional[Dict[str, Any]] = None
+        with self._lock:
+            if other_attr:
+                setattr(self, other_attr, None)
+            active_id = getattr(self, active_attr)
+            if active_id is not None:
+                for entry in reversed(self._logs):
+                    if entry["id"] == active_id:
+                        existing = entry["text"]
+                        if (
+                            existing
+                            and not existing[-1].isspace()
+                            and clean_chunk
+                            and not clean_chunk[0].isspace()
+                            and clean_chunk[0] not in ".,!?;:'\")]}%"
+                        ):
+                            entry["text"] = f"{existing} {clean_chunk}"
+                        else:
+                            entry["text"] = f"{existing}{clean_chunk}"
+                        target_entry = dict(entry)
+                        event_type = "log_update"
+                        break
+            if target_entry is None:
+                self._log_seq += 1
+                entry = {
+                    "id": self._log_seq,
+                    "ts": _now_label(),
+                    "who": who,
+                    "text": clean_chunk.lstrip(),
+                    "kind": "chat",
+                }
+                self._logs.append(entry)
+                setattr(self, active_attr, entry["id"])
+                target_entry = dict(entry)
+        if finished and target_entry is not None:
+            with self._lock:
+                for e in reversed(self._logs):
+                    if e["id"] == target_entry["id"]:
+                        if not e.get("_file_flushed"):
+                            e["_file_flushed"] = True
+                            root = self.workspace_info.get("root") if isinstance(getattr(self, "workspace_info", None), dict) else None
+                            append_agent_log_file(e["who"], e["text"], e.get("kind", "chat"), e.get("ts"), root=root)
+                        break
+        self._broadcast({"type": event_type, "entry": target_entry})
+
+    def _append_log(self, who: str, text: str, kind: str = "chat") -> None:
+        with self._lock:
+            self._log_seq += 1
+            entry = {
+                "id": self._log_seq,
+                "ts": _now_label(),
+                "who": who,
+                "text": text,
+                "kind": kind,
+            }
+            self._logs.append(entry)
+        root = self.workspace_info.get("root") if isinstance(getattr(self, "workspace_info", None), dict) else None
+        append_agent_log_file(who, text, kind, entry["ts"], root=root)
+        self._broadcast({"type": "log", "entry": entry})
+
+    def get_snapshot(self) -> Dict[str, Any]:
+        self._refresh_env_settings()
+        env_ov = get_env_overrides()
+        with self._lock:
+            return {
+                "state": self.state,
+                "status": self.status_text,
+                "muted": self.muted,
+                "liveConnected": self.live_client.is_connected,
+                "wsPort": self.ws_port,
+                "audioOwner": str(self._audio_owner.id) if self._audio_owner else None,
+                "settings": public_settings(self.settings),
+                "envSources": {
+                    "api_key": "api_key" in env_ov,
+                    "inception_api_key": "inception_api_key" in env_ov,
+                    "tavily_api_key": "tavily_api_key" in env_ov,
+                },
+                "availableVoices": AVAILABLE_VOICES,
+                "languageModes": LANGUAGE_MODES,
+                "discoveredModels": list(self.discovered_models),
+                "discoveredInceptionModels": list(self.discovered_inception_models),
+                "audioDevices": list_audio_devices(),
+                "chromeProfiles": self.browser_provider.list_profiles(),
+                "activeChromeProfile": self.browser_provider._effective_profile(),
+                "mainChromeProfile": self.browser_provider.get_main_profile_id(),
+                "browserDashboardUrl": self.browser_provider.DASHBOARD_URL,
+                "agentBrowserAvailable": self.browser_provider.is_available(),
+                "wakeAvailable": self.wake_detector.is_available(),
+                "cdpChromeConnected": self.browser_provider._has_cdp_chrome(9222)
+                or self.browser_provider._has_real_chrome_devtools(),
+                "realChromeSyncEnabled": self.browser_provider._has_real_chrome_devtools(),
+                "workspaceRoot": self.workspace_info.get("root", ""),
+                "workspacePaths": self.workspace_info.get("paths", {}),
+                "pcAgents": agent_caller.discover_pc_agents(
+                    include_windows=False,
+                    include_sessions=False,
+                ).get("allDetected", []),
+                "intelligenceOverview": self.intelligence.get_overview(),
+                "vaultEntries": self.vault.list_entries_blind(),
+                "activeInput": self.audio_engine.active_input_label,
+                "activeOutput": self.audio_engine.active_output_label,
+                "logs": list(self._logs),
+                "tasks": self.memory_store.list_tasks(),
+                "telemetry": self.get_telemetry(),
+                "memories": self.memory_store.list_recent_memories(40),
+                "cronJobs": self.memory_store.list_cron_jobs(include_disabled=True),
+            }
+
+    def start_session(self, client_id=None) -> Dict[str, Any]:
+        with self._lock:
+            return self._start_session_locked(client_id)
+
+    def _start_session_locked(self, client_id) -> Dict[str, Any]:
+        self._refresh_env_settings()
+        clients = list(self._ws_clients)
+        owner = (clients[-1] if client_id is None and clients else
+                 next((ws for ws in clients if str(ws.id) == client_id), None))
+        if owner is None:
+            return {"ok": False, "error": "Start Live from a connected dashboard tab."}
+        if self.state not in ("idle", "error") or (self._session_thread and self._session_thread.is_alive()):
+            if self._audio_owner is owner and self.state not in ("idle", "error"):
+                return {"ok": True, "state": self.state}
+            return {"ok": False, "error": "Another session or task is active."}
+        if not self.settings.api_key.strip():
+            msg = "pc_agent/.env mein GEMINI_API_KEY add karein ya Settings tab mein save karein."
+            self._append_log("System", msg, kind="error")
+            self._broadcast({"type": "toast", "level": "warn", "message": msg})
+            return {"ok": False, "error": msg}
+
+        self._audio_owner = owner
+        self._new_voice_request()
+        self._set_state("connecting", "Connecting to Gemini Live...")
+        self._append_log("System", "Web Browser Audio mode active.", kind="system")
+
+        def run_loop():
+            mem_ctx = self.memory_store.build_context_snapshot()
+            asyncio.run(self.live_client.run_session(self.settings, memory_context=mem_ctx))
+
+        self._session_thread = threading.Thread(target=run_loop, daemon=True, name="RoseGeminiLiveThread")
+        self._session_thread.start()
+        return {"ok": True}
+
+    def _schedule_self_stop(self, farewell: bool = True) -> None:
+        self._stop_after_turn = farewell
+        if self._stop_timer:
+            self._stop_timer.cancel()
+        delay = 2.4 if farewell else 0.25
+        self._stop_timer = threading.Timer(delay, self.stop_session)
+        self._stop_timer.daemon = True
+        self._stop_timer.start()
+
+    def stop_session(self, preserve_error: bool = False) -> Dict[str, Any]:
+        self.controller.approval.cancel()
+        with self._lock:
+            if self._task_cancel is not None:
+                self._task_cancel.set()
+                for task_id, _ in self._pending_tasks:
+                    self.memory_store.update_task(task_id, "cancelled", "Removed before starting.")
+                self._pending_tasks.clear()
+                self._publish_tasks()
+                self._set_state("acting", "Stopping after the current operation...")
+                return {"ok": True, "stopping": True}
+        self._audio_owner = None
+        self._reset_stream_logs()
+        self._stop_after_turn = False
+        if self._stop_timer:
+            self._stop_timer.cancel()
+            self._stop_timer = None
+        self.live_client.stop()
+        self.audio_engine.stop()
+        self.wake_detector.reset()
+        self._broadcast({"type": "audio_flush"})
+        self.mic_amp = 0.0
+        self.speaker_amp = 0.0
+        if not (preserve_error and self.state == "error"):
+            self._set_state("idle", "Tap arc core or press Ctrl+Alt+G to start")
+        else:
+            self._broadcast_state()
+        return {"ok": True}
+
+    def toggle_mute(self) -> Dict[str, Any]:
+        self.muted = not self.muted
+        self.audio_engine.set_muted(self.muted)
+        self._broadcast_state()
+        return {"ok": True, "muted": self.muted}
+
+    def send_text(self, text: str) -> Dict[str, Any]:
+        self._refresh_env_settings()
+        clean = (text or "").strip()
+        if not clean:
+            return {"ok": False, "error": "Empty message"}
+        if self.live_client.is_connected:
+            self._new_voice_request()
+            self._append_log("You", clean, kind="chat")
+            self.live_client.send_text_prompt_threadsafe(clean)
+            return {"ok": True, "mode": "gemini_live"}
+        if self.state == "connecting":
+            return {"ok": False, "error": "Wait for the live session to connect before sending text."}
+        if not self.settings.use_inception_for_non_voice or not self.settings.inception_api_key.strip():
+            return {"ok": False, "error": "Enable Mercury and configure its API key for text tasks."}
+        return self._run_inception_task(clean)
+
+    def _publish_tasks(self):
+        self._broadcast({"type": "tasks", "tasks": self.memory_store.list_tasks()})
+
+    def cancel_queued_task(self, task_id: int):
+        with self._lock:
+            for item in list(self._pending_tasks):
+                if item[0] == task_id:
+                    self._pending_tasks.remove(item)
+                    self.memory_store.update_task(task_id, "cancelled", "Removed before starting.")
+                    self._publish_tasks()
+                    return {"ok": True}
+        return {"ok": False, "error": "Task is no longer queued."}
+
+    def _run_inception_task(self, text: str) -> Dict[str, Any]:
+        self._refresh_env_settings()
+        self._append_log("You", text, kind="chat")
+        if not self.settings.use_inception_for_non_voice or not self.settings.inception_api_key.strip():
+            msg = "Voice OFF hai — pc_agent/.env mein INCEPTION_API_KEY add karein ya Start Live dabaein."
+            self._append_log("System", msg, kind="system")
+            self._broadcast({"type": "toast", "level": "warn", "message": msg})
+            return {"ok": False, "error": msg}
+
+        with self._lock:
+            if self._audio_owner is not None:
+                return {"ok": False, "error": "A voice session owns the desktop."}
+            if self._task_cancel is not None and self._task_cancel.is_set():
+                return {"ok": False, "error": "Task is stopping. Try again when idle."}
+            if len(self._pending_tasks) >= 8:
+                return {"ok": False, "error": "Task queue is full."}
+            task_id = self.memory_store.create_task(text)
+            if self._task_cancel is not None:
+                self._pending_tasks.append((task_id, text))
+                self._publish_tasks()
+                self._append_log("Task", f"Queued at position {len(self._pending_tasks)}", kind="system")
+                return {"ok": True, "mode": "mercury", "id": task_id, "queued": len(self._pending_tasks)}
+            cancel = threading.Event()
+            self._task_cancel = cancel
+            self._set_state("acting", "Mercury task in progress")
+
+        def run_one(run_id, text):
+            try:
+                self.memory_store.update_task(run_id, "running")
+                self._publish_tasks()
+                mem_ctx = self.memory_store.build_context_snapshot(text)
+
+                def on_tool(name: str, args: dict):
+                    if cancel.is_set():
+                        raise InterruptedError("Task stopped")
+                    self._set_state("acting", f"Running {name}")
+                    self._append_log("Action", f"▶ {name} (Mercury)", kind="action")
+                    res = self.controller.execute(name, args)
+                    outcome = "failed" if not res.get("ok") else ("verified" if res.get("verified") else "returned")
+                    self.memory_store.add_task_step(run_id, name, outcome)
+                    self._publish_tasks()
+                    if res.get("declined"):
+                        raise InterruptedError(res.get("error", "Action was not approved"))
+                    status = "✓" if res.get("ok") else "✗"
+                    self._append_log("Action", f"{status} {name}", kind="action")
+                    if name in ("save_memory", "delete_memory", "create_reminder_or_cron", "delete_cron_job", "set_user_profile"):
+                        self._broadcast({"type": "data_changed"})
+                    return res
+
+                reply = self.inception_client.run_task(
+                    api_key=self.settings.inception_api_key,
+                    model_id=self.settings.inception_model_id,
+                    language_mode=self.settings.language_mode,
+                    user_prompt=text,
+                    on_tool_call=on_tool,
+                    memory_context=mem_ctx,
+                    prior_history=self._text_history[-8:],
+                    reasoning_effort=self.settings.mercury_reasoning_effort,
+                    cancelled=cancel.is_set,
+                )
+                if cancel.is_set():
+                    raise InterruptedError("Task stopped")
+                self._text_history.append({"role": "user", "content": text})
+                self._text_history.append({"role": "assistant", "content": reply})
+                self._append_log("Rose (Mercury)", reply, kind="chat")
+                self._text_history = self._text_history[-8:]
+                self.memory_store.update_task(run_id, "answered", reply)
+                if getattr(self, "intelligence", None) is not None:
+                    self.intelligence.observe(source="mercury_task", content=text, success=True)
+            except InterruptedError as e:
+                self.memory_store.update_task(run_id, "cancelled", str(e))
+                self._append_log("Task", "Stopped. Previously completed actions remain in effect.", kind="system")
+            except Exception as e:
+                self.memory_store.update_task(run_id, "failed", type(e).__name__)
+                self._append_log("Mercury Error", str(e), kind="error")
+
+        def worker():
+            current = (task_id, text)
+            while True:
+                run_one(*current)
+                with self._lock:
+                    self._publish_tasks()
+                    if not cancel.is_set() and self._pending_tasks:
+                        current = self._pending_tasks.popleft()
+                        continue
+                    self._task_cancel = None
+                    if not self.live_client.is_connected:
+                        self._set_state("idle", "Tap arc core or press Ctrl+Alt+G to start")
+                    return
+
+        threading.Thread(target=worker, daemon=True, name="RoseMercuryThread").start()
+        return {"ok": True, "mode": "mercury", "id": task_id, "queued": 0}
+
+    def _on_cron_triggered(self, job: dict) -> None:
+        title = job.get("title", "Reminder")
+        instr = job.get("instruction", "")
+        auto_exec = bool(job.get("auto_execute"))
+        action_type = str(job.get("action_type", "agent") or "agent")
+        action_target = str(job.get("action_target", "") or "")
+
+        if not auto_exec:
+            self._broadcast({"type": "toast", "level": "info", "message": f"Reminder — {title}: {instr}"})
+            outcome = "Reminder triggered"
+        elif action_type in ("open_app", "open_url", "control_volume", "media_control"):
+            if action_type == "open_app":
+                arg_key = "app"
+            elif action_type == "open_url":
+                arg_key = "url"
+            else:
+                arg_key = "action"
+            result = self.controller.execute(action_type, {arg_key: action_target}) if action_target else {}
+            outcome = "Action executed" if result.get("ok") else "Action failed"
+        elif self.live_client.is_connected:
+            self.live_client.send_text_prompt_threadsafe(f"[Scheduled task] {title}: {instr}")
+            outcome = "Sent to live session"
+        else:
+            result = self._run_inception_task(f"[Scheduled task] {title}: {instr}")
+            outcome = "Submitted to Mercury" if result.get("ok") else "Submission failed"
+        self.memory_store.record_cron_run(job["id"], outcome)
+        ws_info = getattr(self, "workspace_info", None)
+        ws_root = ws_info.get("root") if isinstance(ws_info, dict) else None
+        append_cron_history_file(
+            {"jobId": job.get("id"), "title": title, "instruction": instr, "outcome": outcome},
+            root=ws_root,
+        )
+        self._append_log("Reminder/Cron", f"{title}: {instr} ({outcome})", kind="reminder")
+        self._broadcast({"type": "data_changed"})
+
+
+def make_http_handler(backend: RosePcBackend):
+    class RoseHttpHandler(SimpleHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def _send_cors(self) -> None:
+            origin = self.headers.get("Origin")
+            if origin in dashboard_origins(backend.http_port):
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+
+        def _send_json(self, code: int, payload: Any) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self._send_cors()
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _read_json_body(self) -> Dict[str, Any]:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            if length <= 0:
+                return {}
+            raw = self.rfile.read(length)
+            return json.loads(raw.decode("utf-8"))
+
+        def parse_request(self):
+            if not super().parse_request():
+                return False
+            hosts = {f"{host}:{backend.http_port}" for host in ("127.0.0.1", "localhost")}
+            origin = self.headers.get("Origin")
+            if self.headers.get("Host") not in hosts or (
+                origin is not None and origin not in dashboard_origins(backend.http_port)
+            ) or self.headers.get("Sec-Fetch-Site") == "cross-site" and origin not in dashboard_origins(backend.http_port):
+                self.send_error(403)
+                return False
+            return True
+
+        def do_OPTIONS(self) -> None:
+            self.send_response(HTTPStatus.NO_CONTENT)
+            self._send_cors()
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+
+            if path == "/api/health":
+                self._send_json(200, {"ok": True, "app": "rose-pc-web", "wsPort": backend.ws_port})
+                return
+            if path == "/api/state":
+                self._send_json(200, backend.get_snapshot())
+                return
+            if path == "/api/settings":
+                self._send_json(200, public_settings(backend.settings))
+                return
+            if path == "/api/telemetry":
+                self._send_json(200, backend.get_telemetry())
+                return
+            if path == "/api/audio/devices":
+                self._send_json(200, list_audio_devices())
+                return
+            if path == "/api/agents":
+                qs = urllib.parse.parse_qs(parsed.query)
+                intent = (qs.get("intent") or [""])[0]
+                ttype = (qs.get("taskType") or ["auto"])[0]
+                self._send_json(
+                    200,
+                    agent_caller.discover_pc_agents(
+                        intent=intent,
+                        task_type=ttype,
+                        include_windows=True,
+                        include_sessions=True,
+                        open_windows=backend.controller.list_open_windows(),
+                    ),
+                )
+                return
+            if path == "/api/memories":
+                qs = urllib.parse.parse_qs(parsed.query)
+                q = (qs.get("q") or [""])[0].strip()
+                items = (
+                    backend.memory_store.search_memories(q)
+                    if q
+                    else backend.memory_store.list_recent_memories(50)
+                )
+                self._send_json(200, {"items": items})
+                return
+            if path == "/api/cron":
+                items = backend.memory_store.list_cron_jobs(include_disabled=True)
+                self._send_json(200, {"items": items})
+                return
+            if path == "/api/intelligence/overview":
+                qs = urllib.parse.parse_qs(parsed.query)
+                q = (qs.get("q") or [""])[0]
+                proj = (qs.get("project") or [""])[0]
+                self._send_json(200, backend.intelligence.get_overview(query=q, project=proj))
+                return
+            if path == "/api/intelligence/export":
+                payload = backend.intelligence.export_all_data()
+                try:
+                    saved_file = export_full_intelligence_file(payload, root=backend.workspace_info.get("root"))
+                    payload["savedExportPath"] = saved_file
+                except Exception:
+                    pass
+                self._send_json(200, payload)
+                return
+            if path == "/api/workspace":
+                self._send_json(200, backend.workspace_info)
+                return
+            if path == "/api/projects":
+                qs = urllib.parse.parse_qs(parsed.query)
+                q = (qs.get("q") or [""])[0]
+                ext = (qs.get("external") or ["1"])[0] != "0"
+                if ext:
+                    backend.intelligence.projects.discover_external_sessions(sync_into_db=True)
+                self._send_json(
+                    200,
+                    {
+                        "projects": backend.intelligence.projects.list_projects(query=q, limit=25),
+                        "codingSessions": backend.intelligence.projects.list_sessions(limit=30),
+                    },
+                )
+                return
+            if path == "/api/vault":
+                qs = urllib.parse.parse_qs(parsed.query)
+                q = (qs.get("q") or [""])[0]
+                self._send_json(200, {"entries": backend.vault.list_entries_blind(q)})
+                return
+
+            self._serve_static(path)
+
+        def do_POST(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            try:
+                body = self._read_json_body()
+            except Exception as e:
+                self._send_json(400, {"ok": False, "error": f"Invalid JSON: {e}"})
+                return
+
+            if path == "/api/settings":
+                current = backend.settings.to_dict()
+                current.update({k: v for k, v in body.items()
+                                if k not in SECRET_FIELDS or v != SAVED_KEY})
+                updated = PcSettings.from_dict(current)
+                try:
+                    backend.save_settings(updated)
+                except OSError:
+                    self._send_json(500, {"ok": False, "error": "Could not save settings to disk."})
+                    return
+                self._send_json(200, {"ok": True, "settings": public_settings(backend.settings)})
+                return
+
+            if path == "/api/models/live":
+                key = str(body.get("apiKey", backend.settings.api_key)).strip()
+                if key == SAVED_KEY:
+                    key = backend.settings.api_key
+                if not key:
+                    self._send_json(400, {"ok": False, "error": "Enter Gemini API Key first."})
+                    return
+                try:
+                    models = fetch_live_models(key)
+                    backend.discovered_models = models
+                    self._send_json(200, {"ok": True, "models": models})
+                except Exception as e:
+                    self._send_json(502, {"ok": False, "error": str(e)})
+                return
+
+            if path == "/api/models/inception":
+                key = str(body.get("apiKey", backend.settings.inception_api_key)).strip()
+                if key == SAVED_KEY:
+                    key = backend.settings.inception_api_key
+                if not key:
+                    self._send_json(400, {"ok": False, "error": "Enter Inception API Key first."})
+                    return
+                try:
+                    models = fetch_inception_models(key)
+                    backend.discovered_inception_models = models
+                    self._send_json(200, {"ok": True, "models": models})
+                except Exception as e:
+                    self._send_json(502, {"ok": False, "error": str(e)})
+                return
+
+            if path == "/api/session/start":
+                res = backend.start_session(body.get("clientId"))
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+
+            if path == "/api/tasks/cancel":
+                task_id = body.get("id") if isinstance(body, dict) else None
+                res = backend.cancel_queued_task(task_id) if type(task_id) is int else {"ok": False, "error": "Invalid task ID."}
+                self._send_json(200 if res["ok"] else 409, res)
+                return
+            if path == "/api/session/stop":
+                self._send_json(200, backend.stop_session())
+                return
+
+            if path == "/api/session/mute":
+                self._send_json(200, backend.toggle_mute())
+                return
+
+            if path == "/api/audio/test":
+                if backend.state not in ("idle", "error"):
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "activeInput": backend.audio_engine.active_input_label,
+                            "micAmp": backend.mic_amp,
+                            "note": "Session is currently active.",
+                        },
+                    )
+                    return
+                inp = str(body.get("inputDevice", backend.settings.input_device) or "auto")
+                outp = str(body.get("outputDevice", backend.settings.output_device) or "auto")
+                peaks: List[float] = []
+                probe = PcAudioEngine(
+                    on_mic_chunk=lambda _b: None,
+                    on_amplitude=lambda m, _s: peaks.append(float(m)),
+                )
+                try:
+                    probe.start(input_device=inp, output_device=outp)
+                    time.sleep(0.5)
+                    label = probe.active_input_label
+                    sr = probe._in_samplerate
+                except Exception as e:
+                    self._send_json(400, {"ok": False, "error": str(e)})
+                    return
+                finally:
+                    probe.stop()
+                peak = max(peaks) if peaks else 0.0
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "activeInput": label,
+                        "sampleRate": sr,
+                        "peakLevel": round(peak, 3),
+                    },
+                )
+                return
+
+            if path == "/api/chat":
+                res = backend.send_text(str(body.get("text", "")))
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+
+            if path == "/api/memories":
+                content = str(body.get("content", "")).strip()
+                category = str(body.get("category", "note")).strip() or "note"
+                importance = int(body.get("importance", 4) or 4)
+                res = backend.memory_store.save_memory(content, category=category, importance=importance)
+                if res.get("ok"):
+                    backend._broadcast({"type": "data_changed"})
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+
+            if path == "/api/cron":
+                title = str(body.get("title", "")).strip() or "Reminder"
+                instruction = str(body.get("instruction", "")).strip() or title
+                stype = str(body.get("scheduleType", "once")).strip() or "once"
+                sval = str(body.get("scheduleValue", "10m")).strip() or "10m"
+                auto_exec = bool(body.get("autoExecute", False))
+                action_type = str(body.get("actionType", "agent") or "agent")
+                action_target = str(body.get("actionTarget", "") or "")
+                try:
+                    res = backend.memory_store.create_cron_job(
+                        title=title,
+                        instruction=instruction,
+                        schedule_type=stype,
+                        schedule_value=sval,
+                        auto_execute=auto_exec,
+                        action_type=action_type,
+                        action_target=action_target,
+                    )
+                    backend._broadcast({"type": "data_changed"})
+                    self._send_json(200, res)
+                except Exception as e:
+                    self._send_json(400, {"ok": False, "error": str(e)})
+                return
+
+            if path == "/api/cron/toggle":
+                job_id = body.get("id") if isinstance(body, dict) else None
+                enabled = body.get("enabled") if isinstance(body, dict) else None
+                if type(job_id) is not int or not isinstance(enabled, bool):
+                    self._send_json(400, {"ok": False, "error": "Invalid job ID or enabled flag."})
+                    return
+                ok = backend.memory_store.toggle_cron_job(job_id, enabled)
+                if ok:
+                    backend._broadcast({"type": "data_changed"})
+                self._send_json(200 if ok else 404, {"ok": ok})
+                return
+
+            if path == "/api/screenshot":
+                b64 = backend.controller.capture_screenshot_base64()
+                if not b64:
+                    self._send_json(500, {"ok": False, "error": "Screenshot capture failed"})
+                else:
+                    self._send_json(200, {"ok": True, "imageBase64": b64})
+                return
+
+            if path == "/api/browser/launch-chrome":
+                prof = backend.browser_provider._effective_profile()
+                res = backend.browser_provider.launch_real_chrome_cdp(9222, profile=prof)
+                if res.get("ok"):
+                    backend._append_log(
+                        "System",
+                        f"Real Chrome launched with CDP port 9222 (profile={res.get('profile', prof)}).",
+                        kind="system",
+                    )
+                    backend._broadcast_state()
+                self._send_json(200 if res.get("ok") else 500, res)
+                return
+
+            if path == "/api/browser/profile":
+                target = str(body.get("profile", "") or "").strip()
+                res = backend.browser_provider.switch_profile(
+                    profile_query=target,
+                    persist_callback=backend.set_chrome_profile,
+                    reopen_url=str(body.get("reopenUrl", "") or ""),
+                    open_in_real_chrome=bool(body.get("openInRealChrome", False)),
+                )
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+
+            if path == "/api/browser/sync-chrome":
+                prof = str(body.get("profile", "") or "").strip() or None
+                res = backend.browser_provider.launch_real_chrome_sync_page(profile=prof)
+                if res.get("ok"):
+                    backend._append_log(
+                        "System",
+                        f"Opened chrome://inspect/#remote-debugging in real Chrome ({res.get('profile')}). Enable the toggle so Rose attaches to your signed-in tabs.",
+                        kind="system",
+                    )
+                self._send_json(200 if res.get("ok") else 500, res)
+                return
+
+            if path == "/api/agents/call":
+                res = backend.controller.execute("call_pc_agent", body if isinstance(body, dict) else {})
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+
+            if path == "/api/intelligence/controls":
+                res = backend.intelligence.update_controls(body if isinstance(body, dict) else {})
+                self._send_json(200, {"ok": True, "controls": res})
+                return
+
+            if path == "/api/intelligence/goals":
+                res = backend.controller.execute("manage_goal", body if isinstance(body, dict) else {})
+                if res.get("ok"):
+                    backend._broadcast({"type": "intelligence_changed"})
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+
+            if path == "/api/intelligence/user-model/correct":
+                res = backend.controller.execute("correct_user_model", body if isinstance(body, dict) else {})
+                if res.get("ok"):
+                    backend._broadcast({"type": "intelligence_changed"})
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+
+            if path == "/api/intelligence/recommendations/feedback":
+                res = backend.intelligence.recommendations.record_feedback(
+                    rec_id=int(body.get("id", 0) or 0),
+                    accepted=bool(body.get("accepted", True)),
+                    note=str(body.get("note", "") or ""),
+                )
+                if res.get("ok"):
+                    backend._broadcast({"type": "intelligence_changed"})
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+
+            if path == "/api/intelligence/causal":
+                res = backend.intelligence.uncertainty.propose_causal_hypothesis(
+                    phenomenon=str(body.get("phenomenon", "") or ""),
+                    proposed_cause=str(body.get("proposedCause", "") or ""),
+                    counterfactual=str(body.get("counterfactual", "") or ""),
+                    competing_causes=body.get("competingCauses") if isinstance(body.get("competingCauses"), list) else None,
+                    supporting_evidence=body.get("supportingEvidence") if isinstance(body.get("supportingEvidence"), list) else None,
+                    contradicting_evidence=body.get("contradictingEvidence") if isinstance(body.get("contradictingEvidence"), list) else None,
+                )
+                if res.get("ok"):
+                    backend._broadcast({"type": "intelligence_changed"})
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+
+            if path == "/api/intelligence/rollback":
+                batch_id = str(body.get("batchId", "") or "").strip()
+                res = backend.intelligence.rollback_batch(batch_id)
+                self._send_json(200 if res.get("ok") else 404, res)
+                return
+
+            if path == "/api/intelligence/recalibrate":
+                res = backend.intelligence.uncertainty.recalibrate_model_version()
+                backend._broadcast({"type": "intelligence_changed"})
+                self._send_json(200, res)
+                return
+
+            if path == "/api/workspace/open":
+                root_dir = backend.workspace_info.get("root") or get_workspace_paths()["root"]
+                try:
+                    if os.name == "nt":
+                        os.startfile(root_dir)
+                    self._send_json(200, {"ok": True, "root": root_dir})
+                except Exception as e:
+                    self._send_json(500, {"ok": False, "error": str(e)})
+                return
+
+            if path == "/api/projects/record":
+                res = backend.intelligence.projects.record_session_activity(
+                    agent_id=str(body.get("agent", "") or "antigravity"),
+                    project=str(body.get("project", "") or ""),
+                    working_dir=str(body.get("workingDir", "") or ""),
+                    session_id=str(body.get("sessionId", "") or ""),
+                    session_title=str(body.get("sessionTitle", "") or ""),
+                    mode=str(body.get("mode", "interactive") or "interactive"),
+                    action=str(body.get("action", "manual_save") or "manual_save"),
+                    prompt=str(body.get("prompt", "") or ""),
+                    summary=str(body.get("summary", "") or ""),
+                )
+                if res.get("ok"):
+                    backend._broadcast({"type": "intelligence_changed"})
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+
+            if path == "/api/projects/resume":
+                res = backend.controller.execute("resume_project_session", body if isinstance(body, dict) else {})
+                if res.get("ok"):
+                    backend._broadcast({"type": "intelligence_changed"})
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+
+            if path == "/api/vault":
+                res = backend.vault.save_entry(
+                    label=str(body.get("label", "") or ""),
+                    site_url=str(body.get("siteUrl", "") or ""),
+                    username=str(body.get("username", "") or ""),
+                    email=str(body.get("email", "") or ""),
+                    password=str(body.get("password", "") or ""),
+                    notes=str(body.get("notes", "") or ""),
+                    entry_id=int(body["id"]) if body.get("id") else None,
+                )
+                if res.get("ok"):
+                    backend._broadcast({"type": "vault_changed"})
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+
+            if path == "/api/vault/autofill":
+                res = backend.vault.blind_autofill(
+                    site_or_url=str(body.get("siteOrUrl", "") or ""),
+                    entry_id=int(body["id"]) if body.get("id") else None,
+                    field=str(body.get("field", "both") or "both"),
+                    method=str(body.get("method", "copy_paste") or "copy_paste"),
+                    browser_provider=backend.browser_provider,
+                    auto_submit=bool(body.get("autoSubmit", False)),
+                )
+                if res.get("ok"):
+                    backend._broadcast({"type": "vault_changed"})
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+
+            if path == "/api/vault/reveal":
+                res = backend.vault.reveal_for_local_ui(int(body.get("id", 0) or 0))
+                self._send_json(200 if res.get("ok") else 404, res)
+                return
+
+            self._send_json(404, {"ok": False, "error": "Not found"})
+
+        def do_DELETE(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            if path == "/api/tasks/history":
+                with backend._lock:
+                    backend.memory_store.clear_finished_tasks()
+                    backend._publish_tasks()
+                self._send_json(200, {"ok": True})
+                return
+
+            if path.startswith("/api/memories/"):
+                try:
+                    mid = int(path.rsplit("/", 1)[-1])
+                except ValueError:
+                    self._send_json(400, {"ok": False, "error": "Invalid memory ID"})
+                    return
+                ok = backend.memory_store.delete_memory(mid)
+                if ok:
+                    backend._broadcast({"type": "data_changed"})
+                self._send_json(200, {"ok": ok})
+                return
+
+            if path.startswith("/api/intelligence/goal/"):
+                try:
+                    gid = int(path.rsplit("/", 1)[-1])
+                except ValueError:
+                    self._send_json(400, {"ok": False, "error": "Invalid goal ID"})
+                    return
+                ok = backend.intelligence.goals.delete_goal(gid)
+                if ok:
+                    backend._broadcast({"type": "intelligence_changed"})
+                self._send_json(200, {"ok": ok})
+                return
+
+            if path.startswith("/api/intelligence/user-model/"):
+                try:
+                    uid = int(path.rsplit("/", 1)[-1])
+                except ValueError:
+                    self._send_json(400, {"ok": False, "error": "Invalid user model entry ID"})
+                    return
+                ok = backend.intelligence.user_model.delete_entry(uid)
+                if ok:
+                    backend._broadcast({"type": "intelligence_changed"})
+                self._send_json(200, {"ok": ok})
+                return
+
+            if path.startswith("/api/intelligence/relationship/"):
+                try:
+                    rid = int(path.rsplit("/", 1)[-1])
+                except ValueError:
+                    self._send_json(400, {"ok": False, "error": "Invalid relationship ID"})
+                    return
+                ok = backend.intelligence.kg.delete_relationship(rid)
+                if ok:
+                    backend._broadcast({"type": "intelligence_changed"})
+                self._send_json(200, {"ok": ok})
+                return
+
+            if path.startswith("/api/projects/"):
+                try:
+                    pid = int(path.rsplit("/", 1)[-1])
+                except ValueError:
+                    self._send_json(400, {"ok": False, "error": "Invalid project ID"})
+                    return
+                ok = backend.intelligence.projects.delete_project(pid)
+                if ok:
+                    backend._broadcast({"type": "intelligence_changed"})
+                self._send_json(200, {"ok": ok})
+                return
+
+            if path.startswith("/api/vault/"):
+                try:
+                    vid = int(path.rsplit("/", 1)[-1])
+                except ValueError:
+                    self._send_json(400, {"ok": False, "error": "Invalid vault entry ID"})
+                    return
+                ok = backend.vault.delete_entry(vid)
+                if ok:
+                    backend._broadcast({"type": "vault_changed"})
+                self._send_json(200, {"ok": ok})
+                return
+
+            if path.startswith("/api/cron/"):
+                try:
+                    jid = int(path.rsplit("/", 1)[-1])
+                except ValueError:
+                    self._send_json(400, {"ok": False, "error": "Invalid job ID"})
+                    return
+                ok = backend.memory_store.delete_cron_job(jid)
+                if ok:
+                    backend._broadcast({"type": "data_changed"})
+                self._send_json(200, {"ok": ok})
+                return
+
+            self._send_json(404, {"ok": False, "error": "Not found"})
+
+        def _serve_static(self, req_path: str) -> None:
+            if not os.path.isdir(WEB_DIST_DIR):
+                msg = (
+                    b"<h1>Rose Web UI not built yet</h1>"
+                    b"<p>Run <code>npm install && npm run build</code> inside <code>pc_agent/web</code>.</p>"
+                )
+                self.send_response(503)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(msg)))
+                self.end_headers()
+                self.wfile.write(msg)
+                return
+
+            rel = urllib.parse.unquote(req_path.lstrip("/")) or "index.html"
+            candidate = os.path.abspath(os.path.join(WEB_DIST_DIR, rel))
+            dist_abs = os.path.abspath(WEB_DIST_DIR)
+            if not candidate.startswith(dist_abs) or not os.path.isfile(candidate):
+                candidate = os.path.join(dist_abs, "index.html")
+
+            ctype, _ = mimetypes.guess_type(candidate)
+            if candidate.endswith(".js") or candidate.endswith(".mjs"):
+                ctype = "application/javascript; charset=utf-8"
+            elif candidate.endswith(".css"):
+                ctype = "text/css; charset=utf-8"
+            elif not ctype:
+                ctype = "application/octet-stream"
+
+            with open(candidate, "rb") as f:
+                data = f.read()
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    return RoseHttpHandler
+
+
+async def _run_ws_server(backend: RosePcBackend) -> None:
+    backend._ws_loop = asyncio.get_running_loop()
+
+    async def handler(ws):
+        with backend._lock:
+            backend._ws_clients.add(ws)
+        try:
+            await ws.send(json.dumps({"type": "snapshot", "clientId": str(ws.id), "snapshot": backend.get_snapshot()}))
+            async for raw in ws:
+                if isinstance(raw, (bytes, bytearray)):
+                    if backend._audio_owner is ws and not backend.muted:
+                        backend.live_client.send_audio_threadsafe(bytes(raw))
+                    elif (
+                        backend.state in ("idle", "error")
+                        and backend.settings.wake_word_enabled
+                        and not backend.muted
+                    ):
+                        trig = await asyncio.to_thread(backend.wake_detector.feed_pcm16k, bytes(raw))
+                        if trig:
+                            word = str(trig["word"])
+                            score = float(trig["score"])
+                            backend._append_log("Wake", f"{word} detected ({int(score * 100)}%)", kind="system")
+                            backend._broadcast({"type": "wake_detected", "word": word, "score": score})
+                            backend.start_session(str(ws.id))
+                    continue
+                try:
+                    msg = json.loads(raw)
+                except Exception:
+                    continue
+                action = msg.get("action")
+                if action == "start_session":
+                    backend.start_session(str(ws.id))
+                elif action == "stop_session":
+                    backend.stop_session()
+                elif action == "toggle_mute":
+                    backend.toggle_mute()
+                elif action == "send_text":
+                    backend.send_text(str(msg.get("text", "")))
+        except Exception:
+            pass
+        finally:
+            with backend._lock:
+                backend._ws_clients.discard(ws)
+                if backend._audio_owner is ws:
+                    backend.stop_session()
+
+    async with websockets.serve(handler, "127.0.0.1", backend.ws_port,
+                                origins=list(dashboard_origins(backend.http_port))):
+        while backend._running:
+            await asyncio.sleep(0.5)
+
+
+def _is_already_running(port: int) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.6):
+            pass
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=1.0) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return bool(data.get("ok"))
+    except Exception:
+        return False
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Rose PC Web Agent")
+    parser.add_argument("--port", type=int, default=DEFAULT_HTTP_PORT)
+    parser.add_argument("--ws-port", type=int, default=DEFAULT_WS_PORT)
+    parser.add_argument("--no-browser", action="store_true")
+    args = parser.parse_args()
+
+    url = f"http://127.0.0.1:{args.port}"
+    if _is_already_running(args.port):
+        print(f"Rose PC Web Agent already running at {url}")
+        if not args.no_browser:
+            webbrowser.open(url)
+        return
+
+    backend = RosePcBackend(http_port=args.port, ws_port=args.ws_port)
+    backend.start_background_workers()
+
+    ws_thread = threading.Thread(
+        target=lambda: asyncio.run(_run_ws_server(backend)),
+        daemon=True,
+        name="RoseWebSocketThread",
+    )
+    ws_thread.start()
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", args.port), make_http_handler(backend))
+    print(f"Rose PC Web Agent running at {url} (WS: ws://127.0.0.1:{args.ws_port})")
+    if not args.no_browser:
+        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        backend.stop_all()
+        httpd.server_close()
+
+
+if __name__ == "__main__":
+    main()

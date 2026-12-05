@@ -1,0 +1,12 @@
+websockets>=13.0
+sounddevice>=0.5.0
+numpy>=1.26.0
+mss>=9.0.1
+pillow>=10.0.0
+pyautogui>=0.9.54
+pyperclip>=1.9.0
+psutil>=6.0.0
+uiautomation>=2.0.20
+pynput>=1.7.7
+tavily-python
+onnxruntime>=1.18.0

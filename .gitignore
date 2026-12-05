@@ -1,0 +1,6 @@
+.tools/
+.env
+__pycache__/
+*.pyc
+jarvis-wake-models.zip
+web/node_modules/

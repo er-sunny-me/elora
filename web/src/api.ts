@@ -1,0 +1,228 @@
+import type { CronJobItem, MemoryItem, PcSettings, SnapshotPayload } from "./types";
+
+const API_BASE =
+  window.location.port === "5173" ? "http://127.0.0.1:8765" : "";
+
+async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`${API_BASE}${path}`, {
+    headers: { "Content-Type": "application/json" },
+    ...init,
+  });
+  const data = await res.json();
+  if (!res.ok && data?.error) {
+    throw new Error(String(data.error));
+  }
+  return data as T;
+}
+
+export const api = {
+  cancelQueuedTask: (id: number) => requestJson("/api/tasks/cancel", { method: "POST", body: JSON.stringify({ id }) }),
+  clearTaskHistory: () => requestJson("/api/tasks/history", { method: "DELETE" }),
+  getSnapshot: () => requestJson<SnapshotPayload>("/api/state"),
+  saveSettings: (settings: PcSettings) =>
+    requestJson<{ ok: boolean; settings: PcSettings }>("/api/settings", {
+      method: "POST",
+      body: JSON.stringify(settings),
+    }),
+  fetchLiveModels: (apiKey: string) =>
+    requestJson<{ ok: boolean; models: string[] }>("/api/models/live", {
+      method: "POST",
+      body: JSON.stringify({ apiKey }),
+    }),
+  fetchInceptionModels: (apiKey: string) =>
+    requestJson<{ ok: boolean; models: string[] }>("/api/models/inception", {
+      method: "POST",
+      body: JSON.stringify({ apiKey }),
+    }),
+  startSession: (clientId: string) =>
+    requestJson<{ ok: boolean; error?: string }>("/api/session/start", {
+      method: "POST",
+      body: JSON.stringify({ clientId }),
+    }),
+  stopSession: () =>
+    requestJson<{ ok: boolean }>("/api/session/stop", {
+      method: "POST",
+      body: "{}",
+    }),
+  toggleMute: () =>
+    requestJson<{ ok: boolean; muted: boolean }>("/api/session/mute", {
+      method: "POST",
+      body: "{}",
+    }),
+  sendChat: (text: string) =>
+    requestJson<{ ok: boolean; mode?: string }>("/api/chat", {
+      method: "POST",
+      body: JSON.stringify({ text }),
+    }),
+  getMemories: (q = "") =>
+    requestJson<{ items: MemoryItem[] }>(
+      `/api/memories${q.trim() ? `?q=${encodeURIComponent(q.trim())}` : ""}`
+    ),
+  addMemory: (content: string, category = "note", importance = 4) =>
+    requestJson<{ ok: boolean; id?: number }>("/api/memories", {
+      method: "POST",
+      body: JSON.stringify({ content, category, importance }),
+    }),
+  deleteMemory: (id: number) =>
+    requestJson<{ ok: boolean }>(`/api/memories/${id}`, {
+      method: "DELETE",
+    }),
+  getCronJobs: () => requestJson<{ items: CronJobItem[] }>("/api/cron"),
+  addCronJob: (payload: {
+    title: string;
+    instruction: string;
+    scheduleType: string;
+    scheduleValue: string;
+    autoExecute: boolean;
+  }) =>
+    requestJson<{ ok: boolean; id?: number }>("/api/cron", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  deleteCronJob: (id: number) =>
+    requestJson<{ ok: boolean }>(`/api/cron/${id}`, {
+      method: "DELETE",
+    }),
+  toggleCronJob: (id: number, enabled: boolean) =>
+    requestJson<{ ok: boolean }>("/api/cron/toggle", {
+      method: "POST",
+      body: JSON.stringify({ id, enabled }),
+    }),
+  captureScreenshot: () =>
+    requestJson<{ ok: boolean; imageBase64: string }>("/api/screenshot", {
+      method: "POST",
+      body: "{}",
+    }),
+  launchChromeCdp: () =>
+    requestJson<{ ok: boolean; alreadyRunning?: boolean; port?: number; profile?: string; error?: string }>(
+      "/api/browser/launch-chrome",
+      {
+        method: "POST",
+        body: "{}",
+      }
+    ),
+  switchBrowserProfile: (profile: string) =>
+    requestJson<{ ok: boolean; profile?: string; profileLabel?: string; isMain?: boolean; error?: string }>(
+      "/api/browser/profile",
+      {
+        method: "POST",
+        body: JSON.stringify({ profile }),
+      }
+    ),
+  syncRealChrome: (profile?: string) =>
+    requestJson<{ ok: boolean; profile?: string; error?: string }>(
+      "/api/browser/sync-chrome",
+      {
+        method: "POST",
+        body: JSON.stringify(profile ? { profile } : {}),
+      }
+    ),
+  discoverAgents: (taskType = "auto", intent = "") =>
+    requestJson<{
+      ok: boolean;
+      hermesInstalled: boolean;
+      recommendedPrimary: string;
+      recommendationReason: string;
+      allDetected: import("./types").PcAgentInfo[];
+    }>(`/api/agents?taskType=${encodeURIComponent(taskType)}&intent=${encodeURIComponent(intent)}`),
+  callAgent: (payload: {
+    agent?: string;
+    taskType?: string;
+    prompt?: string;
+    mode?: string;
+    session?: string;
+    workingDir?: string;
+  }) =>
+    requestJson<Record<string, unknown>>("/api/agents/call", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  getIntelligenceOverview: (q = "", project = "") =>
+    requestJson<import("./types").IntelligenceOverview>(
+      `/api/intelligence/overview?q=${encodeURIComponent(q)}&project=${encodeURIComponent(project)}`
+    ),
+  exportIntelligenceData: () => requestJson<Record<string, unknown>>("/api/intelligence/export"),
+  updateIntelligenceControls: (updates: Record<string, unknown>) =>
+    requestJson<{ ok: boolean }>("/api/intelligence/controls", {
+      method: "POST",
+      body: JSON.stringify(updates),
+    }),
+  manageGoal: (payload: Record<string, unknown>) =>
+    requestJson<{ ok: boolean }>("/api/intelligence/goals", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  deleteGoal: (id: number) =>
+    requestJson<{ ok: boolean }>(`/api/intelligence/goal/${id}`, { method: "DELETE" }),
+  correctUserModel: (payload: Record<string, unknown>) =>
+    requestJson<{ ok: boolean }>("/api/intelligence/user-model/correct", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  deleteUserModelEntry: (id: number) =>
+    requestJson<{ ok: boolean }>(`/api/intelligence/user-model/${id}`, { method: "DELETE" }),
+  deleteRelationship: (id: number) =>
+    requestJson<{ ok: boolean }>(`/api/intelligence/relationship/${id}`, { method: "DELETE" }),
+  feedbackRecommendation: (id: number, accepted: boolean, note = "") =>
+    requestJson<{ ok: boolean }>("/api/intelligence/recommendations/feedback", {
+      method: "POST",
+      body: JSON.stringify({ id, accepted, note }),
+    }),
+  rollbackLearningBatch: (batchId: string) =>
+    requestJson<{ ok: boolean }>("/api/intelligence/rollback", {
+      method: "POST",
+      body: JSON.stringify({ batchId }),
+    }),
+  recalibrateIntelligence: () =>
+    requestJson<{ ok: boolean }>("/api/intelligence/recalibrate", { method: "POST", body: "{}" }),
+  openWorkspaceFolder: () =>
+    requestJson<{ ok: boolean; root?: string; error?: string }>("/api/workspace/open", {
+      method: "POST",
+      body: "{}",
+    }),
+  resumeProjectSession: (payload: { project?: string; agent?: string; session?: string; workingDir?: string; prompt?: string }) =>
+    requestJson<{ ok: boolean; error?: string }>("/api/projects/resume", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  deleteProject: (id: number) =>
+    requestJson<{ ok: boolean }>(`/api/projects/${id}`, { method: "DELETE" }),
+  getVaultEntries: (q = "") =>
+    requestJson<{ entries: import("./types").VaultEntryMeta[] }>(`/api/vault?q=${encodeURIComponent(q)}`),
+  saveVaultEntry: (payload: {
+    id?: number;
+    label: string;
+    siteUrl: string;
+    username: string;
+    email: string;
+    password: string;
+    notes?: string;
+  }) =>
+    requestJson<{ ok: boolean; error?: string }>("/api/vault", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  revealVaultEntry: (id: number) =>
+    requestJson<{ ok: boolean; username?: string; email?: string; password?: string; notes?: string }>(
+      "/api/vault/reveal",
+      { method: "POST", body: JSON.stringify({ id }) }
+    ),
+  vaultBlindAutofill: (payload: { id?: number; siteOrUrl?: string; field?: string; method?: string }) =>
+    requestJson<{ ok: boolean; error?: string }>("/api/vault/autofill", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  deleteVaultEntry: (id: number) =>
+    requestJson<{ ok: boolean }>(`/api/vault/${id}`, { method: "DELETE" }),
+  testAudio: (inputDevice: string, outputDevice: string) =>
+    requestJson<{
+      ok: boolean;
+      activeInput: string;
+      sampleRate?: number;
+      peakLevel?: number;
+      note?: string;
+    }>("/api/audio/test", {
+      method: "POST",
+      body: JSON.stringify({ inputDevice, outputDevice }),
+    }),
+};

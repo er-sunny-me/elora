@@ -1,0 +1,605 @@
+from contextlib import contextmanager
+import hashlib
+import json
+import math
+import os
+import re
+import sqlite3
+import threading
+import time
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+
+from intelligence.schema import backup_database_before_migration, ensure_intelligence_schema
+from workspace_manager import get_workspace_paths
+
+LEGACY_DB_PATH = os.path.join(os.path.expanduser("~"), ".gema_pc", "gema_memory.db")
+LEGACY_ROSE_DB_PATH = os.path.join(os.path.expanduser("~"), ".rose_pc", "rose_memory.db")
+DEFAULT_DB_PATH = get_workspace_paths()["db_path"]
+LOCAL_VECTOR_DIM = 256
+
+
+def compute_local_vector(text: str, dim: int = LOCAL_VECTOR_DIM) -> List[float]:
+    """Deterministic semantic-ish n-gram + word hash vector (works 100% offline)."""
+    vec = np.zeros(dim, dtype=np.float32)
+    cleaned = re.sub(r"[^\w\s]", " ", text.lower()).strip()
+    if not cleaned:
+        return vec.tolist()
+
+    tokens = cleaned.split()
+    for tok in tokens:
+        idx = int.from_bytes(hashlib.blake2b(tok.encode("utf-8"), digest_size=4).digest(), "little") % dim
+        vec[idx] += 2.0
+        if len(tok) >= 3:
+            for i in range(len(tok) - 2):
+                tri = tok[i : i + 3]
+                tidx = int.from_bytes(hashlib.blake2b(tri.encode("utf-8"), digest_size=4).digest(), "little") % dim
+                vec[tidx] += 0.7
+
+    norm = float(np.linalg.norm(vec))
+    if norm > 0:
+        vec /= norm
+    return vec.tolist()
+
+
+def compute_gemini_embedding(text: str, api_key: str) -> Optional[List[float]]:
+    key = api_key.strip()
+    if not key or not text.strip():
+        return None
+    try:
+        url = (
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"gemini-embedding-001:embedContent?key={urllib.parse.quote(key)}"
+        )
+        body = json.dumps(
+            {
+                "model": "models/gemini-embedding-001",
+                "content": {"parts": [{"text": text[:4000]}]},
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        vals = data.get("embedding", {}).get("values")
+        if isinstance(vals, list) and vals:
+            arr = np.array(vals, dtype=np.float32)
+            norm = float(np.linalg.norm(arr))
+            if norm > 0:
+                arr /= norm
+            return arr.tolist()
+    except Exception:
+        return None
+    return None
+
+
+def cosine_similarity(a: List[float], b: List[float]) -> float:
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    va = np.array(a, dtype=np.float32)
+    vb = np.array(b, dtype=np.float32)
+    denom = float(np.linalg.norm(va) * np.linalg.norm(vb))
+    if denom <= 1e-9:
+        return 0.0
+    return float(np.dot(va, vb) / denom)
+
+
+def _match_cron_field(field: str, value: int) -> bool:
+    field = field.strip()
+    if field == "*":
+        return True
+    for part in field.split(","):
+        part = part.strip()
+        if part.startswith("*/"):
+            step = max(1, int(part[2:]))
+            if value % step == 0:
+                return True
+        elif "-" in part:
+            lo, hi = part.split("-", 1)
+            if int(lo) <= value <= int(hi):
+                return True
+        elif part.isdigit() and int(part) == value:
+            return True
+    return False
+
+
+def _normalize_schedule_type(schedule_type: str) -> str:
+    st = schedule_type.strip().lower()
+    if st in ("relative", "delay", "timer", "after", "one_time", "onetime"):
+        return "once"
+    if st == "every":
+        return "interval"
+    return st
+
+
+def compute_next_run_ms(schedule_type: str, schedule_value: str, now_ms: Optional[int] = None) -> int:
+    now_s = (now_ms or int(time.time() * 1000)) / 1000.0
+    now_dt = datetime.fromtimestamp(now_s)
+    st = _normalize_schedule_type(schedule_type)
+    sv = schedule_value.strip()
+    dur_re = re.compile(
+        r"^(?:(?:in|after|every)\s+)?(\d+)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)?$",
+        re.IGNORECASE,
+    )
+
+    if st == "interval":
+        m = dur_re.match(sv)
+        if not m:
+            raise ValueError(f"Invalid interval: {sv}")
+        n = int(m.group(1))
+        unit = (m.group(2) or "m")[0].lower()
+        mult = {"s": 1, "m": 60, "h": 3600, "d": 86400}[unit]
+        return int((now_s + max(5, n * mult)) * 1000)
+
+    if st == "daily":
+        # e.g. "08:30" or "21:15"
+        m = re.match(r"^(\d{1,2}):(\d{2})$", sv)
+        if not m:
+            raise ValueError(f"Invalid daily time (expected HH:MM): {sv}")
+        hh, mm = int(m.group(1)), int(m.group(2))
+        candidate = now_dt.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        if candidate <= now_dt:
+            candidate += timedelta(days=1)
+        return int(candidate.timestamp() * 1000)
+
+    if st == "once":
+        # Supports relative ("10m", "2 minutes", "in 15m") or ISO/datetime ("2026-12-03 19:30") or "HH:MM"
+        rel = dur_re.match(sv)
+        if rel and rel.group(2):
+            n = int(rel.group(1))
+            u = rel.group(2)[0].lower()
+            mult = {"s": 1, "m": 60, "h": 3600, "d": 86400}[u]
+            return int((now_s + max(2, n * mult)) * 1000)
+        hm = re.match(r"^(\d{1,2}):(\d{2})$", sv)
+        if hm:
+            candidate = now_dt.replace(hour=int(hm.group(1)), minute=int(hm.group(2)), second=0, microsecond=0)
+            if candidate <= now_dt:
+                candidate += timedelta(days=1)
+            return int(candidate.timestamp() * 1000)
+        for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M:%S"):
+            try:
+                dt = datetime.strptime(sv, fmt)
+                return int(dt.timestamp() * 1000)
+            except ValueError:
+                pass
+        raise ValueError(f"Invalid one-time schedule: {sv}")
+
+    if st == "cron":
+        parts = sv.split()
+        if len(parts) != 5:
+            raise ValueError(f"Cron must have 5 fields (min hour dom mon dow): {sv}")
+        m_f, h_f, dom_f, mon_f, dow_f = parts
+        candidate = now_dt.replace(second=0, microsecond=0) + timedelta(minutes=1)
+        for _ in range(60 * 24 * 35):  # search up to 35 days ahead
+            py_dow = (candidate.weekday() + 1) % 7  # 0=Sunday..6=Saturday
+            if (
+                _match_cron_field(m_f, candidate.minute)
+                and _match_cron_field(h_f, candidate.hour)
+                and _match_cron_field(dom_f, candidate.day)
+                and _match_cron_field(mon_f, candidate.month)
+                and _match_cron_field(dow_f, py_dow)
+            ):
+                return int(candidate.timestamp() * 1000)
+            candidate += timedelta(minutes=1)
+        raise ValueError(f"No cron match within 35 days: {sv}")
+
+    raise ValueError(f"Unknown schedule_type: {schedule_type}")
+
+
+class MemoryVectorStore:
+    def __init__(self, db_path: Optional[str] = None, api_key_getter=None):
+        self.db_path = db_path if db_path is not None else get_workspace_paths()["db_path"]
+        self.api_key_getter = api_key_getter or (lambda: "")
+        self._lock = threading.RLock()
+        self.intelligence_engine: Any = None
+        parent = os.path.dirname(os.path.abspath(self.db_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        self._init_db()
+
+    @contextmanager
+    def _connect(self):
+        conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def _init_db(self) -> None:
+        with self._lock, self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS memories (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    category TEXT NOT NULL DEFAULT 'fact',
+                    content TEXT NOT NULL,
+                    tags TEXT NOT NULL DEFAULT '',
+                    importance INTEGER NOT NULL DEFAULT 3,
+                    local_vec TEXT NOT NULL,
+                    api_vec TEXT,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS user_profile (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS cron_jobs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT NOT NULL,
+                    instruction TEXT NOT NULL,
+                    schedule_type TEXT NOT NULL,
+                    schedule_value TEXT NOT NULL,
+                    next_run_at INTEGER NOT NULL,
+                    last_run_at INTEGER,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    auto_execute INTEGER NOT NULL DEFAULT 0,
+                    action_type TEXT NOT NULL DEFAULT 'agent',
+                    action_target TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS cron_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_id INTEGER NOT NULL,
+                    started_at INTEGER NOT NULL,
+                    outcome TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS cron_runs_job ON cron_runs(job_id, id);
+                CREATE TABLE IF NOT EXISTS task_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,
+                    state TEXT NOT NULL, started_at INTEGER NOT NULL, summary TEXT NOT NULL DEFAULT '',
+                    steps TEXT NOT NULL DEFAULT '[]'
+                );
+                """
+            )
+            for col, default in (("action_type", "'agent'"), ("action_target", "''")):
+                try:
+                    conn.execute(f"ALTER TABLE cron_jobs ADD COLUMN {col} TEXT NOT NULL DEFAULT {default}")
+                except sqlite3.OperationalError:
+                    pass
+            # Safe additive upgrade: backup existing DB once before first intelligence migration
+            try:
+                has_mig = conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
+                ).fetchone()
+                if not has_mig:
+                    backup_database_before_migration(self.db_path)
+            except Exception:
+                pass
+            ensure_intelligence_schema(conn)
+
+    def create_task(self, title: str) -> int:
+        with self._lock, self._connect() as conn:
+            task_id = conn.execute(
+                "INSERT INTO task_runs(title,state,started_at) VALUES (?, 'queued', ?)",
+                (title[:160], int(time.time() * 1000)),
+            ).lastrowid
+            conn.execute("""DELETE FROM task_runs WHERE state NOT IN ('queued','running')
+                            AND id NOT IN (SELECT id FROM task_runs ORDER BY id DESC LIMIT 50)""")
+            return int(task_id)
+
+    def update_task(self, task_id: int, state: str, summary: str = "") -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute("UPDATE task_runs SET state=?, summary=? WHERE id=?",
+                         (state, summary[:1200], task_id))
+
+    def add_task_step(self, task_id: int, name: str, outcome: str) -> None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT steps FROM task_runs WHERE id=?", (task_id,)).fetchone()
+            steps = json.loads(row["steps"])
+            steps.append({"tool": name, "outcome": outcome})
+            conn.execute("UPDATE task_runs SET steps=? WHERE id=?", (json.dumps(steps[-60:]), task_id))
+
+    def list_tasks(self):
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("SELECT * FROM task_runs ORDER BY id DESC LIMIT 50").fetchall()
+        return [{**dict(row), "steps": json.loads(row["steps"])} for row in rows]
+
+    def interrupt_unfinished_tasks(self):
+        with self._lock, self._connect() as conn:
+            conn.execute("""UPDATE task_runs SET state='interrupted',
+                         summary='Backend restarted before the task finished.'
+                         WHERE state IN ('queued','running')""")
+
+    def clear_finished_tasks(self):
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM task_runs WHERE state NOT IN ('queued','running')")
+
+    # ---- Vector Memories ----
+    def save_memory(
+        self,
+        content: str,
+        category: str = "fact",
+        importance: int = 3,
+        tags: str = "",
+        use_api_embedding: bool = True,
+    ) -> Dict[str, Any]:
+        now_ms = int(time.time() * 1000)
+        clean = content.strip()
+        if not clean:
+            return {"ok": False, "error": "Empty memory content"}
+
+        local_vec = compute_local_vector(clean + " " + tags)
+        api_vec = None
+        if use_api_embedding:
+            key = self.api_key_getter() or ""
+            if key:
+                api_vec = compute_gemini_embedding(clean, key)
+
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO memories (category, content, tags, importance, local_vec, api_vec, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    category.strip() or "fact",
+                    clean,
+                    tags.strip(),
+                    max(1, min(5, int(importance))),
+                    json.dumps(local_vec),
+                    json.dumps(api_vec) if api_vec else None,
+                    now_ms,
+                    now_ms,
+                ),
+            )
+            mem_id = cur.lastrowid
+        if self.intelligence_engine is not None:
+            try:
+                self.intelligence_engine.observe(
+                    source="save_memory",
+                    content=clean,
+                    domain=category.strip() or "general",
+                    memory_id=int(mem_id),
+                    metadata={"tags": tags.strip(), "importance": importance},
+                )
+            except Exception:
+                pass
+        return {
+            "ok": True,
+            "id": mem_id,
+            "category": category,
+            "hasCloudVector": api_vec is not None,
+        }
+
+    def search_memories(
+        self,
+        query: str,
+        category: Optional[str] = None,
+        limit: int = 8,
+        use_api_embedding: bool = True,
+    ) -> List[Dict[str, Any]]:
+        q = query.strip()
+        q_local = compute_local_vector(q)
+        q_api = None
+        if use_api_embedding and q:
+            key = self.api_key_getter() or ""
+            if key:
+                q_api = compute_gemini_embedding(q, key)
+
+        sql = "SELECT * FROM memories"
+        params: Tuple[Any, ...] = ()
+        if category and category.strip():
+            sql += " WHERE lower(category) = lower(?)"
+            params = (category.strip(),)
+
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+
+        q_words = {w for w in re.findall(r"\w+", q.lower()) if len(w) >= 2}
+        scored: List[Tuple[float, Dict[str, Any]]] = []
+        for r in rows:
+            content = r["content"]
+            local_vec = json.loads(r["local_vec"])
+            api_vec = json.loads(r["api_vec"]) if r["api_vec"] else None
+
+            if q_api is not None and api_vec is not None:
+                vec_sim = cosine_similarity(q_api, api_vec)
+            else:
+                vec_sim = cosine_similarity(q_local, local_vec)
+
+            c_words = set(re.findall(r"\w+", (content + " " + r["tags"]).lower()))
+            overlap = (len(q_words & c_words) / len(q_words)) if q_words else 0.0
+            if q and overlap == 0 and vec_sim < (0.65 if q_api is not None and api_vec is not None else 0.42):
+                continue
+            imp_boost = (r["importance"] - 1) * 0.03
+            score = (vec_sim * 0.72) + (overlap * 0.28) + imp_boost
+
+            scored.append(
+                (
+                    score,
+                    {
+                        "id": r["id"],
+                        "category": r["category"],
+                        "content": content,
+                        "tags": r["tags"],
+                        "importance": r["importance"],
+                        "score": round(score, 4),
+                        "createdAt": r["created_at"],
+                    },
+                )
+            )
+
+        scored.sort(key=lambda x: x[0], reverse=True)
+        return [item for _, item in scored[: max(1, min(limit, 30))]]
+
+    def list_recent_memories(self, limit: int = 30) -> List[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, category, content, tags, importance, created_at FROM memories ORDER BY updated_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def delete_memory(self, mem_id: int) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM memories WHERE id = ?", (int(mem_id),))
+            return cur.rowcount > 0
+
+    # ---- Core Profile ----
+    def set_profile(self, key: str, value: str) -> Dict[str, Any]:
+        now_ms = int(time.time() * 1000)
+        k = key.strip().lower()
+        v = value.strip()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO user_profile (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                """,
+                (k, v, now_ms),
+            )
+        return {"ok": True, "key": k, "value": v}
+
+    def get_profile(self) -> Dict[str, str]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("SELECT key, value FROM user_profile ORDER BY key").fetchall()
+        return {r["key"]: r["value"] for r in rows}
+
+    # ---- Cron Jobs & Reminders ----
+    def create_cron_job(
+        self,
+        title: str,
+        instruction: str,
+        schedule_type: str,
+        schedule_value: str,
+        auto_execute: bool = False,
+        action_type: str = "agent",
+        action_target: str = "",
+    ) -> Dict[str, Any]:
+        now_ms = int(time.time() * 1000)
+        norm_type = _normalize_schedule_type(schedule_type)
+        next_run = compute_next_run_ms(norm_type, schedule_value, now_ms)
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO cron_jobs (title, instruction, schedule_type, schedule_value, next_run_at, enabled, auto_execute, action_type, action_target, created_at)
+                VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+                """,
+                (
+                    title.strip(),
+                    instruction.strip(),
+                    norm_type,
+                    schedule_value.strip(),
+                    next_run,
+                    1 if auto_execute else 0,
+                    (action_type or "agent").strip(),
+                    (action_target or "").strip(),
+                    now_ms,
+                ),
+            )
+            jid = cur.lastrowid
+        return {
+            "ok": True,
+            "id": jid,
+            "title": title,
+            "nextRunAt": next_run,
+            "nextRunFormatted": datetime.fromtimestamp(next_run / 1000.0).strftime("%Y-%m-%d %H:%M:%S"),
+        }
+
+    def list_cron_jobs(self, include_disabled: bool = True) -> List[Dict[str, Any]]:
+        sql = """SELECT cron_jobs.*, (SELECT outcome FROM cron_runs WHERE job_id=cron_jobs.id
+                 ORDER BY id DESC LIMIT 1) AS lastOutcome FROM cron_jobs"""
+        if not include_disabled:
+            sql += " WHERE enabled = 1"
+        sql += " ORDER BY next_run_at ASC"
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(sql).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["nextRunFormatted"] = datetime.fromtimestamp(r["next_run_at"] / 1000.0).strftime("%Y-%m-%d %H:%M:%S")
+            out.append(d)
+        return out
+
+    def toggle_cron_job(self, job_id: int, enabled: bool) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE cron_jobs SET enabled = ? WHERE id = ?",
+                (1 if enabled else 0, int(job_id)),
+            )
+            return cur.rowcount > 0
+
+    def record_cron_run(self, job_id: int, outcome: str) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute("INSERT INTO cron_runs(job_id, started_at, outcome) VALUES (?, ?, ?)",
+                         (job_id, int(time.time() * 1000), outcome))
+            conn.execute("""DELETE FROM cron_runs WHERE job_id=? AND id NOT IN
+                         (SELECT id FROM cron_runs WHERE job_id=? ORDER BY id DESC LIMIT 50)""",
+                         (job_id, job_id))
+
+    def delete_cron_job(self, job_id: int) -> bool:
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM cron_runs WHERE job_id=?", (job_id,))
+            cur = conn.execute("DELETE FROM cron_jobs WHERE id = ?", (int(job_id),))
+            return cur.rowcount > 0
+
+    def poll_due_jobs(self, now_ms: Optional[int] = None) -> List[Dict[str, Any]]:
+        now = now_ms or int(time.time() * 1000)
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM cron_jobs WHERE enabled = 1 AND next_run_at <= ? ORDER BY next_run_at ASC",
+                (now,),
+            ).fetchall()
+            due: List[Dict[str, Any]] = []
+            for r in rows:
+                due.append(dict(r))
+                stype = r["schedule_type"]
+                if stype == "once":
+                    conn.execute(
+                        "UPDATE cron_jobs SET enabled = 0, last_run_at = ? WHERE id = ?",
+                        (now, r["id"]),
+                    )
+                else:
+                    try:
+                        nxt = compute_next_run_ms(stype, r["schedule_value"], now)
+                        conn.execute(
+                            "UPDATE cron_jobs SET next_run_at = ?, last_run_at = ? WHERE id = ?",
+                            (nxt, now, r["id"]),
+                        )
+                    except Exception:
+                        conn.execute(
+                            "UPDATE cron_jobs SET enabled = 0, last_run_at = ? WHERE id = ?",
+                            (now, r["id"]),
+                        )
+        return due
+
+    def build_context_snapshot(self, query: str = "") -> str:
+        profile = self.get_profile()
+        recent = (self.search_memories(query, limit=6, use_api_embedding=False)
+                  if query.strip() else self.list_recent_memories(limit=12))
+        jobs = self.list_cron_jobs(include_disabled=False)[:6]
+        lines = []
+        if profile:
+            lines.append("User Profile Facts: " + "; ".join(f"{k}={v}" for k, v in profile.items()))
+        if recent:
+            lines.append("Relevant Memories:" if query.strip() else "Recent/Important Memories:")
+            for m in recent:
+                lines.append(f"- [{m['category']}] {m['content']}")
+        if jobs:
+            lines.append("Upcoming Reminders / Cron Jobs:")
+            for j in jobs:
+                lines.append(f"- #{j['id']} {j['title']} ({j['schedule_type']} @ {j['nextRunFormatted']})")
+        if self.intelligence_engine is not None:
+            try:
+                intel_ctx = self.intelligence_engine.build_agent_context(query=query)
+                if intel_ctx:
+                    lines.append(intel_ctx)
+            except Exception:
+                pass
+        return "\n".join(lines)

@@ -1,0 +1,532 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { api } from "../api";
+import {
+  listBrowserMicrophones,
+  WebAudioEngine,
+  type BrowserMicDevice,
+} from "../audio/webAudioEngine";
+import type {
+  AgentState,
+  AudioDevicesCatalog,
+  ChromeProfileInfo,
+  CronJobItem,
+  EnvSources,
+  LogEntry,
+  MemoryItem,
+  PcSettings,
+  SnapshotPayload,
+  TelemetryData,
+  ToastItem,
+  TaskRun,
+} from "../types";
+
+const DEFAULT_SETTINGS: PcSettings = {
+  api_key: "",
+  model_id: "gemini-4-live",
+  voice_name: "Aoede",
+  language_mode: "Hinglish (Hindi + English)",
+  send_screenshots: true,
+  confirm_sensitive: true,
+  approval_level: "balanced",
+  global_hotkey: "ctrl+alt+g",
+  inception_api_key: "",
+  inception_model_id: "mercury-3",
+  use_inception_for_non_voice: true,
+  tavily_api_key: "",
+  mercury_reasoning_effort: "high",
+  input_device: "auto",
+  output_device: "auto",
+  chrome_profile: "auto",
+  browser_headed: true,
+  wake_word_enabled: true,
+  wake_word_mode: "both",
+  wake_word_threshold: 0.45,
+  mic_noise_gate: 0.0,
+};
+
+const DEFAULT_TELEMETRY: TelemetryData = {
+  cpuPercent: 0,
+  ramPercent: 0,
+  ramUsedGB: 0,
+  ramTotalGB: 0,
+  batteryPercent: null,
+  powerPlugged: null,
+  screenWidth: 0,
+  screenHeight: 0,
+  activeWindow: "Desktop",
+};
+
+export function useAgentSocket() {
+  const [wsConnected, setWsConnected] = useState(false);
+  const [state, setState] = useState<AgentState>("idle");
+  const [statusText, setStatusText] = useState("Connecting to Rose PC Backend...");
+  const [muted, setMuted] = useState(false);
+  const [liveConnected, setLiveConnected] = useState(false);
+  const [micAmp, setMicAmp] = useState(0);
+  const [speakerAmp, setSpeakerAmp] = useState(0);
+
+  const [settings, setSettings] = useState<PcSettings>(DEFAULT_SETTINGS);
+  const [envSources, setEnvSources] = useState<EnvSources>({
+    api_key: false,
+    inception_api_key: false,
+    tavily_api_key: false,
+  });
+  const [availableVoices, setAvailableVoices] = useState<string[]>([
+    "Aoede",
+    "Charon",
+    "Fenrir",
+    "Kore",
+    "Puck",
+  ]);
+  const [languageModes, setLanguageModes] = useState<string[]>([
+    "Hinglish (Hindi + English)",
+    "Hindi",
+    "English",
+  ]);
+  const [discoveredModels, setDiscoveredModels] = useState<string[]>(["gemini-4-live"]);
+  const [discoveredInceptionModels, setDiscoveredInceptionModels] = useState<string[]>([
+    "mercury-3",
+    "mercury-2.5",
+    "mercury-2",
+  ]);
+  const [audioDevices, setAudioDevices] = useState<AudioDevicesCatalog>({
+    inputs: [],
+    outputs: [],
+  });
+  const [activeInput, setActiveInput] = useState("");
+  const [activeOutput, setActiveOutput] = useState("");
+  const [browserMics, setBrowserMics] = useState<BrowserMicDevice[]>([]);
+  const [chromeProfiles, setChromeProfiles] = useState<ChromeProfileInfo[]>([]);
+  const [activeChromeProfile, setActiveChromeProfile] = useState<string>("Default");
+  const [mainChromeProfile, setMainChromeProfile] = useState<string>("Default");
+  const [browserDashboardUrl, setBrowserDashboardUrl] = useState("http://127.0.0.1:4848");
+  const [wakeAvailable, setWakeAvailable] = useState(false);
+  const [wakeArmed, setWakeArmed] = useState(false);
+  const [wakeBanner, setWakeBanner] = useState<{ word: string; score: number } | null>(null);
+  const [cdpChromeConnected, setCdpChromeConnected] = useState(false);
+  const [realChromeSyncEnabled, setRealChromeSyncEnabled] = useState(false);
+  const [pcAgents, setPcAgents] = useState<import("../types").PcAgentInfo[]>([]);
+  const [workspaceRoot, setWorkspaceRoot] = useState<string>("");
+  const [intelligenceOverview, setIntelligenceOverview] = useState<import("../types").IntelligenceOverview | null>(null);
+  const [vaultEntries, setVaultEntries] = useState<import("../types").VaultEntryMeta[]>([]);
+  const [liveVision, setLiveVision] = useState<{
+    imageBase64: string;
+    activeWindow: string;
+    ts: string;
+  } | null>(null);
+
+  const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [tasks, setTasks] = useState<TaskRun[]>([]);
+  const [telemetry, setTelemetry] = useState<TelemetryData>(DEFAULT_TELEMETRY);
+  const [memories, setMemories] = useState<MemoryItem[]>([]);
+  const [cronJobs, setCronJobs] = useState<CronJobItem[]>([]);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+
+  const wsRef = useRef<WebSocket | null>(null);
+  const clientId = useRef("");
+  const [ownsAudio, setOwnsAudio] = useState(false);
+  const audioRef = useRef<WebAudioEngine>(new WebAudioEngine());
+  const settingsRef = useRef<PcSettings>(DEFAULT_SETTINGS);
+  const mutedRef = useRef(false);
+  const toastSeq = useRef(0);
+
+  const pushToast = useCallback((level: ToastItem["level"], message: string) => {
+    toastSeq.current += 1;
+    const id = toastSeq.current;
+    setToasts((prev) => [...prev, { id, level, message }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4200);
+  }, []);
+
+  const applySnapshot = useCallback((snap: SnapshotPayload) => {
+    setState(snap.state);
+    setStatusText(snap.status);
+    setMuted(snap.muted);
+    setLiveConnected(snap.liveConnected);
+    setOwnsAudio(Boolean(snap.audioOwner && snap.audioOwner === clientId.current));
+    setSettings(snap.settings);
+    settingsRef.current = snap.settings;
+    if (snap.envSources) setEnvSources(snap.envSources);
+    setAvailableVoices(snap.availableVoices);
+    setLanguageModes(snap.languageModes);
+    setDiscoveredModels(snap.discoveredModels);
+    setDiscoveredInceptionModels(snap.discoveredInceptionModels);
+    if (snap.audioDevices) setAudioDevices(snap.audioDevices);
+    if (snap.chromeProfiles) setChromeProfiles(snap.chromeProfiles);
+    if (snap.activeChromeProfile) setActiveChromeProfile(snap.activeChromeProfile);
+    if (snap.mainChromeProfile) setMainChromeProfile(snap.mainChromeProfile);
+    if (snap.browserDashboardUrl) setBrowserDashboardUrl(snap.browserDashboardUrl);
+    if (typeof snap.wakeAvailable === "boolean") setWakeAvailable(snap.wakeAvailable);
+    if (typeof snap.cdpChromeConnected === "boolean") setCdpChromeConnected(snap.cdpChromeConnected);
+    if (typeof snap.realChromeSyncEnabled === "boolean") setRealChromeSyncEnabled(snap.realChromeSyncEnabled);
+    if (snap.pcAgents) setPcAgents(snap.pcAgents);
+    if (snap.workspaceRoot) setWorkspaceRoot(snap.workspaceRoot);
+    if (snap.intelligenceOverview) setIntelligenceOverview(snap.intelligenceOverview);
+    if (snap.vaultEntries) setVaultEntries(snap.vaultEntries);
+    if (snap.activeInput) setActiveInput(snap.activeInput);
+    if (snap.activeOutput) setActiveOutput(snap.activeOutput);
+    setLogs(snap.logs);
+    setTasks(snap.tasks || []);
+    setTelemetry(snap.telemetry);
+    setMemories(snap.memories);
+    setCronJobs(snap.cronJobs);
+  }, []);
+
+  const refreshVault = useCallback(async () => {
+    try {
+      const v = await api.getVaultEntries();
+      setVaultEntries(v.entries || []);
+    } catch {
+      // ignore transient failures
+    }
+  }, []);
+
+  const refreshIntelligence = useCallback(async () => {
+    try {
+      const ov = await api.getIntelligenceOverview();
+      setIntelligenceOverview(ov);
+    } catch {
+      // ignore transient poll failures
+    }
+  }, []);
+
+  const refreshData = useCallback(async (memQuery = "") => {
+    try {
+      const [memRes, cronRes] = await Promise.all([
+        api.getMemories(memQuery),
+        api.getCronJobs(),
+      ]);
+      setMemories(memRes.items);
+      setCronJobs(cronRes.items);
+    } catch {
+      // ignore transient poll failures
+    }
+  }, []);
+
+  const refreshBrowserMics = useCallback(async () => {
+    try {
+      const list = await listBrowserMicrophones();
+      setBrowserMics(list);
+    } catch {
+      // ignore if mediaDevices unavailable
+    }
+  }, []);
+
+  const ensureBrowserAudioStarted = useCallback(async () => {
+    const eng = audioRef.current;
+    if (eng.isRunning) return true;
+    try {
+      const label = await eng.start({
+        deviceId: settingsRef.current.input_device,
+        muted: mutedRef.current,
+        onMicPcm: (buf) => {
+          const ws = wsRef.current;
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(buf);
+          }
+        },
+        onMicAmp: (amp) => setMicAmp(amp),
+        onSpeakerAmp: (amp) => setSpeakerAmp(amp),
+      });
+      setActiveInput(label);
+      void refreshBrowserMics();
+      return true;
+    } catch (e) {
+      eng.stop();
+      const msg = e instanceof Error ? e.message : String(e);
+      pushToast("error", `Browser Mic error: ${msg}`);
+      return false;
+    }
+  }, [pushToast, refreshBrowserMics]);
+
+  const startLiveSession = useCallback(async () => {
+    if (!clientId.current) throw new Error("Wait for the dashboard to connect.");
+    if (!(await ensureBrowserAudioStarted())) return;
+    if (settingsRef.current.wake_word_enabled) {
+      setWakeArmed(true);
+    }
+    try {
+      const res = await api.startSession(clientId.current);
+      if (!res.ok) throw new Error(res.error || "Voice session could not start.");
+    } catch (error) {
+      audioRef.current.stop();
+      setActiveInput("");
+      throw error;
+    }
+  }, [ensureBrowserAudioStarted]);
+
+  const stopLiveSession = useCallback(async () => {
+    await api.stopSession();
+  }, []);
+
+  const toggleWakeArmed = useCallback(async () => {
+    if (wakeArmed) {
+      setWakeArmed(false);
+      if (!ownsAudio) {
+        audioRef.current.stop();
+        setActiveInput("");
+      }
+      return;
+    }
+    if (!settingsRef.current.wake_word_enabled) {
+      pushToast("warn", "Enable Wake Word in Settings first.");
+      return;
+    }
+    const ok = await ensureBrowserAudioStarted();
+    if (ok) {
+      setWakeArmed(true);
+      pushToast("info", "Hands-free wake listening active — say 'Hey Jarvis' or 'Hey Rose'!");
+    }
+  }, [wakeArmed, ownsAudio, ensureBrowserAudioStarted, pushToast]);
+
+  const testBrowserMic = useCallback(
+    async (deviceId: string) => {
+      const res = await audioRef.current.testMic(deviceId);
+      await refreshBrowserMics();
+      return res;
+    },
+    [refreshBrowserMics]
+  );
+
+  useEffect(() => {
+    settingsRef.current = settings;
+    audioRef.current.setNoiseGate(settings.mic_noise_gate || 0);
+  }, [settings]);
+
+  useEffect(() => {
+    mutedRef.current = muted;
+    audioRef.current.setMuted(muted);
+  }, [muted]);
+
+  useEffect(() => {
+    const activeVoice = ownsAudio && (liveConnected || state === "connecting");
+    const passiveWake =
+      wakeArmed &&
+      settings.wake_word_enabled &&
+      wakeAvailable &&
+      wsConnected &&
+      (state === "idle" || state === "error");
+    if (!activeVoice && !passiveWake) {
+      if (audioRef.current.isRunning) {
+        audioRef.current.stop();
+        setActiveInput("");
+      }
+    } else {
+      void ensureBrowserAudioStarted();
+    }
+  }, [
+    ownsAudio,
+    liveConnected,
+    state,
+    wakeArmed,
+    settings.wake_word_enabled,
+    wakeAvailable,
+    wsConnected,
+    ensureBrowserAudioStarted,
+  ]);
+
+  useEffect(() => {
+    void refreshBrowserMics();
+    const md = navigator.mediaDevices;
+    if (!md?.addEventListener) return;
+    const onChange = () => void refreshBrowserMics();
+    md.addEventListener("devicechange", onChange);
+    return () => md.removeEventListener("devicechange", onChange);
+  }, [refreshBrowserMics]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let reconnectTimer: number | undefined;
+
+    const connect = async () => {
+      let wsPort = 8766;
+      try {
+        const snap = await api.getSnapshot();
+        if (cancelled) return;
+        applySnapshot(snap);
+        wsPort = snap.wsPort || 8766;
+      } catch {
+        setStatusText("Waiting for Python PC backend on 127.0.0.1:8765...");
+      }
+
+      const ws = new WebSocket(`ws://127.0.0.1:${wsPort}`);
+      ws.binaryType = "arraybuffer";
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        if (!cancelled) setWsConnected(true);
+      };
+
+      ws.onclose = () => {
+        if (cancelled) return;
+        clientId.current = "";
+        setOwnsAudio(false);
+        audioRef.current.stop();
+        setActiveInput("");
+        setLiveConnected(false);
+        setState("idle");
+        setWsConnected(false);
+        reconnectTimer = window.setTimeout(connect, 2000);
+      };
+
+      ws.onerror = () => {
+        ws.close();
+      };
+
+      ws.onmessage = (evt) => {
+        if (evt.data instanceof ArrayBuffer) {
+          void audioRef.current.playPcm24k(evt.data);
+          return;
+        }
+        try {
+          const msg = JSON.parse(String(evt.data));
+          switch (msg.type) {
+            case "tasks":
+              setTasks(msg.tasks as TaskRun[]);
+              break;
+            case "snapshot":
+              clientId.current = String(msg.clientId || "");
+              applySnapshot(msg.snapshot as SnapshotPayload);
+              break;
+            case "state":
+              setOwnsAudio(Boolean(msg.audioOwner && msg.audioOwner === clientId.current));
+              setState(msg.state as AgentState);
+              setStatusText(String(msg.status || ""));
+              setMuted(Boolean(msg.muted));
+              setLiveConnected(Boolean(msg.liveConnected));
+              break;
+            case "audio_flush":
+              audioRef.current.flushPlayback();
+              break;
+            case "wake_detected": {
+              const word = String(msg.word || "Hey Jarvis");
+              const score = Number(msg.score || 0);
+              void audioRef.current.playWakeChime();
+              setWakeBanner({ word, score });
+              pushToast("info", `Wake detected: ${word} (${Math.round(score * 100)}%)`);
+              window.setTimeout(() => setWakeBanner(null), 3500);
+              break;
+            }
+            case "vision_frame":
+              setLiveVision({
+                imageBase64: String(msg.imageBase64 || ""),
+                activeWindow: String(msg.activeWindow || "Desktop"),
+                ts: String(msg.ts || ""),
+              });
+              break;
+            case "amplitude":
+              if (!audioRef.current.isRunning) {
+                setMicAmp(Number(msg.mic || 0));
+                setSpeakerAmp(Number(msg.speaker || 0));
+              }
+              break;
+            case "telemetry":
+              setTelemetry(msg.telemetry as TelemetryData);
+              break;
+            case "settings":
+              setSettings(msg.settings as PcSettings);
+              break;
+            case "log": {
+              const entry = msg.entry as LogEntry;
+              setLogs((prev) => {
+                if (prev.some((x) => x.id === entry.id)) return prev;
+                return [...prev.slice(-299), entry];
+              });
+              break;
+            }
+            case "log_update": {
+              const entry = msg.entry as LogEntry;
+              setLogs((prev) => {
+                const idx = prev.findIndex((x) => x.id === entry.id);
+                if (idx === -1) return [...prev.slice(-299), entry];
+                const next = [...prev];
+                next[idx] = entry;
+                return next;
+              });
+              break;
+            }
+            case "data_changed":
+              void refreshData();
+              break;
+            case "intelligence_changed":
+              void refreshIntelligence();
+              break;
+            case "vault_changed":
+              void refreshVault();
+              break;
+            case "toast":
+              pushToast(
+                (msg.level as ToastItem["level"]) || "info",
+                String(msg.message || "")
+              );
+              break;
+          }
+        } catch {
+          // ignore malformed event
+        }
+      };
+    };
+
+    void connect();
+
+    return () => {
+      cancelled = true;
+      if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      audioRef.current.stop();
+      wsRef.current?.close();
+    };
+  }, [applySnapshot, pushToast, refreshData]);
+
+  return {
+    wsConnected,
+    state,
+    statusText,
+    muted,
+    liveConnected,
+    micAmp,
+    speakerAmp,
+    settings,
+    setSettings,
+    envSources,
+    availableVoices,
+    languageModes,
+    discoveredModels,
+    setDiscoveredModels,
+    discoveredInceptionModels,
+    setDiscoveredInceptionModels,
+    audioDevices,
+    browserMics,
+    chromeProfiles,
+    activeChromeProfile,
+    mainChromeProfile,
+    browserDashboardUrl,
+    wakeAvailable,
+    wakeArmed,
+    wakeBanner,
+    cdpChromeConnected,
+    realChromeSyncEnabled,
+    pcAgents,
+    workspaceRoot,
+    intelligenceOverview,
+    refreshIntelligence,
+    vaultEntries,
+    refreshVault,
+    setCdpChromeConnected,
+    liveVision,
+    toggleWakeArmed,
+    activeInput,
+    activeOutput,
+    startLiveSession,
+    stopLiveSession,
+    testBrowserMic,
+    logs,
+    tasks,
+    telemetry,
+    memories,
+    cronJobs,
+    toasts,
+    pushToast,
+    refreshData,
+  };
+}

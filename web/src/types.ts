@@ -1,0 +1,257 @@
+export type AgentState =
+  | "idle"
+  | "connecting"
+  | "listening"
+  | "speaking"
+  | "acting"
+  | "error";
+
+export type UiMode = "normal" | "jarvis";
+export type ActiveTab = "voice" | "tasks" | "memory" | "intelligence" | "vault" | "settings";
+
+export interface TaskRun {
+  id: number;
+  title: string;
+  started_at: number;
+  state: "queued" | "running" | "answered" | "failed" | "cancelled" | "interrupted";
+  summary: string;
+  steps: { tool: string; outcome: "returned" | "verified" | "failed" }[];
+}
+
+export interface PcSettings {
+  api_key: string;
+  model_id: string;
+  voice_name: string;
+  language_mode: string;
+  send_screenshots: boolean;
+  confirm_sensitive: boolean;
+  approval_level: "ask" | "balanced" | "full_auto" | "full_access";
+  global_hotkey: string;
+  inception_api_key: string;
+  inception_model_id: string;
+  use_inception_for_non_voice: boolean;
+  tavily_api_key: string;
+  mercury_reasoning_effort: string;
+  input_device: string;
+  output_device: string;
+  chrome_profile: string;
+  browser_headed: boolean;
+  wake_word_enabled: boolean;
+  wake_word_mode: string;
+  wake_word_threshold: number;
+  mic_noise_gate: number;
+}
+
+export interface ChromeProfileInfo {
+  id: string;
+  label: string;
+  name?: string;
+  email?: string;
+  isMain?: boolean;
+}
+
+export interface PcAgentInfo {
+  id: string;
+  label: string;
+  domains: string[];
+  installed: boolean;
+  cliPath?: string | null;
+  appName?: string | null;
+  headlessCapable?: boolean;
+  currentlyOpen?: boolean;
+  summary?: string;
+}
+
+export interface AudioDeviceInfo {
+  index: number;
+  name: string;
+  hostapi: string;
+  label: string;
+  defaultSamplerate: number;
+  priority: number;
+}
+
+export interface AudioDevicesCatalog {
+  inputs: AudioDeviceInfo[];
+  outputs: AudioDeviceInfo[];
+}
+
+export interface LogEntry {
+  id: number;
+  ts: string;
+  who: string;
+  text: string;
+  kind: "chat" | "action" | "system" | "error" | "reminder";
+}
+
+export interface TelemetryData {
+  cpuPercent: number;
+  ramPercent: number;
+  ramUsedGB: number;
+  ramTotalGB: number;
+  batteryPercent: number | null;
+  powerPlugged: boolean | null;
+  screenWidth: number;
+  screenHeight: number;
+  activeWindow: string;
+}
+
+export interface MemoryItem {
+  id: number;
+  category: string;
+  content: string;
+  tags: string;
+  importance: number;
+  created_at: number;
+  score?: number;
+}
+
+export interface CronJobItem {
+  id: number;
+  title: string;
+  instruction: string;
+  schedule_type: string;
+  schedule_value: string;
+  enabled: number;
+  auto_execute: number;
+  action_type: string;
+  action_target: string;
+  next_run_at: number;
+  nextRunFormatted: string;
+  lastOutcome?: string | null;
+}
+
+export interface EnvSources {
+  api_key: boolean;
+  inception_api_key: boolean;
+  tavily_api_key: boolean;
+}
+
+export interface IntelligenceOverview {
+  controls: {
+    learningPaused: boolean;
+    maxAutonomyLevel: number;
+    maxAutonomyLabel: string;
+    allowLlmEnrichment: boolean;
+    consentTemporalTracking: boolean;
+    consentProactiveRecommendations: boolean;
+    activeModelVersion: string;
+  };
+  knowledgeGraph: {
+    entities: { id: number; type: string; name: string; description: string; confidence: number; epistemicLevel: string }[];
+    relationships: {
+      id: number;
+      source: { name: string; type: string };
+      relation: string;
+      target: { name: string; type: string };
+      contextScope: string;
+      confidence: number;
+      epistemicLevel: string;
+      version: number;
+      evidence: { source?: string; note?: string }[];
+    }[];
+    totalEntities: number;
+    totalRelationships: number;
+  };
+  temporal: {
+    totalObservations: number;
+    activeDays: number;
+    consistencyScore: number;
+    sufficientEvidence: boolean;
+    hourlyDistribution: number[];
+    topDomains: { domain: string; count: number }[];
+    recurringActivities: { subject: string; count: number; medianIntervalHours: number; cadence: string }[];
+  };
+  behaviourChanges: { id: number; changeType: string; subject: string; summary: string; classification: string; confidence: number; supportCount: number }[];
+  goals: { id: number; title: string; horizon: string; project: string; description: string; status: string; progressPct: number; recentProgress: { note: string }[] }[];
+  projects?: {
+    id: number;
+    name: string;
+    rootPath: string;
+    lastAgent: string;
+    lastSessionId: string;
+    lastSessionTitle: string;
+    lastPrompt: string;
+    lastSummary: string;
+    openCount: number;
+    lastActiveAt: number;
+    history: { id: number; agentId: string; sessionId: string; action: string; summary: string; recordedAt: number }[];
+  }[];
+  codingSessions?: {
+    id: number;
+    agentId: string;
+    sessionKey: string;
+    sessionTitle: string;
+    workingDir: string;
+    lastSummary: string;
+    isExternal: boolean;
+    lastUsedAt: number;
+  }[];
+  recommendations: { id: number; category: string; title: string; rationale: string; score: number; confidence: number; autonomyLabel: string; status: string }[];
+  causalHypotheses: { id: number; phenomenon: string; proposedCause: string; counterfactual: string; relationshipNature: string; confidence: number; supportingEvidence: string[]; contradictingEvidence: string[] }[];
+  userModel: {
+    sections: Record<string, { id: number; key: string; value: string; contextScope: string; epistemicLevel: string; confidence: number; evidence: { source?: string; note?: string }[] }[]>;
+    totalEntries: number;
+  };
+  quality: {
+    calibration: { evaluatedCount: number; accuracy: number | null; brierScore: number | null; driftDetected: boolean };
+    recommendationUsefulness: number | null;
+    learningFailures: number;
+    preferenceConflictsResolved: number;
+    avgProcessingLatencyMs: number;
+    recentLearningBatches: { batch_id: string; source: string; summary: string; status: string; latency_ms: number }[];
+  };
+}
+
+export interface VaultEntryMeta {
+  id: number;
+  label: string;
+  siteUrl: string;
+  domain: string;
+  hasUsername: boolean;
+  hasEmail: boolean;
+  hasPassword: boolean;
+  lastUsedAt?: number | null;
+  updatedAt?: number;
+}
+
+export interface SnapshotPayload {
+  audioOwner?: string | null;
+  tasks: TaskRun[];
+  state: AgentState;
+  status: string;
+  muted: boolean;
+  liveConnected: boolean;
+  wsPort: number;
+  settings: PcSettings;
+  envSources?: EnvSources;
+  availableVoices: string[];
+  languageModes: string[];
+  discoveredModels: string[];
+  discoveredInceptionModels: string[];
+  audioDevices?: AudioDevicesCatalog;
+  chromeProfiles?: ChromeProfileInfo[];
+  activeChromeProfile?: string;
+  mainChromeProfile?: string;
+  browserDashboardUrl?: string;
+  agentBrowserAvailable?: boolean;
+  wakeAvailable?: boolean;
+  cdpChromeConnected?: boolean;
+  realChromeSyncEnabled?: boolean;
+  workspaceRoot?: string;
+  pcAgents?: PcAgentInfo[];
+  vaultEntries?: VaultEntryMeta[];
+  intelligenceOverview?: IntelligenceOverview;
+  activeInput?: string;
+  activeOutput?: string;
+  logs: LogEntry[];
+  telemetry: TelemetryData;
+  memories: MemoryItem[];
+  cronJobs: CronJobItem[];
+}
+
+export interface ToastItem {
+  id: number;
+  level: "info" | "warn" | "error";
+  message: string;
+}

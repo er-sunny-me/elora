@@ -1,0 +1,503 @@
+import { useEffect, useRef, useState } from "react";
+import {
+  Activity,
+  Camera,
+  Cpu,
+  Globe,
+  Mic,
+  MicOff,
+  Monitor,
+  Play,
+  Send,
+  Sparkles,
+  Square,
+  Terminal,
+  Trash2,
+  Volume2,
+} from "lucide-react";
+import { api } from "../api";
+import type { AgentState, LogEntry, TelemetryData, UiMode } from "../types";
+import { JarvisOrb } from "./JarvisOrb";
+
+interface VoiceConsoleProps {
+  liveConnected: boolean;
+  mode: UiMode;
+  state: AgentState;
+  statusText: string;
+  muted: boolean;
+  micAmp: number;
+  speakerAmp: number;
+  activeInput: string;
+  wakeAvailable: boolean;
+  wakeArmed: boolean;
+  wakeBanner: { word: string; score: number } | null;
+  liveVision: { imageBase64: string; activeWindow: string; ts: string } | null;
+  onToggleWake: () => Promise<void>;
+  onStartLive: () => Promise<void>;
+  onStopLive: () => Promise<void>;
+  logs: LogEntry[];
+  telemetry: TelemetryData;
+  onToast: (level: "info" | "warn" | "error", msg: string) => void;
+}
+
+const QUICK_CHIPS = [
+  { label: "Screen dekho", icon: Monitor },
+  { label: "Browser kholo", icon: Globe },
+  { label: "System status batao", icon: Cpu },
+  { label: "Volume down", icon: Volume2 },
+];
+
+export function VoiceConsole({
+  liveConnected,
+  mode,
+  state,
+  statusText,
+  muted,
+  micAmp,
+  speakerAmp,
+  activeInput,
+  wakeAvailable,
+  wakeArmed,
+  wakeBanner,
+  liveVision,
+  onToggleWake,
+  onStartLive,
+  onStopLive,
+  logs,
+  telemetry,
+  onToast,
+}: VoiceConsoleProps) {
+  const [input, setInput] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [previewB64, setPreviewB64] = useState<string | null>(null);
+  const [capturing, setCapturing] = useState(false);
+  const [clearedBeforeId, setClearedBeforeId] = useState(0);
+  const logEndRef = useRef<HTMLDivElement | null>(null);
+
+  const isActive = state !== "idle" && state !== "error";
+  const visibleLogs = logs.filter((l) => l.id > clearedBeforeId);
+  const actionLogs = visibleLogs.filter(
+    (l) => l.kind === "action" || l.kind === "system" || l.kind === "error"
+  );
+  const chatLogs =
+    mode === "jarvis"
+      ? visibleLogs.filter((l) => l.kind === "chat" || l.kind === "reminder")
+      : visibleLogs;
+
+  useEffect(() => {
+    logEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [logs]);
+
+  const handleToggleSession = async () => {
+    try {
+      if (isActive) {
+        await onStopLive();
+      } else {
+        await onStartLive();
+      }
+    } catch (e) {
+      onToast("error", e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handleMute = async () => {
+    try {
+      await api.toggleMute();
+    } catch (e) {
+      onToast("error", e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handleSend = async (textToSend?: string) => {
+    const clean = (textToSend ?? input).trim();
+    if (!clean || busy) return;
+    if (textToSend === undefined) setInput("");
+    setBusy(true);
+    try {
+      await api.sendChat(clean);
+    } catch (e) {
+      onToast("error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCapturePreview = async () => {
+    setCapturing(true);
+    try {
+      const res = await api.captureScreenshot();
+      if (res.ok && res.imageBase64) {
+        setPreviewB64(res.imageBase64);
+      }
+    } catch (e) {
+      onToast("error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setCapturing(false);
+    }
+  };
+
+  const renderControls = () => (
+    <>
+      {wakeBanner && (
+        <div
+          style={{
+            margin: "0 auto",
+            padding: "6px 14px",
+            borderRadius: 999,
+            background: "linear-gradient(135deg, rgba(16,185,129,0.28), rgba(56,189,248,0.28))",
+            border: "1px solid rgba(103, 232, 249, 0.7)",
+            color: "#e0f2fe",
+            fontFamily: "var(--font-mono)",
+            fontSize: 12,
+            fontWeight: 700,
+            letterSpacing: "0.08em",
+            boxShadow: "0 0 22px rgba(56, 189, 248, 0.45)",
+          }}
+        >
+          ⚡ WAKE DETECTED · {wakeBanner.word.toUpperCase()} ({Math.round(wakeBanner.score * 100)}%)
+        </div>
+      )}
+      <div className="status-line">{statusText}</div>
+      {(liveConnected || wakeArmed) && (
+        <div
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
+            gap: 4,
+            width: "100%",
+            maxWidth: 380,
+            margin: "0 auto",
+          }}
+        >
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              width: "100%",
+              fontSize: 11,
+              color: "var(--text-secondary)",
+              fontFamily: "var(--font-mono)",
+            }}
+          >
+            <span>
+              {activeInput
+                ? `${liveConnected ? "LIVE MIC" : "WAKE STANDBY"}: ${activeInput}`
+                : "MIC ACTIVE"}
+            </span>
+            <span>{muted ? "MUTED" : `${Math.round(micAmp * 100)}%`}</span>
+          </div>
+          <div className="progress-track" style={{ width: "100%", height: 5 }}>
+            <div
+              className="progress-fill"
+              style={{
+                width: `${muted ? 0 : Math.min(100, Math.round(micAmp * 100))}%`,
+                background: liveConnected
+                  ? "linear-gradient(90deg, #10b981, #38bdf8)"
+                  : "linear-gradient(90deg, #a78bfa, #38bdf8)",
+              }}
+            />
+          </div>
+        </div>
+      )}
+      <div className="btn-row">
+        <button
+          type="button"
+          className="btn btn-primary"
+          disabled={isActive}
+          onClick={() => void handleToggleSession()}
+        >
+          <Play size={15} />
+          Start Live
+        </button>
+        {wakeAvailable && (
+          <button
+            type="button"
+            className={`btn ${wakeArmed ? "btn-cyan" : "btn-ghost"}`}
+            onClick={() => void onToggleWake()}
+            title="Hands-free 'Hey Jarvis' / 'Hey Rose' wake word"
+          >
+            <Sparkles size={14} />
+            {wakeArmed ? "Wake: ON" : "Wake: OFF"}
+          </button>
+        )}
+        <button type="button" className="btn btn-ghost" onClick={() => void handleMute()}>
+          {muted ? <MicOff size={15} /> : <Mic size={15} />}
+          {muted ? "Muted" : "Mic On"}
+        </button>
+        <button
+          type="button"
+          className="btn btn-danger"
+          disabled={!isActive}
+          onClick={() => void onStopLive()}
+        >
+          <Square size={14} />
+          {state === "acting" && !liveConnected ? "Stop tasks" : "Stop"}
+        </button>
+      </div>
+      <div className="chip-row">
+        {QUICK_CHIPS.map(({ label, icon: Icon }) => (
+          <button
+            key={label}
+            type="button"
+            className="chip"
+            onClick={() => void handleSend(label)}
+          >
+            <Icon size={12} />
+            {label}
+          </button>
+        ))}
+      </div>
+    </>
+  );
+
+  const renderLogList = (items: LogEntry[], emptyText: string) => (
+    <div className="log-scroll">
+      {items.length === 0 ? (
+        <div style={{ color: "var(--text-muted)", fontSize: 13, padding: "12px 4px" }}>
+          {emptyText}
+        </div>
+      ) : (
+        items.map((item) => {
+          const whoClass =
+            item.who === "You"
+              ? "who-you"
+              : item.who.startsWith("Rose")
+              ? "who-rose"
+              : "";
+          return (
+            <div key={item.id} className={`log-item kind-${item.kind} ${whoClass}`}>
+              <div className="log-meta">
+                <span className="log-who">{item.who}</span>
+                <span>{item.ts}</span>
+              </div>
+              <div>{item.text}</div>
+            </div>
+          );
+        })
+      )}
+      <div ref={logEndRef} />
+    </div>
+  );
+
+  const renderInputBar = () => (
+    <form
+      className="input-row"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void handleSend();
+      }}
+    >
+      <input
+        className="field"
+        value={input}
+        onChange={(e) => setInput(e.target.value)}
+        placeholder="Type command or message (uses Gemini Live if active, else Mercury LLM)..."
+      />
+      <button type="submit" className="btn btn-cyan" disabled={busy || !input.trim()}>
+        <Send size={15} />
+        Send
+      </button>
+    </form>
+  );
+
+  if (mode === "normal") {
+    return (
+      <div className="workspace-normal">
+        <div className="panel" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div className="orb-stage">
+            <JarvisOrb
+              mode="normal"
+              state={state}
+              micAmp={micAmp}
+              speakerAmp={speakerAmp}
+              onToggle={() => void handleToggleSession()}
+            />
+          </div>
+          {renderControls()}
+        </div>
+
+        <div className="panel" style={{ display: "flex", flexDirection: "column", flex: 1 }}>
+          <div className="panel-header">
+            <div className="panel-title">
+              <Sparkles size={14} />
+              Voice & Action Log
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+              <span style={{ fontSize: 11, color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
+                Ctrl+Alt+G
+              </span>
+              {visibleLogs.length > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  style={{ padding: "4px 9px", fontSize: 11 }}
+                  onClick={() => setClearedBeforeId(logs[logs.length - 1]?.id ?? 0)}
+                  title="Clear log view"
+                >
+                  <Trash2 size={12} />
+                  Clear
+                </button>
+              )}
+            </div>
+          </div>
+          {renderLogList(visibleLogs, "Koi activity nahi hai abhi. Start Live dabaein ya neeche command likhein.")}
+          {renderInputBar()}
+        </div>
+      </div>
+    );
+  }
+
+  // JARVIS HUD Mode
+  return (
+    <div className="workspace-jarvis">
+      {/* Left HUD: System Telemetry & Vision */}
+      <div className="panel hud-corners" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+        <div className="panel-header">
+          <div className="panel-title">
+            <Cpu size={14} />
+            SYSTEM TELEMETRY
+          </div>
+          <span className="pill-badge">WIN-HOST</span>
+        </div>
+
+        <div className="metric-block">
+          <div className="metric-head">
+            <span>CPU CORE LOAD</span>
+            <span>{telemetry.cpuPercent.toFixed(1)}%</span>
+          </div>
+          <div className="progress-track">
+            <div className="progress-fill" style={{ width: `${Math.min(100, telemetry.cpuPercent)}%` }} />
+          </div>
+        </div>
+
+        <div className="metric-block">
+          <div className="metric-head">
+            <span>MEMORY MATRIX</span>
+            <span>
+              {telemetry.ramUsedGB}/{telemetry.ramTotalGB} GB ({telemetry.ramPercent.toFixed(0)}%)
+            </span>
+          </div>
+          <div className="progress-track">
+            <div
+              className="progress-fill"
+              style={{
+                width: `${Math.min(100, telemetry.ramPercent)}%`,
+                background: "linear-gradient(90deg, #10b981, #34d399)",
+              }}
+            />
+          </div>
+        </div>
+
+        <div className="list-card" style={{ flexDirection: "column", gap: 4 }}>
+          <div style={{ fontSize: 11, color: "#67e8f9", fontFamily: "var(--font-mono)" }}>
+            ACTIVE WINDOW
+          </div>
+          <div style={{ fontSize: 12, color: "#e2e8f0", wordBreak: "break-word" }}>
+            {telemetry.activeWindow || "Desktop"}
+          </div>
+        </div>
+
+        <div className="list-card" style={{ justifyContent: "space-between", fontFamily: "var(--font-mono)", fontSize: 12 }}>
+          <span style={{ color: "var(--text-secondary)" }}>
+            <Monitor size={12} style={{ verticalAlign: "-2px", marginRight: 5 }} />
+            {telemetry.screenWidth}x{telemetry.screenHeight}
+          </span>
+          <span style={{ color: "#34d399" }}>
+            {telemetry.batteryPercent !== null
+              ? `BAT ${telemetry.batteryPercent}%${telemetry.powerPlugged ? " ⚡" : ""}`
+              : "AC POWER"}
+          </span>
+        </div>
+
+        <div style={{ marginTop: "auto", display: "flex", flexDirection: "column", gap: 8 }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+            <span style={{ fontSize: 11, fontFamily: "var(--font-mono)", color: "#67e8f9" }}>
+              {liveVision ? `LIVE VISION · ${liveVision.ts}` : "VISION FEED"}
+            </span>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              style={{ padding: "5px 10px", fontSize: 11 }}
+              onClick={() => void handleCapturePreview()}
+              disabled={capturing}
+            >
+              <Camera size={13} />
+              {capturing ? "Scanning..." : "Scan Now"}
+            </button>
+          </div>
+          {(liveVision?.imageBase64 || previewB64) && (
+            <img
+              src={`data:image/jpeg;base64,${previewB64 || liveVision?.imageBase64}`}
+              alt="Desktop Vision Snapshot"
+              style={{
+                width: "100%",
+                borderRadius: 10,
+                border: "1px solid rgba(56, 189, 248, 0.35)",
+              }}
+            />
+          )}
+        </div>
+      </div>
+
+      {/* Center HUD: Arc Reactor & Neural Transcript */}
+      <div className="panel hud-corners" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+        <div className="panel-header" style={{ marginBottom: 0 }}>
+          <div className="panel-title">
+            <Activity size={14} />
+            MARK-IV NEURAL CORE
+          </div>
+          <span style={{ fontFamily: "var(--font-mono)", fontSize: 11, color: "#67e8f9" }}>
+            HOTKEY: CTRL+ALT+G
+          </span>
+        </div>
+
+        <div className="orb-stage">
+          <JarvisOrb
+            mode="jarvis"
+            state={state}
+            micAmp={micAmp}
+            speakerAmp={speakerAmp}
+            onToggle={() => void handleToggleSession()}
+          />
+        </div>
+
+        {renderControls()}
+
+        <div style={{ borderTop: "1px solid rgba(56, 189, 248, 0.16)", paddingTop: 10, flex: 1, display: "flex", flexDirection: "column" }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 8 }}>
+            <div className="panel-title">COMMUNICATION STREAM</div>
+            {visibleLogs.length > 0 && (
+              <button
+                type="button"
+                className="btn btn-ghost"
+                style={{ padding: "3px 8px", fontSize: 11 }}
+                onClick={() => setClearedBeforeId(logs[logs.length - 1]?.id ?? 0)}
+              >
+                <Trash2 size={11} />
+                Clear
+              </button>
+            )}
+          </div>
+          {renderLogList(chatLogs, "Awaiting voice or text directive...")}
+          {renderInputBar()}
+        </div>
+      </div>
+
+      {/* Right HUD: Autonomous Execution Feed */}
+      <div className="panel hud-corners" style={{ display: "flex", flexDirection: "column" }}>
+        <div className="panel-header">
+          <div className="panel-title">
+            <Terminal size={14} />
+            EXECUTION TELEMETRY
+          </div>
+          <span className="pill-badge">{actionLogs.length}</span>
+        </div>
+        {renderLogList(
+          actionLogs,
+          "No tool calls yet. Autonomous PC actions will stream here in real time."
+        )}
+      </div>
+    </div>
+  );
+}

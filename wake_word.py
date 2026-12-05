@@ -1,0 +1,177 @@
+"""Offline ONNX wake-word detector supporting 'Hey Jarvis' and 'Hey Rose'."""
+import os
+import threading
+import time
+from typing import Dict, Optional
+
+import numpy as np
+
+try:
+    import onnxruntime as ort
+except Exception:
+    ort = None
+
+MODELS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "wakeword")
+
+CHUNK_SAMPLES = 1280  # 80ms @ 16kHz
+CONTEXT_SAMPLES = 480
+MEL_FRAMES = 76
+MEL_BINS = 32
+MEL_NEW_FRAMES = 8
+EMB_DIM = 96
+FEAT_FRAMES = 16
+
+
+class WakeWordDetector:
+    def __init__(
+        self,
+        models_dir: str = MODELS_DIR,
+        threshold: float = 0.45,
+        mode: str = "both",
+        cooldown_sec: float = 3.0,
+    ):
+        self.models_dir = models_dir
+        self.threshold = float(threshold)
+        self.mode = mode  # "both", "hey_jarvis", "hey_rose"
+        self.cooldown_sec = float(cooldown_sec)
+
+        self._lock = threading.Lock()
+        self._loaded = False
+        self._load_error: Optional[str] = None
+        self._mel_sess = None
+        self._emb_sess = None
+        self._wake_sessions: Dict[str, tuple] = {}
+
+        self._pcm_queue = np.empty(0, dtype=np.int16)
+        self._pcm_context = np.zeros(CONTEXT_SAMPLES, dtype=np.float32)
+        self._mel_buffer = np.ones((MEL_FRAMES, MEL_BINS), dtype=np.float32)
+        self._feat_buffer = np.zeros((FEAT_FRAMES, EMB_DIM), dtype=np.float32)
+        self._warmup = 0
+        self._last_trigger_ts = 0.0
+        self.last_scores: Dict[str, float] = {}
+
+    def is_available(self) -> bool:
+        if ort is None:
+            return False
+        mel = os.path.join(self.models_dir, "melspectrogram.onnx")
+        emb = os.path.join(self.models_dir, "embedding_model.onnx")
+        jarvis = os.path.join(self.models_dir, "hey_jarvis_v0.1.onnx")
+        rose = os.path.join(self.models_dir, "hey_rose.onnx")
+        return os.path.isfile(mel) and os.path.isfile(emb) and (os.path.isfile(jarvis) or os.path.isfile(rose))
+
+    def _ensure_loaded(self) -> bool:
+        if self._loaded:
+            return True
+        if self._load_error is not None or ort is None:
+            return False
+        try:
+            opts = ort.SessionOptions()
+            opts.intra_op_num_threads = 1
+            opts.inter_op_num_threads = 1
+            mel_path = os.path.join(self.models_dir, "melspectrogram.onnx")
+            emb_path = os.path.join(self.models_dir, "embedding_model.onnx")
+            self._mel_sess = ort.InferenceSession(mel_path, sess_options=opts, providers=["CPUExecutionProvider"])
+            self._emb_sess = ort.InferenceSession(emb_path, sess_options=opts, providers=["CPUExecutionProvider"])
+
+            for label, fname in (("Hey Jarvis", "hey_jarvis_v0.1.onnx"), ("Hey Rose", "hey_rose.onnx")):
+                fpath = os.path.join(self.models_dir, fname)
+                if os.path.isfile(fpath):
+                    sess = ort.InferenceSession(fpath, sess_options=opts, providers=["CPUExecutionProvider"])
+                    in_name = sess.get_inputs()[0].name
+                    self._wake_sessions[label] = (sess, in_name)
+
+            self._loaded = bool(self._wake_sessions)
+            return self._loaded
+        except Exception as e:
+            self._load_error = str(e)
+            return False
+
+    def reset(self) -> None:
+        with self._lock:
+            self._pcm_queue = np.empty(0, dtype=np.int16)
+            self._pcm_context.fill(0.0)
+            self._mel_buffer.fill(1.0)
+            self._feat_buffer.fill(0.0)
+            self._warmup = 0
+            self.last_scores = {}
+
+    def _active_labels(self) -> set:
+        m = (self.mode or "both").strip().lower()
+        if m == "hey_jarvis":
+            return {"Hey Jarvis"}
+        if m == "hey_rose":
+            return {"Hey Rose"}
+        return {"Hey Jarvis", "Hey Rose"}
+
+    def feed_pcm16k(self, pcm_bytes: bytes) -> Optional[Dict[str, object]]:
+        """Feed 16kHz int16 mono PCM bytes; returns wake trigger dict if detected."""
+        if not pcm_bytes:
+            return None
+        with self._lock:
+            if not self._ensure_loaded():
+                return None
+
+            incoming = np.frombuffer(pcm_bytes, dtype=np.int16)
+            if len(incoming) == 0:
+                return None
+            self._pcm_queue = np.concatenate((self._pcm_queue, incoming))
+
+            triggered: Optional[Dict[str, object]] = None
+            active_set = self._active_labels()
+
+            while len(self._pcm_queue) >= CHUNK_SAMPLES:
+                chunk = self._pcm_queue[:CHUNK_SAMPLES].astype(np.float32)
+                self._pcm_queue = self._pcm_queue[CHUNK_SAMPLES:]
+
+                mel_in = np.concatenate((self._pcm_context, chunk))[None, :]
+                self._pcm_context = mel_in[0, -CONTEXT_SAMPLES:].copy()
+
+                mel_in_name = self._mel_sess.get_inputs()[0].name
+                mel_out = self._mel_sess.run(None, {mel_in_name: mel_in})[0]
+                new_mel = np.squeeze(mel_out).reshape(-1, MEL_BINS)[:MEL_NEW_FRAMES]
+                new_mel = (new_mel / 10.0) + 2.0
+
+                self._mel_buffer[:-MEL_NEW_FRAMES] = self._mel_buffer[MEL_NEW_FRAMES:]
+                self._mel_buffer[-MEL_NEW_FRAMES:] = new_mel
+
+                emb_in_name = self._emb_sess.get_inputs()[0].name
+                emb_out = self._emb_sess.run(
+                    None, {emb_in_name: self._mel_buffer[None, :, :, None]}
+                )[0]
+                new_emb = np.squeeze(emb_out).reshape(EMB_DIM)
+
+                self._feat_buffer[:-1] = self._feat_buffer[1:]
+                self._feat_buffer[-1] = new_emb
+
+                if self._warmup < FEAT_FRAMES:
+                    self._warmup += 1
+                    continue
+
+                feat_in = self._feat_buffer[None, :, :]
+                scores: Dict[str, float] = {}
+                for label, (sess, in_name) in self._wake_sessions.items():
+                    if label not in active_set:
+                        continue
+                    prob = float(np.squeeze(sess.run(None, {in_name: feat_in})[0]))
+                    scores[label] = round(prob, 4)
+
+                self.last_scores = scores
+                now = time.monotonic()
+                if scores and (now - self._last_trigger_ts) >= self.cooldown_sec:
+                    best_label = max(scores, key=scores.get)  # type: ignore[arg-type]
+                    best_score = scores[best_label]
+                    if best_score >= self.threshold:
+                        self._last_trigger_ts = now
+                        triggered = {
+                            "detected": True,
+                            "word": best_label,
+                            "score": best_score,
+                            "scores": scores,
+                        }
+                        # Reset buffers so the trailing wake phrase doesn't re-trigger immediately
+                        self._pcm_queue = np.empty(0, dtype=np.int16)
+                        self._feat_buffer.fill(0.0)
+                        self._warmup = 0
+                        break
+
+            return triggered
