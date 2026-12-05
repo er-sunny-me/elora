@@ -17,7 +17,11 @@ Safety is the design, not an afterthought:
   moves and reports them; it only moves files when the registry was built
   with ``allow_mutations=True`` (tests do; production does not). Moving
   files is a destructive action — the approval gate (roadmap #4) owns the
-  decision to apply, this module only prepares it.
+  decision to apply, this module only prepares it. The approved path is
+  ``apply_planned_moves`` (Run 27): the dashboard's approve/decline
+  decision calls it explicitly with the exact move list the plan produced
+  — it re-validates every path, never overwrites, and reports skipped
+  moves instead of failing the batch.
 * **Downloads are capped** (25 MB, http/https only, into the workspace
   downloads folder) and every network call goes through an injectable
   function, so tests run fully offline.
@@ -238,6 +242,70 @@ class StepHandlerRegistry:
             "allowMutations": self.allow_mutations,
             "workspaceRoot": self.root,
         }
+
+    def apply_planned_moves(self, moves: Any, target: str) -> Dict[str, Any]:
+        """Apply a move list exactly as ``_apply_changes`` planned it
+        (Run 27 — the approved path for organise goals).
+
+        This is the ONLY way production moves files: the caller is the
+        approval decision (dashboard approve, or ``full_access`` auto-apply
+        in ``app.py``), never the planner itself — ``_apply_changes`` stays
+        a dry run in production. Every move is re-validated here, because
+        the list was planned earlier and the disk may have changed since:
+
+        * the target and every ``from``/``to`` must stay under the
+          workspace root (a planned list that escapes it is refused
+          move-by-move, never applied blind);
+        * a missing source is skipped, not fatal — the rest still move;
+        * an existing destination is NEVER overwritten — the move is
+          skipped and reported, so an approve can never clobber a file
+          the user put there after the plan ran.
+
+        Returns ``{"applied": True, "target", "appliedMoves": [...],
+        "skippedMoves": [{"from", "to", "category", "reason"}]}``. Raises
+        only when the call itself is malformed (not a list, target outside
+        the root) — per-move problems are skips, not exceptions.
+        """
+        if not isinstance(moves, list):
+            raise RuntimeError("apply_planned_moves: 'moves' must be a list")
+        target = os.path.abspath(str(target or ""))
+        if not self._is_under(target):
+            raise RuntimeError(f"target '{target}' is outside the workspace root — refusing to apply moves")
+        applied: List[Dict[str, str]] = []
+        skipped: List[Dict[str, str]] = []
+        for move in moves:
+            if not isinstance(move, dict):
+                skipped.append({"from": "", "to": "", "category": "", "reason": "move is not an object"})
+                continue
+            src = os.path.abspath(str(move.get("from") or ""))
+            dst = os.path.abspath(str(move.get("to") or ""))
+            category = str(move.get("category") or "")
+            entry = {"from": src, "to": dst, "category": category}
+            if not self._is_under(src) or not self._is_under(dst):
+                skipped.append({**entry, "reason": "path escapes the workspace root"})
+                continue
+            if not os.path.isfile(src):
+                skipped.append({**entry, "reason": "source file is missing"})
+                continue
+            if os.path.exists(dst):
+                skipped.append({**entry, "reason": "destination already exists — refusing to overwrite"})
+                continue
+            try:
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                os.rename(src, dst)
+                applied.append(entry)
+            except OSError as e:
+                logger.warning("step_handlers: approved move failed %s -> %s: %s", src, dst, e)
+                skipped.append({**entry, "reason": f"move failed: {e}"})
+        return {"applied": True, "target": target, "appliedMoves": applied, "skippedMoves": skipped}
+
+    def _is_under(self, path: str) -> bool:
+        """True when ``path`` is inside the workspace root. Cross-drive
+        paths make ``commonpath`` raise — that is an escape, not a crash."""
+        try:
+            return os.path.commonpath([os.path.abspath(path), self.root]) == self.root
+        except ValueError:
+            return False
 
     # ---- dispatch ----
 

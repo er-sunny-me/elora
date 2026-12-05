@@ -24,6 +24,7 @@ from pynput import keyboard
 import websockets
 
 import agent_caller
+from approval import needs_approval
 from audio_engine import PcAudioEngine, list_audio_devices
 from browser_provider import BrowserProvider
 from cron_scheduler import PcCronScheduler
@@ -340,9 +341,48 @@ class RosePcBackend:
         def _run() -> None:
             try:
                 report = self.intelligence.execute_goal(clean)
-                with self._goal_plans_lock:
-                    record["status"] = report.get("status") or "failed"
-                    record["report"] = report
+                pending = self._pending_organise_moves(report)
+                if pending:
+                    # Run 27: the plan produced file moves. Production never
+                    # applies them on its own — the approval gate owns the
+                    # decision (roadmap #4). `full_access` is the one level
+                    # that opted out of approval popups entirely, so it
+                    # auto-applies (audited); every other level waits for
+                    # the dashboard's approve/decline via decide_goal_plan.
+                    level = getattr(getattr(self, "settings", None), "approval_level", "balanced")
+                    if not needs_approval(
+                        level, "apply_organise_moves", {"target": pending["target"], "moveCount": len(pending["moves"])}
+                    ):
+                        try:
+                            outcome = self.intelligence.apply_organise_moves(pending["moves"], pending["target"])
+                            with self._goal_plans_lock:
+                                record["status"] = (
+                                    "partially_applied" if outcome["skippedMoves"] else "applied"
+                                )
+                                record["report"] = report
+                                record["appliedMoves"] = outcome["appliedMoves"]
+                                record["skippedMoves"] = outcome["skippedMoves"]
+                                record["decision"] = "auto_allowed"
+                            self._audit_goal_decision(level, "auto_allowed", pending["target"], len(pending["moves"]))
+                        except Exception as e:
+                            # Auto-apply failed: fall back to waiting for
+                            # the dashboard instead of losing the plan.
+                            with self._goal_plans_lock:
+                                record["status"] = "awaiting_approval"
+                                record["report"] = report
+                                record["pendingMoves"] = pending["moves"]
+                                record["pendingTarget"] = pending["target"]
+                                record["error"] = f"auto-apply failed, awaiting approval: {e}"[:300]
+                    else:
+                        with self._goal_plans_lock:
+                            record["status"] = "awaiting_approval"
+                            record["report"] = report
+                            record["pendingMoves"] = pending["moves"]
+                            record["pendingTarget"] = pending["target"]
+                else:
+                    with self._goal_plans_lock:
+                        record["status"] = report.get("status") or "failed"
+                        record["report"] = report
             except Exception as e:
                 with self._goal_plans_lock:
                     record["status"] = "failed"
@@ -366,6 +406,99 @@ class RosePcBackend:
         if record is None:
             return {"ok": False, "error": f"unknown goal plan id '{plan_id}'"}
         return {"ok": True, **dict(record)}
+
+    @staticmethod
+    def _pending_organise_moves(report: Any) -> Optional[Dict[str, Any]]:
+        """The unapplied move list from an organise plan's report, or None.
+
+        (Run 27.) The plan report carries the ``apply_changes`` step's
+        result under ``results``; a plan only has pending moves when that
+        step ran, planned moves, and did NOT apply them (production
+        dry-run). Research/write/download plans have no such step and
+        return None.
+        """
+        if not isinstance(report, dict):
+            return None
+        results = report.get("results")
+        if not isinstance(results, dict):
+            return None
+        applied = results.get("apply_changes") or {}
+        if not isinstance(applied, dict) or applied.get("applied"):
+            return None
+        moves = applied.get("plannedMoves") or []
+        target = applied.get("path") or ""
+        if not isinstance(moves, list) or not moves or not isinstance(target, str) or not target:
+            return None
+        return {"moves": moves, "target": target}
+
+    def decide_goal_plan(self, plan_id: str, approved: Any) -> Dict[str, Any]:
+        """Approve or decline the pending file moves of an organise plan
+        (Run 27 — the dashboard's confirm step for Run 26's dry run).
+
+        Approve applies the exact move list the plan produced, through the
+        registry's re-validating ``apply_planned_moves`` — never
+        overwriting, skipping missing sources and collisions and reporting
+        them. Decline moves nothing. Either way the decision is written to
+        the approval audit log (roadmap #4). A plan that is not
+        ``awaiting_approval`` cannot be decided (already applied, declined,
+        or a non-organise plan); ``approved`` must be a real bool — a
+        string like ``"false"`` would be truthy, so it is rejected, not
+        coerced. The whole decision runs under ``_goal_plans_lock`` so two
+        concurrent decides cannot both apply the same moves.
+        """
+        if not isinstance(approved, bool):
+            return {"ok": False, "error": "'approved' must be true or false"}
+        level = getattr(getattr(self, "settings", None), "approval_level", "balanced")
+        with self._goal_plans_lock:
+            record = self._goal_plans.get(plan_id or "")
+            if record is None:
+                return {"ok": False, "error": f"unknown goal plan id '{plan_id}'"}
+            if record.get("status") != "awaiting_approval":
+                return {
+                    "ok": False,
+                    "error": f"goal plan '{plan_id}' is not awaiting approval (status: {record.get('status')})",
+                }
+            moves = list(record.get("pendingMoves") or [])
+            target = record.get("pendingTarget") or ""
+            if approved:
+                try:
+                    outcome = self.intelligence.apply_organise_moves(moves, target)
+                except Exception as e:
+                    # Nothing was applied (the registry raises only before
+                    # any move runs) — the plan stays awaiting_approval so
+                    # the dashboard can retry or decline.
+                    return {"ok": False, "error": f"could not apply moves: {e}"[:300]}
+                record["status"] = "partially_applied" if outcome["skippedMoves"] else "applied"
+                record["decision"] = "approved"
+                record["appliedMoves"] = outcome["appliedMoves"]
+                record["skippedMoves"] = outcome["skippedMoves"]
+            else:
+                record["status"] = "declined"
+                record["decision"] = "declined"
+            new_status = record["status"]
+        self._audit_goal_decision(level, record["decision"], target, len(moves))
+        try:
+            self._broadcast({"type": "goal_plan_finished", "planId": plan_id, "status": new_status})
+        except Exception:
+            pass
+        return {"ok": True, **dict(record)}
+
+    def _audit_goal_decision(self, level: str, decision: str, target: str, move_count: int) -> None:
+        """One ApprovalAudit line for a goal-plan move decision (approved /
+        declined / auto_allowed). The audit must never fail the decision
+        it records — a missing controller or a broken log is swallowed."""
+        try:
+            audit = getattr(getattr(self, "controller", None), "audit", None)
+            if audit is not None:
+                audit.record(
+                    level,
+                    "apply_organise_moves",
+                    {"target": target, "moveCount": move_count},
+                    decision,
+                    reason=f"goal plan file moves {decision}",
+                )
+        except Exception:
+            pass
 
     def _tool_progress(self, message):
         self._append_log("Action", message, kind="system")
@@ -1786,6 +1919,22 @@ def make_http_handler(backend: RosePcBackend):
             if path == "/api/intelligence/plan_goal":
                 res = backend.start_goal_plan(str((body if isinstance(body, dict) else {}).get("goal", "") or ""))
                 self._send_json(200 if res.get("ok") else 400, res)
+                return
+
+            if path == "/api/intelligence/plan_goal/decision":
+                # Run 27: the dashboard's approve/decline for an organise
+                # plan's pending file moves. Unknown id -> 404 like the
+                # GET route; a non-bool `approved` or a plan in the wrong
+                # state -> 400.
+                body_dict = body if isinstance(body, dict) else {}
+                res = backend.decide_goal_plan(str(body_dict.get("id", "") or ""), body_dict.get("approved"))
+                if res.get("ok"):
+                    status = 200
+                elif "unknown goal plan id" in str(res.get("error", "")):
+                    status = 404
+                else:
+                    status = 400
+                self._send_json(status, res)
                 return
 
             if path == "/api/workspace/open":

@@ -500,6 +500,16 @@ class UserIntelligenceEngine:
         for what each step does and what it is allowed to touch."""
         return self.planner.plan_goal(goal, default_handler=self.step_handlers.default_handler)
 
+    def apply_organise_moves(self, moves: Any, target: str) -> Dict[str, Any]:
+        """Apply a planned organise move list (Run 27 — the approved path).
+
+        Delegates to ``StepHandlerRegistry.apply_planned_moves``. The
+        caller owns the approval decision — this method applies whatever
+        it is given, after the registry re-validates every path. See
+        ``intelligence/step_handlers.py`` for the safety rules.
+        """
+        return self.step_handlers.apply_planned_moves(moves, target)
+
     # ---- Stage 10 & 13-14: Quality Monitoring & Context Retrieval ----
     def get_quality_report(self) -> Dict[str, Any]:
         cal = self.uncertainty.get_calibration_stats()
