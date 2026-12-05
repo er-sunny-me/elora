@@ -1,11 +1,10 @@
 """Safe, additive SQLite schema migrations and rollback utilities for User Intelligence."""
-from datetime import datetime, timezone
-import json
+from datetime import datetime
 import os
 import re
 import sqlite3
 import time
-from typing import Any, Dict, List, Optional
+from typing import Optional
 
 
 INTELLIGENCE_SCHEMA_VERSION = 3
@@ -46,11 +45,6 @@ INJECTION_MARKERS_RE = re.compile(
 
 def now_utc_ms() -> int:
     return int(time.time() * 1000)
-
-
-def local_iso_timestamp(ts_ms: Optional[int] = None) -> str:
-    sec = (ts_ms if ts_ms is not None else now_utc_ms()) / 1000.0
-    return datetime.fromtimestamp(sec, tz=timezone.utc).astimezone().isoformat()
 
 
 def sanitize_intelligence_text(text: str, max_len: int = 800) -> str:

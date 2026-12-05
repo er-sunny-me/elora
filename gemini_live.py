@@ -11,7 +11,7 @@ from dataclasses import dataclass, asdict
 from typing import Any, Callable, Dict, List, Optional
 
 import websockets
-from approval import LEVELS, VALID_LEVELS
+from approval import VALID_LEVELS
 from websockets.exceptions import ConnectionClosed
 
 from pc_controller import PC_TOOL_DECLARATIONS

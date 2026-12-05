@@ -1,7 +1,6 @@
 from contextlib import contextmanager
 import hashlib
 import json
-import math
 import os
 import re
 import sqlite3

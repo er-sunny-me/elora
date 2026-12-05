@@ -72,20 +72,6 @@ class IntelligenceModelOrchestrator:
             "allow_llm": bool(getattr(s, "use_inception_for_non_voice", True)),
         }
 
-    def embed_text(self, text: str, prefer_cloud: bool = False) -> Dict[str, Any]:
-        from memory_store import compute_gemini_embedding, compute_local_vector
-
-        clean = (text or "").strip()
-        if not clean:
-            return {"ok": True, "provider": "local_vector", "vector": compute_local_vector("")}
-        keys = self._get_keys()
-        if prefer_cloud and keys["gemini"]:
-            vec = compute_gemini_embedding(clean, keys["gemini"])
-            if vec:
-                return {"ok": True, "provider": "gemini_embedding", "vector": vec}
-            self.stats["fallbacks"] += 1
-        return {"ok": True, "provider": "local_vector", "vector": compute_local_vector(clean)}
-
     def get_routing_matrix(self) -> Dict[str, Any]:
         keys = self._get_keys()
         hermes_ready = agent_caller.discover_pc_agents(

@@ -2,7 +2,7 @@
 import json
 from typing import Any, Dict, List, Optional
 
-from intelligence.schema import EPISTEMIC_LEVELS, now_utc_ms, sanitize_intelligence_text
+from intelligence.schema import now_utc_ms, sanitize_intelligence_text
 
 
 class ReasoningUncertaintyEngine:
@@ -28,28 +28,6 @@ class ReasoningUncertaintyEngine:
         raw = max(0.01, min(0.99, float(raw_confidence)))
         adj = (raw * p["slope"]) + p["bias"]
         return round(max(0.05, min(0.98, adj)), 3)
-
-    def assess_claim(
-        self,
-        raw_confidence: float,
-        evidence_count: int = 1,
-        epistemic_level: str = "observed_behaviour",
-        contradiction_count: int = 0,
-    ) -> Dict[str, Any]:
-        lvl = epistemic_level if epistemic_level in EPISTEMIC_LEVELS else "hypothesis"
-        cal = self.calibrate_confidence(raw_confidence)
-        if contradiction_count > 0:
-            cal = round(max(0.08, cal - contradiction_count * 0.12), 3)
-        insufficient = (evidence_count < 2 and lvl not in ("explicit_fact", "confirmed_preference")) or cal < 0.52
-        return {
-            "epistemicLevel": lvl,
-            "rawConfidence": round(float(raw_confidence), 3),
-            "calibratedConfidence": cal,
-            "evidenceCount": evidence_count,
-            "contradictionCount": contradiction_count,
-            "insufficientEvidence": insufficient,
-            "caveat": "Insufficient repeated evidence — treat as tentative hypothesis." if insufficient else "",
-        }
 
     def record_prediction_outcome(
         self,
