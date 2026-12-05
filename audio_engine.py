@@ -339,6 +339,28 @@ class PcAudioEngine:
         except Exception as e:
             raise RuntimeError(f"Could not open any speaker ({last_err or e})") from e
 
+    def start_input(self, input_device: str = "auto") -> None:
+        """Open only the microphone stream (no speakers).
+
+        Used for idle wake-word listening in PC-mic mode: the engine
+        hears "Hey Rose" on the PC mic while no session is live, so no
+        browser tab (and no browser-mic permission) is needed to wake
+        Rose. Opening the speakers here would be pointless — nothing
+        plays while idle — and the mic callback's echo guard keys off
+        the speaker queue, which is empty then, so chunks flow freely.
+        """
+        if self._running:
+            return
+        self._running = True
+
+        try:
+            self._in_stream, self._in_samplerate, self.active_input_label = self._open_input_stream(
+                input_device
+            )
+        except Exception:
+            self.stop()
+            raise
+
     def start_output(self, output_device: str = "auto") -> None:
         """Open only the speaker stream (no mic).
 

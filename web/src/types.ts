@@ -230,6 +230,7 @@ export interface SnapshotPayload {
   settings: PcSettings;
   localSpeakerActive?: boolean;
   localMicActive?: boolean;
+  pcWakeActive?: boolean;
   envSources?: EnvSources;
   availableVoices: string[];
   languageModes: string[];

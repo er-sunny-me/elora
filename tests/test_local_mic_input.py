@@ -499,11 +499,16 @@ class TestAppLocalMicWiring(unittest.TestCase):
         self._start(local_mic_input=True)
         in_stream = self.b.audio_engine._in_stream
         self.b.stop_session()
-        self.assertFalse(self.b.audio_engine._running)
+        # Run 16: stop closes the SESSION mic, then re-arms wake
+        # listening on a fresh input stream — so the engine is running
+        # again, but the mic is not a live input until the next session.
         self.assertFalse(self.b._local_mic_active())
         self.assertFalse(self.b._local_speaker_active())
         self.assertTrue(in_stream.stopped)
         self.assertTrue(in_stream.closed)
+        self.assertTrue(self.b._pc_wake_active())
+        self.assertIsNot(self.b.audio_engine._in_stream, in_stream)
+        self.assertTrue(self.b.audio_engine._in_stream.started)
 
     def test_save_settings_toggles_mic_live(self):
         self._start()  # browser mic + local speakers
@@ -529,7 +534,13 @@ class TestAppLocalMicWiring(unittest.TestCase):
             # Speakers stay on — only the input went back to browser.
             self.assertTrue(self.b._local_speaker_active())
 
-    def test_save_settings_mic_toggle_while_idle_applies_next_session(self):
+    def test_save_settings_mic_toggle_while_idle_starts_wake_listening(self):
+        # Run 16: turning mic mode on while idle no longer waits for
+        # the next session — the engine opens input-only at once so
+        # the PC mic listens for the wake word. It is NOT a live
+        # input yet (_local_mic_active stays False until a session
+        # starts), but _pc_wake_active is True and the next session
+        # still gets the PC mic.
         tmp = tempfile.mkdtemp()
         paths = {"root": tmp, "settings_path": os.path.join(tmp, "settings.json")}
         with patch("app.get_workspace_paths", return_value=paths):
@@ -537,7 +548,11 @@ class TestAppLocalMicWiring(unittest.TestCase):
                 {**self.b.settings.to_dict(), "local_mic_input": True}
             )
             self.b.save_settings(on)
-            self.assertFalse(self.b.audio_engine._running)
+            self.assertTrue(self.b.audio_engine._running)
+            self.assertTrue(self.b._pc_wake_active())
+            self.assertFalse(self.b._local_mic_active())
+            self.assertIsNotNone(self.b.audio_engine._in_stream)
+            self.assertIsNone(self.b.audio_engine._out_stream)
             self._start()
             self.assertTrue(self.b._local_mic_active())
 

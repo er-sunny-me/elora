@@ -77,6 +77,10 @@ export function useAgentSocket() {
   // sends no browser-mic PCM (exactly one live input) and takes its
   // mic meter from the backend engine.
   const [localMicActive, setLocalMicActive] = useState(false);
+  // True while the PC mic is open for idle wake-word listening
+  // (Run 16). The dashboard then opens no browser mic for wake
+  // listening — the backend engine already hears "Hey Rose".
+  const [pcWakeActive, setPcWakeActive] = useState(false);
 
   const [settings, setSettings] = useState<PcSettings>(DEFAULT_SETTINGS);
   const [envSources, setEnvSources] = useState<EnvSources>({
@@ -143,6 +147,7 @@ export function useAgentSocket() {
   const mutedRef = useRef(false);
   const localSpeakerActiveRef = useRef(false);
   const localMicActiveRef = useRef(false);
+  const pcWakeActiveRef = useRef(false);
   const toastSeq = useRef(0);
 
   const pushToast = useCallback((level: ToastItem["level"], message: string) => {
@@ -164,6 +169,7 @@ export function useAgentSocket() {
     settingsRef.current = snap.settings;
     if (typeof snap.localSpeakerActive === "boolean") setLocalSpeakerActive(snap.localSpeakerActive);
     if (typeof snap.localMicActive === "boolean") setLocalMicActive(snap.localMicActive);
+    if (typeof snap.pcWakeActive === "boolean") setPcWakeActive(snap.pcWakeActive);
     if (snap.envSources) setEnvSources(snap.envSources);
     setAvailableVoices(snap.availableVoices);
     setLanguageModes(snap.languageModes);
@@ -242,8 +248,9 @@ export function useAgentSocket() {
           // whose browser mic was already running (e.g. wake
           // listening) must not send PCM the backend will ignore.
           // The backend gate is the backstop; this just saves the
-          // round-trip.
-          if (localMicActiveRef.current) return;
+          // round-trip. pcWakeActive covers idle wake listening,
+          // localMicActive the live session.
+          if (localMicActiveRef.current || pcWakeActiveRef.current) return;
           const ws = wsRef.current;
           if (ws && ws.readyState === WebSocket.OPEN) {
             ws.send(buf);
@@ -302,6 +309,15 @@ export function useAgentSocket() {
       pushToast("warn", "Enable Wake Word in Settings first.");
       return;
     }
+    // PC-mic mode: the backend engine already listens on the PC mic
+    // — opening the browser mic too would double-feed the detector
+    // (the backend refuses that PCM anyway). Arming just sets the
+    // flag; the auto-start effect below keeps the browser mic shut.
+    if (settingsRef.current.local_mic_input) {
+      setWakeArmed(true);
+      pushToast("info", "Hands-free wake listening active on the PC mic — say 'Hey Jarvis' or 'Hey Rose'!");
+      return;
+    }
     const ok = await ensureBrowserAudioStarted();
     if (ok) {
       setWakeArmed(true);
@@ -337,6 +353,10 @@ export function useAgentSocket() {
   }, [localMicActive]);
 
   useEffect(() => {
+    pcWakeActiveRef.current = pcWakeActive;
+  }, [pcWakeActive]);
+
+  useEffect(() => {
     const activeVoice = ownsAudio && (liveConnected || state === "connecting");
     const passiveWake =
       wakeArmed &&
@@ -358,6 +378,15 @@ export function useAgentSocket() {
         audioRef.current.stop();
         setActiveInput("");
       }
+    } else if (passiveWake && pcWakeActive) {
+      // PC mic owns wake listening — the backend engine hears "Hey
+      // Rose" already. Keep the browser mic shut (it may have started
+      // before the backend flag arrived) so the detector never sees
+      // two interleaved inputs.
+      if (audioRef.current.isRunning) {
+        audioRef.current.stop();
+        setActiveInput("");
+      }
     } else {
       void ensureBrowserAudioStarted();
     }
@@ -370,6 +399,7 @@ export function useAgentSocket() {
     wakeAvailable,
     wsConnected,
     localMicActive,
+    pcWakeActive,
     ensureBrowserAudioStarted,
   ]);
 
@@ -451,6 +481,9 @@ export function useAgentSocket() {
               }
               if (typeof msg.localMicActive === "boolean") {
                 setLocalMicActive(msg.localMicActive);
+              }
+              if (typeof msg.pcWakeActive === "boolean") {
+                setPcWakeActive(msg.pcWakeActive);
               }
               break;
             case "audio_flush":

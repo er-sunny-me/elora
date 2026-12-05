@@ -128,7 +128,7 @@ class RosePcBackend:
         self.inception_client = InceptionPcClient()
         self.memory_store = MemoryVectorStore(api_key_getter=lambda: self.settings.api_key)
         self.audio_engine = PcAudioEngine(
-            on_mic_chunk=self.live_client.send_audio_threadsafe,
+            on_mic_chunk=self._on_engine_mic_chunk,
             on_amplitude=self._on_amplitude,
         )
         self.browser_provider = BrowserProvider(
@@ -254,6 +254,7 @@ class RosePcBackend:
         if (
             prev.local_speaker_playback != effective.local_speaker_playback
             or prev.local_mic_input != effective.local_mic_input
+            or prev.wake_word_enabled != effective.wake_word_enabled
         ):
             self._local_speaker_failed = False
             # Takes effect without a restart if a session is live;
@@ -266,6 +267,13 @@ class RosePcBackend:
             if self.state not in ("idle", "error"):
                 self.audio_engine.stop()
                 self._start_audio_engine()
+            else:
+                # Idle: re-arm wake listening in the mode the new
+                # settings ask for — stop first so a device change
+                # takes effect and turning mic mode / wake word off
+                # actually closes the mic.
+                self.audio_engine.stop()
+                self._start_wake_listening()
         if profile_changed:
             self.browser_provider.close_all_sessions()
         self._broadcast_state()
@@ -417,13 +425,110 @@ class RosePcBackend:
         self.mic_amp = float(mic)
         self.speaker_amp = float(spk)
 
-    def _local_mic_active(self) -> bool:
-        """True only while the PC mic is actually feeding Gemini — the
-        setting is on AND the input stream is open. The dashboard uses
-        this to stop sending browser-mic PCM (exactly one live input)
-        and to take its mic meter from the backend engine."""
+    def _on_engine_mic_chunk(self, pcm: bytes) -> None:
+        """Route one PC-mic chunk from the engine (sounddevice thread).
+
+        Live session: the chunk feeds Gemini, exactly as before.
+        Idle (PC-mic mode, wake word on): the chunk feeds the wake
+        detector instead, so "Hey Rose" wakes Rose with no browser tab
+        and no browser-mic permission. A trigger never starts a session
+        from inside this callback thread — `_start_audio_engine`
+        stops/reopens the very stream this callback runs on — so the
+        trigger is handed to a short-lived thread.
+        """
+        if self.state not in ("idle", "error"):
+            self.live_client.send_audio_threadsafe(pcm)
+            return
+        if not self.settings.wake_word_enabled or self.muted:
+            return
+        try:
+            trig = self.wake_detector.feed_pcm16k(pcm)
+        except Exception:
+            return
+        if trig:
+            threading.Thread(
+                target=self._on_wake_trigger,
+                args=(trig, None),
+                daemon=True,
+                name="RosePcWakeTrigger",
+            ).start()
+
+    def _on_wake_trigger(self, trig, client_id=None) -> None:
+        """Shared wake-trigger handling for both wake inputs (PC mic
+        and browser mic): log it, tell the dashboard, start a session.
+        `client_id` is the dashboard tab that owns the audio; None
+        (PC-mic wake) lets `start_session` pick a connected tab, and
+        fails honestly with a log line when no tab is connected."""
+        word = str(trig.get("word", ""))
+        score = float(trig.get("score", 0.0))
+        self._append_log("Wake", f"{word} detected ({int(score * 100)}%)", kind="system")
+        self._broadcast({"type": "wake_detected", "word": word, "score": score})
+        res = self.start_session(client_id)
+        if not res.get("ok"):
+            self._append_log("Wake", f"Could not start session: {res.get('error')}", kind="system")
+
+    def _pc_wake_active(self) -> bool:
+        """True while the PC mic is open for idle wake-word listening
+        — mic mode on, wake word on, state idle, input stream open.
+        The dashboard uses this to keep its browser mic closed for
+        wake listening (exactly one wake input), and the WS handler
+        refuses browser-mic wake PCM while it is true."""
         return bool(
             self.settings.local_mic_input
+            and self.settings.wake_word_enabled
+            and self.state in ("idle", "error")
+            and self.audio_engine._running
+            and self.audio_engine._in_stream is not None
+        )
+
+    def _start_wake_listening(self) -> bool:
+        """Open the PC mic for idle wake-word listening (PC-mic mode
+        only). Returns True while listening. A mic that won't open
+        degrades to browser-mic wake — the log says so, and the
+        dashboard falls back to opening its browser mic because
+        `pcWakeActive` stays False. Never raises, never fails boot
+        or a session stop."""
+        if not self._running:
+            return False
+        if not self.settings.local_mic_input or not self.settings.wake_word_enabled:
+            return False
+        if self.state not in ("idle", "error"):
+            return False
+        if self.audio_engine._running:
+            if self.audio_engine._in_stream is not None:
+                return True
+            # Engine is running output-only somehow — restart it as
+            # input-only rather than leaving the mic closed.
+            self.audio_engine.stop()
+        try:
+            self.audio_engine.start_input(self.settings.input_device)
+        except Exception as e:
+            self._append_log(
+                "System",
+                f"PC mic wake listening unavailable ({e}) — browser mic wake only.",
+                kind="system",
+            )
+            return False
+        self._append_log(
+            "System",
+            f"Listening for wake word on PC mic ({self.audio_engine.active_input_label}).",
+            kind="system",
+        )
+        return True
+
+    def _local_mic_active(self) -> bool:
+        """True only while the PC mic is actually feeding Gemini — the
+        setting is on AND the input stream is open AND a session is
+        live. The state guard matters since Run 16: while idle the
+        same input stream is open for wake-word listening, and that
+        must NOT read as a live input (the dashboard would otherwise
+        think the PC mic owns the session and suppress browser audio).
+        The dashboard uses this to stop sending browser-mic PCM
+        (exactly one live input) and to take its mic meter from the
+        backend engine."""
+        return bool(
+            self.settings.local_mic_input
+            and self.state not in ("idle", "error")
             and self.audio_engine._running
             and self.audio_engine._in_stream is not None
         )
@@ -455,6 +560,11 @@ class RosePcBackend:
         log says so; the *_active() flags tell the dashboard which
         path actually won, so browser audio always carries on.
         """
+        # A wake-listening engine is already running (input-only) —
+        # a plain start() would no-op while _running and the session
+        # would end up with no output stream. Stop first, then open
+        # in the mode the session asks for.
+        self.audio_engine.stop()
         if self.settings.local_mic_input:
             try:
                 self.audio_engine.start(self.settings.input_device, self.settings.output_device)
@@ -499,6 +609,10 @@ class RosePcBackend:
         threading.Thread(target=self._telemetry_loop, daemon=True, name="RoseTelemetryLoop").start()
         threading.Thread(target=self._vision_loop, daemon=True, name="RoseVisionLoop").start()
         threading.Thread(target=self._start_browser_dashboard_bg, daemon=True, name="RoseBrowserDash").start()
+        # Idle wake listening on the PC mic (mic mode only) — no
+        # browser tab needed to wake Rose. A mic that won't open just
+        # logs it; browser-mic wake still works.
+        self._start_wake_listening()
 
     def _emit_vision_frame(self, b64: str) -> None:
         if not b64:
@@ -573,7 +687,12 @@ class RosePcBackend:
     def _amplitude_loop(self) -> None:
         last_sent_zero = True
         while self._running:
-            active = self.audio_engine._running and self.state not in ("idle", "error")
+            # While idle the engine only runs for PC-mic wake listening —
+            # the mic meter still flows then, so the dashboard shows the
+            # PC mic is alive for "Hey Rose".
+            active = self.audio_engine._running and (
+                self.state not in ("idle", "error") or self._pc_wake_active()
+            )
             if active or not last_sent_zero:
                 mic = round(self.mic_amp if active else 0.0, 4)
                 spk = round(self.speaker_amp if active else 0.0, 4)
@@ -665,6 +784,7 @@ class RosePcBackend:
                 "audioOwner": str(self._audio_owner.id) if self._audio_owner else None,
                 "localSpeakerActive": self._local_speaker_active(),
                 "localMicActive": self._local_mic_active(),
+                "pcWakeActive": self._pc_wake_active(),
                 "inceptionModelId": self.settings.inception_model_id,
                 "liveConnected": self.live_client.is_connected,
                 "activeInput": self.audio_engine.active_input_label,
@@ -780,6 +900,7 @@ class RosePcBackend:
                 "audioOwner": str(self._audio_owner.id) if self._audio_owner else None,
                 "localSpeakerActive": self._local_speaker_active(),
                 "localMicActive": self._local_mic_active(),
+                "pcWakeActive": self._pc_wake_active(),
                 "settings": public_settings(self.settings),
                 "envSources": {
                     "api_key": "api_key" in env_ov,
@@ -891,6 +1012,9 @@ class RosePcBackend:
             self._set_state("idle", "Tap arc core or press Ctrl+Alt+G to start")
         else:
             self._broadcast_state()
+        # Back to idle: the PC mic listens for the wake word again
+        # (mic mode only). A mic that won't open just logs it.
+        self._start_wake_listening()
         return {"ok": True}
 
     def toggle_mute(self) -> Dict[str, Any]:
@@ -1678,14 +1802,14 @@ async def _run_ws_server(backend: RosePcBackend) -> None:
                         backend.state in ("idle", "error")
                         and backend.settings.wake_word_enabled
                         and not backend.muted
+                        and not backend._pc_wake_active()
                     ):
+                        # Browser-mic wake listening — skipped while the
+                        # PC mic owns wake listening (Run 16): two
+                        # interleaved wake inputs would score garbage.
                         trig = await asyncio.to_thread(backend.wake_detector.feed_pcm16k, bytes(raw))
                         if trig:
-                            word = str(trig["word"])
-                            score = float(trig["score"])
-                            backend._append_log("Wake", f"{word} detected ({int(score * 100)}%)", kind="system")
-                            backend._broadcast({"type": "wake_detected", "word": word, "score": score})
-                            backend.start_session(str(ws.id))
+                            backend._on_wake_trigger(trig, str(ws.id))
                     continue
                 try:
                     msg = json.loads(raw)
