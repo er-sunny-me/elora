@@ -574,21 +574,30 @@ class MemoryVectorStore:
     ) -> Dict[str, Any]:
         """Delete stale low-importance memories (decay/compression).
 
-        Memories older than ``max_age_days`` with importance below
-        ``keep_importance`` are removed; important ones are kept forever.
+        A memory is stale when it has not been touched for ``max_age_days``
+        — touched means recalled (``last_accessed_at``), re-saved
+        (``updated_at``), or, for rows written before the touch clock
+        existed, created (``created_at``). This is the same last-touch
+        definition recall uses, so a fact the agent actually uses is never
+        pruned just for being old: use it or lose it applies to deletion
+        too. Importance below ``keep_importance`` is still required;
+        important ones are kept forever.
         ``dry_run=True`` reports what would be deleted without deleting.
         Returns {"deleted": n, "kept": m, "dryRun": bool}.
         """
         cutoff = int(time.time() * 1000) - int(max_age_days) * 86400000
+        # Last touch, same COALESCE as recall: rows written before the
+        # column existed carry NULL and fall back to their last save.
+        touch = "COALESCE(last_accessed_at, updated_at, created_at)"
         with self._lock, self._connect() as conn:
             stale = conn.execute(
-                "SELECT id FROM memories WHERE created_at < ? AND importance < ?",
+                f"SELECT id FROM memories WHERE {touch} < ? AND importance < ?",
                 (cutoff, int(keep_importance)),
             ).fetchall()
             total = conn.execute("SELECT COUNT(*) AS n FROM memories").fetchone()["n"]
             if stale and not dry_run:
                 conn.execute(
-                    "DELETE FROM memories WHERE created_at < ? AND importance < ?",
+                    f"DELETE FROM memories WHERE {touch} < ? AND importance < ?",
                     (cutoff, int(keep_importance)),
                 )
             return {

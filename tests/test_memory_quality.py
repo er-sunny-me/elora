@@ -247,17 +247,63 @@ class TestMemoryQuality(unittest.TestCase):
         self.assertEqual(row["created_at"], created)
         self.assertEqual(row["importance"], 5)
 
-    def test_prune_still_uses_created_at(self):
-        # Pinned behaviour, not an oversight: prune is explicit archival by
-        # creation age — a recall yesterday does not rescue a 200-day-old
-        # low-importance fact from it. Keying prune on last touch is a
-        # deliberate follow-up decision, not part of this change.
+    def test_prune_keeps_recently_touched_old_memory(self):
+        # Run 19 pinned the old behaviour (prune by created_at); Run 20 is
+        # the deliberate follow-up that lifts it: a 200-day-old
+        # low-importance fact recalled yesterday is still in use, so prune
+        # must not delete it. Use it or lose it applies to deletion too.
         old = self.store.save_memory("purana sasta note ek", category="fact", importance=2, use_api_embedding=False)
         _backdate(self.db_path, old["id"], 200)
         _set_last_accessed(self.db_path, old["id"], days_ago=0)
         res = self.store.prune_memories(max_age_days=180, keep_importance=4)
+        self.assertEqual(res["deleted"], 0)
+        self.assertEqual(self._count(), 1)
+
+    def test_prune_deletes_untouched_old_memory(self):
+        old = self.store.save_memory("purana sasta note ek", category="fact", importance=2, use_api_embedding=False)
+        _backdate(self.db_path, old["id"], 200)
+        res = self.store.prune_memories(max_age_days=180, keep_importance=4)
         self.assertEqual(res["deleted"], 1)
         self.assertEqual(self._count(), 0)
+
+    def test_prune_touch_comes_from_recall_not_just_save(self):
+        # The touch that rescues a memory can be a recall: search it, then
+        # prune — the search itself refreshed last_accessed_at (Run 19).
+        old = self.store.save_memory("purana sasta note ek", category="fact", importance=2, use_api_embedding=False)
+        _backdate(self.db_path, old["id"], 200)
+        hits = self.store.search_memories("purana sasta note", limit=1, use_api_embedding=False)
+        self.assertEqual(len(hits), 1)
+        res = self.store.prune_memories(max_age_days=180, keep_importance=4)
+        self.assertEqual(res["deleted"], 0)
+        self.assertEqual(self._count(), 1)
+
+    def test_prune_falls_back_to_updated_at_without_touch_clock(self):
+        # Rows written before last_accessed_at existed carry NULL there
+        # (raw insert, no touch clock): prune falls back to updated_at.
+        # Old save -> pruned; old creation but recent save -> kept.
+        stale_id = _insert_raw(self.db_path, "bina touch clock purana note", importance=2)
+        kept_id = _insert_raw(self.db_path, "bina touch clock naya save note", importance=2)
+        self.assertIsNone(_row(self.db_path, stale_id)["last_accessed_at"])
+        old_ms = int(time.time() * 1000) - 200 * 86400000
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("UPDATE memories SET created_at=?, updated_at=? WHERE id=?", (old_ms, old_ms, stale_id))
+            conn.execute("UPDATE memories SET created_at=? WHERE id=?", (old_ms, kept_id))
+        res = self.store.prune_memories(max_age_days=180, keep_importance=4)
+        self.assertEqual(res["deleted"], 1)
+        self.assertEqual(res["kept"], 1)
+        self.assertEqual(self._count(), 1)
+        self.assertEqual(_row(self.db_path, kept_id)["id"], kept_id)
+
+    def test_prune_dry_run_reports_touch_based_stale(self):
+        touched = self.store.save_memory("purana chhua note ek", category="fact", importance=2, use_api_embedding=False)
+        untouched = self.store.save_memory("purana achhua note do", category="fact", importance=2, use_api_embedding=False)
+        _backdate(self.db_path, touched["id"], 200)
+        _backdate(self.db_path, untouched["id"], 200)
+        _set_last_accessed(self.db_path, touched["id"], days_ago=0)
+        dry = self.store.prune_memories(max_age_days=180, keep_importance=4, dry_run=True)
+        self.assertEqual(dry["wouldDelete"], 1)
+        self.assertEqual(dry["deleted"], 0)
+        self.assertEqual(self._count(), 2)
 
 
 if __name__ == "__main__":
