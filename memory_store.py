@@ -106,6 +106,21 @@ def _recency_bonus(created_at_ms: int, now_ms: int, half_life_days: float = 90.0
     return 0.08 / (1.0 + age_days / half_life_days)
 
 
+def _effective_importance(importance: int, last_touch_ms: int, now_ms: int,
+                          half_life_days: float = 180.0) -> float:
+    """A memory's ranking importance, decayed by time since its last touch.
+
+    The stored importance is the fact's peak: the effective value halves
+    every ``half_life_days`` without a touch (a recall, or a re-save of the
+    same fact). Fresh memories keep their full importance; importance 1
+    stays 1; an old untouched importance-5 fact decays to the level of a
+    fresh importance-3 one after one half-life. Use it or lose it — the
+    fact itself is never deleted by this, only its ranking weight fades.
+    """
+    age_days = max(0.0, (now_ms - last_touch_ms) / 86400000.0)
+    return 1 + (max(1, min(5, int(importance))) - 1) * (0.5 ** (age_days / half_life_days))
+
+
 # Near-duplicate threshold on the local (offline) vector. 0.93 is high on
 # purpose: same fact reworded slightly should merge, distinct facts must not.
 DEDUP_SIMILARITY = 0.93
@@ -250,7 +265,8 @@ class MemoryVectorStore:
                     local_vec TEXT NOT NULL,
                     api_vec TEXT,
                     created_at INTEGER NOT NULL,
-                    updated_at INTEGER NOT NULL
+                    updated_at INTEGER NOT NULL,
+                    last_accessed_at INTEGER
                 );
                 CREATE TABLE IF NOT EXISTS user_profile (
                     key TEXT PRIMARY KEY,
@@ -290,6 +306,17 @@ class MemoryVectorStore:
                     conn.execute(f"ALTER TABLE cron_jobs ADD COLUMN {col} TEXT NOT NULL DEFAULT {default}")
                 except sqlite3.OperationalError:
                     pass
+            # Last-touch tracking (recall decay): pre-existing DBs gain the
+            # column with no data loss; backfill from updated_at so old rows
+            # decay from their last save, not from epoch.
+            try:
+                conn.execute("ALTER TABLE memories ADD COLUMN last_accessed_at INTEGER")
+            except sqlite3.OperationalError:
+                pass
+            conn.execute(
+                "UPDATE memories SET last_accessed_at = updated_at "
+                "WHERE last_accessed_at IS NULL"
+            )
             # Safe additive upgrade: backup existing DB once before first intelligence migration
             try:
                 has_mig = conn.execute(
@@ -390,9 +417,11 @@ class MemoryVectorStore:
             dup = self._find_duplicate(conn, category, clean, local_vec)
             if dup is not None:
                 # Same fact again: refresh it instead of storing a second copy.
+                # Re-saving is a touch: the fact was just re-confirmed, so its
+                # decay clock restarts alongside updated_at.
                 conn.execute(
-                    "UPDATE memories SET updated_at = ?, importance = MAX(importance, ?) WHERE id = ?",
-                    (now_ms, importance, dup["id"]),
+                    "UPDATE memories SET updated_at = ?, last_accessed_at = ?, importance = MAX(importance, ?) WHERE id = ?",
+                    (now_ms, now_ms, importance, dup["id"]),
                 )
                 return {
                     "ok": True,
@@ -404,8 +433,8 @@ class MemoryVectorStore:
                 }
             cur = conn.execute(
                 """
-                INSERT INTO memories (category, content, tags, importance, local_vec, api_vec, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO memories (category, content, tags, importance, local_vec, api_vec, created_at, updated_at, last_accessed_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     category,
@@ -414,6 +443,7 @@ class MemoryVectorStore:
                     importance,
                     json.dumps(local_vec),
                     json.dumps(api_vec) if api_vec else None,
+                    now_ms,
                     now_ms,
                     now_ms,
                 ),
@@ -477,8 +507,14 @@ class MemoryVectorStore:
             overlap = (len(q_words & c_words) / len(q_words)) if q_words else 0.0
             if q and overlap == 0 and vec_sim < (0.65 if q_api is not None and api_vec is not None else 0.42):
                 continue
-            imp_boost = (r["importance"] - 1) * 0.03
-            recency = _recency_bonus(r["created_at"], int(time.time() * 1000))
+            # Last touch: last_accessed_at when known, else the last save
+            # (updated_at), else creation. Rows written before this column
+            # existed carry NULL and fall back the same way.
+            now_ms = int(time.time() * 1000)
+            last_touch = r["last_accessed_at"] or r["updated_at"] or r["created_at"]
+            eff_imp = _effective_importance(r["importance"], last_touch, now_ms)
+            imp_boost = (eff_imp - 1) * 0.03
+            recency = _recency_bonus(last_touch, now_ms)
             score = (vec_sim * 0.72) + (overlap * 0.28) + imp_boost + recency
 
             scored.append(
@@ -490,6 +526,9 @@ class MemoryVectorStore:
                         "content": content,
                         "tags": r["tags"],
                         "importance": r["importance"],
+                        # Decayed ranking weight, for visibility: the stored
+                        # importance never changes, this is what recall used.
+                        "effectiveImportance": round(eff_imp, 2),
                         "score": round(score, 4),
                         "createdAt": r["created_at"],
                     },
@@ -497,7 +536,22 @@ class MemoryVectorStore:
             )
 
         scored.sort(key=lambda x: x[0], reverse=True)
-        return [item for _, item in scored[: max(1, min(limit, 30))]]
+        top = [item for _, item in scored[: max(1, min(limit, 30))]]
+        if top:
+            # Recalling a memory is a touch: its decay clock restarts, so
+            # facts the agent actually uses stay fresh. One UPDATE for the
+            # returned rows only — scanned-but-skipped rows are untouched.
+            # Never raises: a failed touch must not fail a recall.
+            try:
+                touch_ms = int(time.time() * 1000)
+                with self._lock, self._connect() as conn:
+                    conn.execute(
+                        f"UPDATE memories SET last_accessed_at = ? WHERE id IN ({','.join('?' * len(top))})",
+                        (touch_ms, *[item["id"] for item in top]),
+                    )
+            except Exception:
+                pass
+        return top
 
     def list_recent_memories(self, limit: int = 30) -> List[Dict[str, Any]]:
         with self._lock, self._connect() as conn:
