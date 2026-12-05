@@ -15,6 +15,7 @@ logger = logging.getLogger(__name__)
 from intelligence.goals_engine import GoalIntelligence
 from intelligence.knowledge_graph import PersonalKnowledgeGraph, canonicalize_name
 from intelligence.orchestrator import IntelligenceModelOrchestrator
+from intelligence.planner import TaskPlanner
 from intelligence.projects_sessions import ProjectSessionTracker
 from intelligence.reasoning_uncertainty import ReasoningUncertaintyEngine
 from intelligence.recommendations import RecommendationAutonomyEngine
@@ -42,6 +43,7 @@ class UserIntelligenceEngine:
         self.goals = GoalIntelligence(store, user_id=user_id)
         self.uncertainty = ReasoningUncertaintyEngine(store, user_id=user_id)
         self.orchestrator = IntelligenceModelOrchestrator(settings_getter=settings_getter)
+        self.planner = TaskPlanner(self.orchestrator)
         self.user_model = PersonalUserModel(store, user_id=user_id)
         self.recommendations = RecommendationAutonomyEngine(store, self.uncertainty, user_id=user_id)
         self.projects = ProjectSessionTracker(store, user_id=user_id, kg=self.kg, user_model=self.user_model)
@@ -459,6 +461,13 @@ class UserIntelligenceEngine:
                 pass
         return {"ok": True, "batchId": batch_id, "revertedRecords": reverted}
 
+    # ---- Multi-step planning (roadmap #3) ----
+    def run_plan(self, goal: str, steps: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """Run a multi-step plan (ordered steps with re-planning on failure:
+        retry, substitute an alternative, skip optional steps, abort on a
+        failed required step). See intelligence/planner.py for the step spec."""
+        return self.planner.run_plan(goal, steps)
+
     # ---- Stage 10 & 13-14: Quality Monitoring & Context Retrieval ----
     def get_quality_report(self) -> Dict[str, Any]:
         cal = self.uncertainty.get_calibration_stats()
@@ -514,6 +523,7 @@ class UserIntelligenceEngine:
             "sessionCount": self._count_table("coding_sessions"),
             "userModelCount": self._count_table("user_model_entries"),
             "orchestrator": self.orchestrator.get_routing_matrix(),
+            "planner": self.planner.get_stats(),
             "recentLearningBatches": recent_batches,
             "modelVersions": versions,
         }

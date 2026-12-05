@@ -1,0 +1,356 @@
+"""Multi-step task planning with failure re-planning (roadmap #3).
+
+Plan-and-execute, local-first: a plan is an ordered list of steps; every step
+runs through ``IntelligenceModelOrchestrator.run_subtask`` so confidence
+escalation and provider fallback come free. When a step fails the planner
+re-plans instead of dying:
+
+1. **retry** — re-run the step (bounded, exponential backoff);
+2. **substitute** — run a declared alternative step in its place;
+3. **skip** — for optional steps, continue with the rest of the plan;
+4. **abort** — a required step with no working alternative stops the plan,
+   but the results of the steps that already ran are kept, not thrown away.
+
+A later step's ``input`` may be a callable that receives the plan context
+(``{step_name: result}`` of the steps that already succeeded), so steps can
+build on each other's output. A substituted step's result is stored under
+the *original* step's name, so downstream steps never need to know a
+substitution happened. A skipped step leaves no context entry.
+
+Uncertainty is used, not ignored: every step records the confidence the
+orchestrator reported (``localConfidence`` or the result's own
+``confidence``), and the plan summary reports the minimum/mean confidence
+and flags the steps below the escalation bar.
+"""
+import logging
+import time
+from collections.abc import Callable as ABCCallable
+from typing import Any, Callable, Dict, List, Optional
+
+logger = logging.getLogger(__name__)
+
+_DEFAULT_CAPABILITY = "context_analysis"
+_DEFAULT_ESCALATE_BELOW = 0.55
+
+
+class TaskPlanner:
+    """Runs ordered multi-step plans with per-step re-planning on failure."""
+
+    def __init__(self, orchestrator=None):
+        # Imported lazily so unit tests can inject a stub orchestrator.
+        if orchestrator is None:
+            from intelligence.orchestrator import IntelligenceModelOrchestrator
+
+            orchestrator = IntelligenceModelOrchestrator()
+        self.orchestrator = orchestrator
+        self.stats: Dict[str, int] = {
+            "plans": 0,
+            "completed": 0,
+            "partial": 0,
+            "failed": 0,
+            "replans": 0,
+            "stepsRun": 0,
+            "stepsSubstituted": 0,
+            "stepsSkipped": 0,
+        }
+        # Injectable for tests (same pattern as the orchestrator's sleep_fn).
+        self.sleep_fn: Callable[[float], None] = time.sleep
+        self.backoff_base: float = 0.5
+
+    def get_stats(self) -> Dict[str, int]:
+        return dict(self.stats)
+
+    # ---- validation ----
+
+    def _validate_spec(self, spec: Any, where: str) -> Dict[str, Any]:
+        if not isinstance(spec, dict):
+            raise ValueError(f"{where}: step must be a dict, got {type(spec).__name__}")
+        name = spec.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"{where}: step needs a non-empty string 'name'")
+        local_fn = spec.get("local_fn")
+        if not callable(local_fn):
+            raise ValueError(f"{where}: step '{name}' needs a callable 'local_fn'")
+        capability = spec.get("capability", _DEFAULT_CAPABILITY)
+        if not isinstance(capability, str) or not capability.strip():
+            raise ValueError(f"{where}: step '{name}' needs a non-empty string 'capability'")
+        inp = spec.get("input", "")
+        if not isinstance(inp, (str, ABCCallable)):
+            raise ValueError(f"{where}: step '{name}' 'input' must be a string or a callable(context) -> str")
+        retries = spec.get("retries", 1)
+        if not isinstance(retries, int) or isinstance(retries, bool) or retries < 0:
+            raise ValueError(f"{where}: step '{name}' 'retries' must be an int >= 0")
+        if "required" in spec and not isinstance(spec["required"], bool):
+            raise ValueError(f"{where}: step '{name}' 'required' must be a bool")
+        alternatives = spec.get("alternatives", [])
+        if not isinstance(alternatives, list):
+            raise ValueError(f"{where}: step '{name}' 'alternatives' must be a list of step specs")
+        for alt in alternatives:
+            if isinstance(alt, dict) and alt.get("alternatives"):
+                raise ValueError(
+                    f"{where}: step '{name}' alternative '{alt.get('name')}' cannot have its own "
+                    "alternatives (one level of substitution only)"
+                )
+            self._validate_spec(alt, f"{where} -> alternative of '{name}'")
+        escalate = spec.get("escalate_below", None)
+        if escalate is not None and not isinstance(escalate, (int, float)):
+            raise ValueError(f"{where}: step '{name}' 'escalate_below' must be a number or None")
+        return spec
+
+    def _validate_plan(self, goal: Any, steps: Any) -> List[Dict[str, Any]]:
+        if not isinstance(goal, str) or not goal.strip():
+            raise ValueError("run_plan: 'goal' must be a non-empty string")
+        if not isinstance(steps, list) or not steps:
+            raise ValueError("run_plan: 'steps' must be a non-empty list of step specs")
+        seen = set()
+        for i, spec in enumerate(steps):
+            self._validate_spec(spec, f"step {i}")
+            name = spec["name"]
+            if name in seen:
+                raise ValueError(f"run_plan: duplicate step name '{name}'")
+            seen.add(name)
+        return steps
+
+    # ---- execution ----
+
+    @staticmethod
+    def _step_confidence(sub_result: Dict[str, Any]) -> Optional[float]:
+        conf = sub_result.get("localConfidence")
+        if not isinstance(conf, (int, float)):
+            res = sub_result.get("result")
+            if isinstance(res, dict):
+                conf = res.get("confidence")
+        if isinstance(conf, (int, float)):
+            return max(0.0, min(1.0, float(conf)))
+        return None
+
+    def _attempt_step(
+        self, spec: Dict[str, Any], context: Dict[str, Any], step_name: str, replans: List[Dict[str, Any]]
+    ) -> Dict[str, Any]:
+        """One step spec, with its own retry loop. Returns a step record.
+
+        Never raises: every failure mode is reported in the record, so the
+        caller can decide whether to substitute, skip or abort.
+        """
+        name = spec["name"]
+        t0 = time.perf_counter()
+        attempts = 0
+        last_error: Optional[str] = None
+        provider: Optional[str] = None
+        confidence: Optional[float] = None
+        result: Any = None
+        max_attempts = int(spec.get("retries", 1)) + 1
+
+        for attempt in range(1, max_attempts + 1):
+            attempts = attempt
+            try:
+                raw_input = spec.get("input", "")
+                input_text = raw_input(context) if callable(raw_input) else str(raw_input)
+            except Exception as e:
+                last_error = f"input callable failed: {e}"
+                logger.warning("planner: step '%s' input failed: %s", name, e)
+                break
+            try:
+                sub = self.orchestrator.run_subtask(
+                    spec.get("capability", _DEFAULT_CAPABILITY),
+                    input_text,
+                    spec["local_fn"],
+                    use_llm=bool(spec.get("use_llm", False)),
+                    retries=0,  # the planner owns retries; the orchestrator must not double them
+                    # Omitted bar = the orchestrator default (0.55); an explicit None
+                    # disables confidence escalation for this step.
+                    escalate_below=spec.get("escalate_below", _DEFAULT_ESCALATE_BELOW),
+                    backoff_base=self.backoff_base,
+                )
+            except Exception as e:
+                sub = {"ok": False, "error": f"orchestrator raised: {e}", "provider": None}
+                logger.warning("planner: step '%s' orchestrator raised: %s", name, e)
+            provider = sub.get("provider")
+            if sub.get("ok"):
+                result = sub.get("result")
+                confidence = self._step_confidence(sub)
+                return {
+                    "name": name,
+                    "status": "ok",
+                    "attempts": attempts,
+                    "provider": provider,
+                    "confidence": confidence,
+                    "escalateBelow": spec.get("escalate_below", _DEFAULT_ESCALATE_BELOW),
+                    "latencyMs": round((time.perf_counter() - t0) * 1000, 2),
+                    "error": None,
+                    "usedAlternative": None,
+                    "result": result,
+                }
+            last_error = str(sub.get("error") or "subtask failed")
+            if attempt < max_attempts:
+                replans.append(
+                    {"step": step_name, "action": "retry", "attempt": attempt, "error": last_error[:300]}
+                )
+                self.stats["replans"] += 1
+                logger.warning(
+                    "planner: step '%s' failed (attempt %d/%d: %s) — retrying",
+                    name,
+                    attempt,
+                    max_attempts,
+                    last_error,
+                )
+                self.sleep_fn(self.backoff_base * (2 ** (attempt - 1)))
+        return {
+            "name": name,
+            "status": "failed",
+            "attempts": attempts,
+            "provider": provider,
+            "confidence": confidence,
+            "escalateBelow": spec.get("escalate_below", _DEFAULT_ESCALATE_BELOW),
+            "latencyMs": round((time.perf_counter() - t0) * 1000, 2),
+            "error": last_error,
+            "usedAlternative": None,
+            "result": None,
+        }
+
+    def run_plan(self, goal: str, steps: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """Run a multi-step plan. Returns a full plan report (never raises
+        for step failures — those are plan outcomes; only a malformed plan
+        raises ValueError, before anything runs)."""
+        steps = self._validate_plan(goal, steps)
+        t0 = time.perf_counter()
+        self.stats["plans"] += 1
+
+        context: Dict[str, Any] = {}
+        results: Dict[str, Any] = {}
+        step_records: List[Dict[str, Any]] = []
+        replans: List[Dict[str, Any]] = []
+        status = "completed"
+        error: Optional[str] = None
+
+        for spec in steps:
+            name = spec["name"]
+            self.stats["stepsRun"] += 1
+            record = self._attempt_step(spec, context, name, replans)
+
+            if record["status"] == "ok":
+                record["usedAlternative"] = None
+                step_records.append(record)
+                results[name] = record["result"]
+                context[name] = record["result"]
+                continue
+
+            # Step failed after its retries: re-plan.
+            substituted = False
+            for alt in spec.get("alternatives", []):
+                alt_record = self._attempt_step(alt, context, name, replans)
+                if alt_record["status"] == "ok":
+                    replans.append(
+                        {
+                            "step": name,
+                            "action": "substitute",
+                            "attempt": alt_record["attempts"],
+                            "detail": f"primary failed ({(record['error'] or '')[:200]}); "
+                            f"alternative '{alt['name']}' succeeded",
+                        }
+                    )
+                    self.stats["replans"] += 1
+                    self.stats["stepsSubstituted"] += 1
+                    record = dict(alt_record)
+                    record["name"] = name  # result lives under the original step name
+                    record["status"] = "substituted"
+                    record["usedAlternative"] = alt["name"]
+                    step_records.append(record)
+                    results[name] = record["result"]
+                    context[name] = record["result"]
+                    substituted = True
+                    status = "partial"
+                    break
+                replans.append(
+                    {
+                        "step": name,
+                        "action": "substitute_failed",
+                        "attempt": alt_record["attempts"],
+                        "detail": f"alternative '{alt['name']}' also failed: "
+                        f"{(alt_record['error'] or '')[:200]}",
+                    }
+                )
+                self.stats["replans"] += 1
+            if substituted:
+                continue
+
+            if not spec.get("required", True):
+                replans.append(
+                    {
+                        "step": name,
+                        "action": "skip",
+                        "attempt": record["attempts"],
+                        "detail": f"optional step failed ({(record['error'] or '')[:200]}); continuing",
+                    }
+                )
+                self.stats["replans"] += 1
+                self.stats["stepsSkipped"] += 1
+                record["status"] = "skipped"
+                step_records.append(record)
+                results[name] = None
+                status = "partial"
+                continue
+
+            # Required step, no working alternative: abort the rest of the plan.
+            replans.append(
+                {
+                    "step": name,
+                    "action": "abort",
+                    "attempt": record["attempts"],
+                    "detail": f"required step failed ({(record['error'] or '')[:200]}); "
+                    "remaining steps not run",
+                }
+            )
+            self.stats["replans"] += 1
+            error = record["error"]
+            step_records.append(record)
+            results[name] = None
+            status = "failed"
+            break
+
+        # Steps after an abort never ran — record them so the report is complete.
+        if status == "failed":
+            ran_names = {r["name"] for r in step_records}
+            for spec in steps:
+                if spec["name"] not in ran_names:
+                    step_records.append(
+                        {
+                            "name": spec["name"],
+                            "status": "not_run",
+                            "attempts": 0,
+                            "provider": None,
+                            "confidence": None,
+                            "escalateBelow": spec.get("escalate_below", _DEFAULT_ESCALATE_BELOW),
+                            "latencyMs": 0.0,
+                            "error": None,
+                            "usedAlternative": None,
+                            "result": None,
+                        }
+                    )
+                    results[spec["name"]] = None
+
+        confidences = [r["confidence"] for r in step_records if r["confidence"] is not None]
+        # Low = below that step's own escalation bar (None bar = no escalation,
+        # so the step can never be low-confidence).
+        low = [
+            r["name"]
+            for r in step_records
+            if r["confidence"] is not None
+            and r.get("escalateBelow") is not None
+            and r["confidence"] < r["escalateBelow"]
+        ]
+        self.stats[status] += 1
+        return {
+            "ok": status != "failed",
+            "status": status,
+            "plan": goal,
+            "steps": step_records,
+            "results": results,
+            "context": context,
+            "replans": replans,
+            "minConfidence": min(confidences) if confidences else None,
+            "meanConfidence": round(sum(confidences) / len(confidences), 3) if confidences else None,
+            "lowConfidenceSteps": low,
+            "latencyMs": round((time.perf_counter() - t0) * 1000, 2),
+            "error": error,
+        }
