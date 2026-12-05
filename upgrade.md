@@ -34,7 +34,7 @@ _(har upgrade run yahan timestamp ke saath append hoga — kya badla, kyun, test
 - **Test result (honest):** Linux-runnable subset (2 files `sounddevice`/PortAudio ke bina collect nahi hote — Run 1 se pehle ka gap): **83 tests chale, 76 pass, 7 fail.** Baseline check (`git stash` karke dobara): **wahi 7 fail, 55 pass** — meri change se koi regression nahi; 7 fail sab pehle se maujood Windows-only gaps hain (audio resampling/PortAudio, wake-word Windows paths, Hermes discovery, desktop workspace tree, `ctypes.WINFUNCTYPE`).
 - **Known limitations (agle runs ke liye):** `click_coordinates`/`click_element` par click ke baad ka effect verify nahi hota (button dabane ke baad screen badalna hi normal hai — generic verify galat positive deta); `type_text` ka typed text field se verify nahi hota (koi generic read-back nahi); `press_hotkey` ke baad `pyautogui.press("enter")` (type_text ka enter) retry ke bahar hai; `_open_app` verify sirf window appearance dekhta hai, app ke andar ka state nahi.
 - **Git:** commit + push — status neeche.
-- **Commit:** `` — push status neeche.
+- **Commit:** `6ffbde4` — ✅ pushed to GitHub `er-sunny-me/elora` master:main.
 
 ### Run 4 — 5 Dec 2026, 23:32 IST (roadmap #4: safety/approval — destructive-action gate + audit log)
 - **Research: skipped (approach already well-known)** — destructive-action gating aur JSONL audit log dono standard patterns hain, aur audit ka format is codebase me pehle se hai (`workspace_manager.append_cron_history_file` — daily JSONL, `06_Logs_And_Cron/`). Is run ka sawal external best-practice ka nahi, Elora ke apne tool inventory me chhupe holes ka tha — isiliye code inspection hi research thi.
