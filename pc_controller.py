@@ -38,6 +38,23 @@ pyautogui.PAUSE = 0.05
 
 user32 = ctypes.windll.user32 if hasattr(ctypes, "windll") else None
 
+# Flaky-UI retry/verify tuning (roadmap #5, Run 5).
+UI_RETRY_ATTEMPTS = 3          # tries per pyautogui action before giving up
+UI_RETRY_DELAY = 0.3           # first backoff pause; doubles after each retry
+APP_VERIFY_TIMEOUT = 3.0       # how long to wait for a launched app's window
+APP_VERIFY_POLL = 0.3          # poll interval while waiting for that window
+OCR_RESCAN_ATTEMPTS = 2        # OCR scans before "text not found" is final
+OCR_RESCAN_DELAY = 0.5         # pause between OCR re-scans (UI still rendering)
+
+# Transient UI failures worth one more try. pyautogui FAILSAFE is off in
+# this codebase, so FailSafeException cannot fire here — it is listed only
+# in case FAILSAFE is ever re-enabled. OSError covers display/input-driver
+# hiccups (e.g. X/Windowing errors). Anything else (bad key, bad coords)
+# is a fatal input bug: retrying it is pointless, so it propagates.
+_TRANSIENT_UI_ERRORS = (OSError,)
+if hasattr(pyautogui, "FailSafeException"):
+    _TRANSIENT_UI_ERRORS = (OSError, pyautogui.FailSafeException)
+
 # Virtual key codes for Windows media & volume keys
 VK_VOLUME_MUTE = 0xAD
 VK_VOLUME_DOWN = 0xAE
@@ -716,6 +733,9 @@ class PcController:
         approval_level=None,
         on_progress=None,
         audit_log_path=None,
+        ui_retry_attempts: int = UI_RETRY_ATTEMPTS,
+        ui_retry_delay: float = UI_RETRY_DELAY,
+        ui_sleep_fn: Optional[Callable[[float], None]] = None,
     ):
         self.should_send_screenshots = should_send_screenshots
         self.send_video_frame = send_video_frame
@@ -739,6 +759,13 @@ class PcController:
         self._start_apps_ts = 0.0
         self._ocr_lock = threading.Lock()
         self._ocr_proc: Optional[subprocess.Popen] = None
+        # Flaky-UI retry tuning (roadmap #5): attempts/delay per pyautogui
+        # action; ui_sleep_fn is injectable so tests can observe backoff
+        # without waiting (same pattern as the orchestrator's sleep_fn).
+        self.ui_retry_attempts = max(1, int(ui_retry_attempts))
+        self.ui_retry_delay = max(0.0, float(ui_retry_delay))
+        self.ui_sleep_fn = ui_sleep_fn or time.sleep
+        self.app_verify_timeout = APP_VERIFY_TIMEOUT
 
     def capture_screenshot_base64(self, max_width: int = 1280, quality: int = 60) -> Optional[str]:
         try:
@@ -761,6 +788,79 @@ class PcController:
         b64 = self.capture_screenshot_base64()
         if b64:
             self.send_video_frame(b64)
+
+    def _retry_ui(self, fn: Callable[[], None], label: str) -> Tuple[bool, Optional[str], int]:
+        """Run one flaky UI call, retrying transient failures.
+
+        Returns (ok, error, attempts). Only `_TRANSIENT_UI_ERRORS` are
+        retried, with doubling backoff (`ui_retry_delay`, then x2). A fatal
+        error (bad key, bad coordinates, bad arguments) raises straight
+        out — the caller's outer handler turns it into an error result
+        exactly as before; retrying it would only waste time.
+        """
+        delay = self.ui_retry_delay
+        last_exc: Optional[BaseException] = None
+        for attempt in range(1, self.ui_retry_attempts + 1):
+            try:
+                fn()
+                return True, None, attempt
+            except _TRANSIENT_UI_ERRORS as exc:
+                last_exc = exc
+                if attempt < self.ui_retry_attempts:
+                    self.ui_sleep_fn(delay)
+                    delay *= 2
+        return False, f"{label} failed after {self.ui_retry_attempts} attempts: {last_exc}", self.ui_retry_attempts
+
+    def _safe_list_windows(self) -> Optional[List[Dict[str, Any]]]:
+        """`list_open_windows` that returns None instead of raising — window
+        enumeration is unavailable on non-Windows hosts, and verification
+        must never turn a good launch into a crash."""
+        try:
+            return self.list_open_windows()
+        except Exception:
+            return None
+
+    def _verify_app_window(self, query: str, launched_name: str,
+                           before: Optional[List[Dict[str, Any]]]) -> Dict[str, Any]:
+        """Best-effort check that a launch actually produced a window.
+
+        `before` is the window list captured before launching (None = the
+        list itself was unavailable, so verification is impossible).
+        Verified = a window appeared that was not there before, or a window
+        whose title matches the app (covers an already-running app).
+        A failed verification NEVER turns a successful launch into a
+        failure — it only reports `verified: False` with a note, so the
+        agent inspects instead of assuming the app opened.
+        """
+        if before is None:
+            return {"verified": False,
+                    "verificationNote": "Window list unavailable; launch not verified."}
+        before_hwnds = {w.get("hwnd") for w in before}
+        stem = os.path.splitext(os.path.basename(launched_name or ""))[0]
+        needles = {n for n in (query.strip().lower(), stem.lower()) if n}
+        deadline = time.monotonic() + self.app_verify_timeout
+        while True:
+            current = self._safe_list_windows()
+            if current is not None:
+                for win in current:
+                    title = str(win.get("title") or "")
+                    if win.get("hwnd") not in before_hwnds or any(n in title.lower() for n in needles):
+                        return {"verified": True, "observedWindow": title}
+            if time.monotonic() >= deadline:
+                break
+            self.ui_sleep_fn(APP_VERIFY_POLL)
+        return {"verified": False,
+                "verificationNote": f"No new or matching window appeared within {self.app_verify_timeout:g}s; inspect before assuming the app opened."}
+
+    def _launch_result(self, query: str, launched: str,
+                       before: Optional[List[Dict[str, Any]]],
+                       extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Success result for `_open_app`: launch info + window verification."""
+        res: Dict[str, Any] = {"ok": True, "launched": launched}
+        if extra:
+            res.update(extra)
+        res.update(self._verify_app_window(query, launched, before))
+        return res
 
     def get_active_window_title(self) -> str:
         hwnd = user32.GetForegroundWindow()
@@ -900,26 +1000,43 @@ class PcController:
         q = (query or "").strip()
         if not q:
             return {"ok": False, "error": "Query text is required."}
+        ql = q.lower()
+
+        def _best_match(lines):
+            best_score = 0.0
+            best_line = None
+            for line in lines:
+                txt = line["text"].lower()
+                if ql == txt:
+                    sc = 1.0
+                elif ql in txt:
+                    sc = 0.92
+                elif txt in ql and len(txt) >= 3:
+                    sc = 0.85
+                else:
+                    sc = SequenceMatcher(None, ql, txt).ratio()
+                if sc > best_score:
+                    best_score = sc
+                    best_line = line
+            return best_line, best_score
+
+        # The UI may still be rendering when the first scan runs — one
+        # re-scan before declaring the text absent. A failed scan (OCR
+        # worker down) is not retried: re-scanning cannot fix it.
         ocr = self._ocr_screen_lines()
         if not ocr.get("ok"):
             return ocr
         lines = ocr.get("lines") or []
-        ql = q.lower()
-        best_score = 0.0
-        best_line = None
-        for line in lines:
-            txt = line["text"].lower()
-            if ql == txt:
-                sc = 1.0
-            elif ql in txt:
-                sc = 0.92
-            elif txt in ql and len(txt) >= 3:
-                sc = 0.85
-            else:
-                sc = SequenceMatcher(None, ql, txt).ratio()
-            if sc > best_score:
-                best_score = sc
-                best_line = line
+        best_line, best_score = _best_match(lines)
+        scans = 1
+        while (best_line is None or best_score < 0.58) and scans < OCR_RESCAN_ATTEMPTS:
+            self.ui_sleep_fn(OCR_RESCAN_DELAY)
+            ocr = self._ocr_screen_lines()
+            if not ocr.get("ok"):
+                return ocr
+            lines = ocr.get("lines") or []
+            best_line, best_score = _best_match(lines)
+            scans += 1
         if best_line is None or best_score < 0.58:
             return {
                 "ok": False,
@@ -928,10 +1045,18 @@ class PcController:
             }
         cx, cy = best_line["cx"], best_line["cy"]
         btn = "right" if right_click else "left"
-        pyautogui.click(x=cx, y=cy, clicks=2 if double_click else 1, button=btn)
+        ok, err, attempts = self._retry_ui(
+            lambda: pyautogui.click(x=cx, y=cy, clicks=2 if double_click else 1, button=btn),
+            "click_screen_text",
+        )
+        if not ok:
+            return {"ok": False, "error": err, "attempts": attempts, "retried": True}
         time.sleep(0.4)
         self._push_screen_frame()
-        return {"ok": True, "provider": "windows-ocr", "matched": best_line["text"], "x": cx, "y": cy, "score": round(best_score, 2)}
+        res = {"ok": True, "provider": "windows-ocr", "matched": best_line["text"], "x": cx, "y": cy, "score": round(best_score, 2)}
+        if attempts > 1:
+            res.update(attempts=attempts, retried=True)
+        return res
 
     def _collect_ui_elements(self, limit: int = 140) -> List[Dict[str, Any]]:
         self._last_elements.clear()
@@ -1091,10 +1216,18 @@ class PcController:
                     return {"ok": False, "error": "Control changed. Inspect the current screen before clicking."}
                 cx, cy = target["center"]
                 btn = "right" if right else "left"
-                pyautogui.click(x=cx, y=cy, clicks=2 if dbl else 1, button=btn)
+                ok, err, attempts = self._retry_ui(
+                    lambda: pyautogui.click(x=cx, y=cy, clicks=2 if dbl else 1, button=btn),
+                    "click_element",
+                )
+                if not ok:
+                    return {"ok": False, "error": err, "attempts": attempts, "retried": True}
                 time.sleep(0.35)
                 self._push_screen_frame()
-                return {"ok": True, "clicked": target}
+                res = {"ok": True, "clicked": target}
+                if attempts > 1:
+                    res.update(attempts=attempts, retried=True)
+                return res
 
             if name == "click_coordinates":
                 raw_x = float(args["x"])
@@ -1109,10 +1242,18 @@ class PcController:
                     y = int(raw_y)
                 button = str(args.get("button", "left")).lower()
                 clicks = int(args.get("clicks", 1))
-                pyautogui.click(x=x, y=y, clicks=clicks, button=button)
+                ok, err, attempts = self._retry_ui(
+                    lambda: pyautogui.click(x=x, y=y, clicks=clicks, button=button),
+                    "click_coordinates",
+                )
+                if not ok:
+                    return {"ok": False, "error": err, "attempts": attempts, "retried": True}
                 time.sleep(0.35)
                 self._push_screen_frame()
-                return {"ok": True, "x": x, "y": y, "button": button}
+                res = {"ok": True, "x": x, "y": y, "button": button}
+                if attempts > 1:
+                    res.update(attempts=attempts, retried=True)
+                return res
 
             if name == "click_screen_text":
                 return self._click_screen_text(
@@ -1127,17 +1268,33 @@ class PcController:
             if name == "move_mouse":
                 x = int(float(args["x"]))
                 y = int(float(args["y"]))
-                pyautogui.moveTo(x, y, duration=0.15)
-                return {"ok": True, "x": x, "y": y}
+                ok, err, attempts = self._retry_ui(
+                    lambda: pyautogui.moveTo(x, y, duration=0.15),
+                    "move_mouse",
+                )
+                if not ok:
+                    return {"ok": False, "error": err, "attempts": attempts, "retried": True}
+                res = {"ok": True, "x": x, "y": y}
+                if attempts > 1:
+                    res.update(attempts=attempts, retried=True)
+                return res
 
             if name == "drag_mouse":
                 sx, sy = int(float(args["startX"])), int(float(args["startY"]))
                 ex, ey = int(float(args["endX"])), int(float(args["endY"]))
-                pyautogui.moveTo(sx, sy)
-                pyautogui.dragTo(ex, ey, duration=0.35, button="left")
+                ok, err, attempts = self._retry_ui(
+                    lambda: (pyautogui.moveTo(sx, sy),
+                             pyautogui.dragTo(ex, ey, duration=0.35, button="left")),
+                    "drag_mouse",
+                )
+                if not ok:
+                    return {"ok": False, "error": err, "attempts": attempts, "retried": True}
                 time.sleep(0.3)
                 self._push_screen_frame()
-                return {"ok": True}
+                res = {"ok": True}
+                if attempts > 1:
+                    res.update(attempts=attempts, retried=True)
+                return res
 
             if name == "scroll_screen":
                 direction = str(args.get("direction", "down")).lower()
@@ -1145,37 +1302,67 @@ class PcController:
                 if args.get("x") is not None and args.get("y") is not None:
                     pyautogui.moveTo(int(float(args["x"])), int(float(args["y"])))
                 delta = amount * 120 if direction == "up" else -(amount * 120)
-                pyautogui.scroll(delta)
+                ok, err, attempts = self._retry_ui(
+                    lambda: pyautogui.scroll(delta),
+                    "scroll_screen",
+                )
+                if not ok:
+                    return {"ok": False, "error": err, "attempts": attempts, "retried": True}
                 time.sleep(0.3)
                 self._push_screen_frame()
-                return {"ok": True, "direction": direction}
+                res = {"ok": True, "direction": direction}
+                if attempts > 1:
+                    res.update(attempts=attempts, retried=True)
+                return res
 
             if name == "type_text":
                 text = str(args.get("text", ""))
                 press_enter = bool(args.get("pressEnter", False))
                 if text.isascii():
-                    pyautogui.write(text, interval=0.015)
+                    ok, err, attempts = self._retry_ui(
+                        lambda: pyautogui.write(text, interval=0.015),
+                        "type_text",
+                    )
                 else:
                     pyperclip.copy(text)
-                    pyautogui.hotkey("ctrl", "v")
+                    ok, err, attempts = self._retry_ui(
+                        lambda: pyautogui.hotkey("ctrl", "v"),
+                        "type_text",
+                    )
+                if not ok:
+                    return {"ok": False, "error": err, "attempts": attempts, "retried": True}
                 if press_enter:
                     time.sleep(0.08)
                     pyautogui.press("enter")
                 time.sleep(0.3)
                 self._push_screen_frame()
-                return {"ok": True, "typed": text}
+                res = {"ok": True, "typed": text}
+                if attempts > 1:
+                    res.update(attempts=attempts, retried=True)
+                return res
 
             if name == "press_hotkey":
                 keys = [str(k).lower() for k in (args.get("keys") or [])]
                 if not keys:
                     return {"ok": False, "error": "No keys provided"}
                 if len(keys) == 1:
-                    pyautogui.press(keys[0])
+                    ok, err, attempts = self._retry_ui(
+                        lambda: pyautogui.press(keys[0]),
+                        "press_hotkey",
+                    )
                 else:
-                    pyautogui.hotkey(*keys)
+                    ok, err, attempts = self._retry_ui(
+                        lambda: pyautogui.hotkey(*keys),
+                        "press_hotkey",
+                    )
+                if not ok:
+                    return {"ok": False, "error": err, "attempts": attempts, "retried": True}
                 time.sleep(0.3)
                 self._push_screen_frame()
-                return {"ok": True, "keys": keys}
+                res = {"ok": True, "keys": keys}
+                if attempts > 1:
+                    res.update(attempts=attempts, retried=True)
+                return res
 
             if name == "open_app":
                 return self._open_app(str(args.get("app", "")))
@@ -1304,8 +1491,16 @@ class PcController:
                 return {"ok": True, "text": pyperclip.paste()}
 
             if name == "set_clipboard":
-                pyperclip.copy(str(args.get("text", "")))
-                return {"ok": True}
+                text = str(args.get("text", ""))
+                pyperclip.copy(text)
+                if pyperclip.paste() != text:
+                    # Clipboard writes can race with other apps watching the
+                    # clipboard — one retry before reporting failure.
+                    pyperclip.copy(text)
+                    if pyperclip.paste() != text:
+                        return {"ok": False, "verified": False,
+                                "error": "Clipboard write could not be verified (read-back mismatch)."}
+                return {"ok": True, "verified": True}
 
             if name == "control_volume":
                 action = str(args.get("action", "up")).lower()
@@ -1821,6 +2016,9 @@ class PcController:
         raw = (app or "").strip()
         if not raw:
             return {"ok": False, "error": "App name is required."}
+        # Window list before launching — the launch is verified against it
+        # afterwards (None when enumeration is unavailable, e.g. Linux).
+        before_windows = self._safe_list_windows()
 
         q = self._normalize_app_query(raw)
         aliases = {
@@ -1854,13 +2052,13 @@ class PcController:
                     os.startfile(target)  # type: ignore[attr-defined]
                     time.sleep(0.8)
                     self._push_screen_frame()
-                    return {"ok": True, "launched": target}
+                    return self._launch_result(q, target, before_windows)
                 exe = shutil.which(target)
                 if exe:
                     subprocess.Popen([exe])
                     time.sleep(0.8)
                     self._push_screen_frame()
-                    return {"ok": True, "launched": exe}
+                    return self._launch_result(q, exe, before_windows)
             except Exception:
                 pass
 
@@ -1883,7 +2081,8 @@ class PcController:
                     subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{target_val}"])
                 time.sleep(0.9)
                 self._push_screen_frame()
-                return {"ok": True, "launched": best_name, "score": round(best_score, 2)}
+                return self._launch_result(q, best_name, before_windows,
+                                           {"score": round(best_score, 2)})
             except Exception as e:
                 return {"ok": False, "error": f"Matched '{best_name}' but failed to launch: {e}"}
 
@@ -1894,7 +2093,7 @@ class PcController:
                 subprocess.Popen([exe])
                 time.sleep(0.8)
                 self._push_screen_frame()
-                return {"ok": True, "launched": exe}
+                return self._launch_result(q, exe, before_windows)
             except Exception as e:
                 return {"ok": False, "error": f"Failed to launch '{exe}': {e}"}
 
