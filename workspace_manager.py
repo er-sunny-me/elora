@@ -66,6 +66,26 @@ Rose_AI_Workspace/
 """
 
 
+def _unique_path(path: str) -> str:
+    """Return `path`, or the first free `stem-2.ext`, `stem-3.ext`, ... variant.
+
+    Report/export filenames carry a 1-second timestamp, so two saves inside
+    the same second would silently overwrite each other. The counter keeps
+    both files; the plain name is kept whenever it is free.
+    """
+    if not os.path.exists(path):
+        return path
+    stem, ext = os.path.splitext(path)
+    for n in range(2, 1000):
+        candidate = f"{stem}-{n}{ext}"
+        if not os.path.exists(candidate):
+            return candidate
+    # Practically unreachable; fall back to a microsecond stamp so we never
+    # silently overwrite.
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    return os.path.join(os.path.dirname(path), f"{os.path.basename(stem)}_{stamp}{ext}")
+
+
 def detect_desktop_dir() -> str:
     """Resolve user's real Desktop directory (including OneDrive redirection on Windows)."""
     env_desktop = os.environ.get("ROSE_DESKTOP_DIR", "").strip()
@@ -197,17 +217,18 @@ def initialize_desktop_workspace(root: Optional[str] = None, migrate_legacy: boo
 
 
 def save_hermes_report(topic_or_prompt: str, output_text: str, root: Optional[str] = None) -> Optional[str]:
-    clean_out = (output_text or "").strip()
+    clean_out = str(output_text or "").strip()
     if not clean_out:
         return None
+    topic = str(topic_or_prompt or "report").strip() or "report"
     paths = get_workspace_paths(root)
     out_dir = paths["hermes_reports_dir"]
     os.makedirs(out_dir, exist_ok=True)
-    slug = re.sub(r"[^a-zA-Z0-9]+", "_", (topic_or_prompt or "report").strip())[:48].strip("_") or "report"
+    slug = re.sub(r"[^a-zA-Z0-9]+", "_", topic)[:48].strip("_") or "report"
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    fpath = os.path.join(out_dir, f"{stamp}_{slug}.md")
+    fpath = _unique_path(os.path.join(out_dir, f"{stamp}_{slug}.md"))
     with open(fpath, "w", encoding="utf-8", newline="\n") as f:
-        f.write(f"# Hermes Report — {topic_or_prompt.strip()[:140]}\n\n")
+        f.write(f"# Hermes Report — {topic[:140]}\n\n")
         f.write(f"_Generated: {datetime.now().isoformat(timespec='seconds')}_\n\n---\n\n")
         f.write(clean_out + "\n")
     return fpath
@@ -226,9 +247,9 @@ def save_intelligence_snapshot_files(overview: Dict[str, Any], root: Optional[st
     temp_file = os.path.join(paths["temporal_dir"], "temporal_patterns.json")
 
     with open(um_file, "w", encoding="utf-8") as f:
-        json.dump(overview.get("userModel", {}), f, indent=2)
+        json.dump(overview.get("userModel", {}), f, indent=2, default=str)
     with open(goals_file, "w", encoding="utf-8") as f:
-        json.dump(overview.get("goals", []), f, indent=2)
+        json.dump(overview.get("goals", []), f, indent=2, default=str)
     with open(proj_file, "w", encoding="utf-8") as f:
         json.dump(
             {
@@ -237,14 +258,16 @@ def save_intelligence_snapshot_files(overview: Dict[str, Any], root: Optional[st
             },
             f,
             indent=2,
+            default=str,
         )
     with open(kg_file, "w", encoding="utf-8") as f:
-        json.dump(overview.get("knowledgeGraph", {}), f, indent=2)
+        json.dump(overview.get("knowledgeGraph", {}), f, indent=2, default=str)
     with open(temp_file, "w", encoding="utf-8") as f:
         json.dump(
             {"temporal": overview.get("temporal", {}), "behaviourChanges": overview.get("behaviourChanges", [])},
             f,
             indent=2,
+            default=str,
         )
     return {
         "userModel": um_file,
@@ -260,9 +283,9 @@ def export_full_intelligence_file(payload: Dict[str, Any], root: Optional[str] =
     exp_dir = paths["exports_dir"]
     os.makedirs(exp_dir, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    fpath = os.path.join(exp_dir, f"intelligence_export_{stamp}.json")
+    fpath = _unique_path(os.path.join(exp_dir, f"intelligence_export_{stamp}.json"))
     with open(fpath, "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2)
+        json.dump(payload, f, indent=2, default=str)
     return fpath
 
 
@@ -273,9 +296,11 @@ def append_agent_log_file(
     ts_label: Optional[str] = None,
     root: Optional[str] = None,
 ) -> Optional[str]:
-    clean_text = (text or "").replace("\r", " ").replace("\n", " ").strip()
+    clean_text = str(text or "").replace("\r", " ").replace("\n", " ").strip()
     if not clean_text:
         return None
+    kind_label = str(kind or "chat").strip().upper() or "CHAT"
+    who_label = str(who or "").strip()
     try:
         paths = get_workspace_paths(root)
         log_dir = paths["agent_logs_dir"]
@@ -283,7 +308,7 @@ def append_agent_log_file(
         day_str = datetime.now().strftime("%Y-%m-%d")
         t_str = ts_label or datetime.now().strftime("%H:%M:%S")
         fpath = os.path.join(log_dir, f"agent_{day_str}.log")
-        line = f"[{day_str} {t_str}] [{kind.upper()}] {who}: {clean_text}\n"
+        line = f"[{day_str} {t_str}] [{kind_label}] {who_label}: {clean_text}\n"
         with open(fpath, "a", encoding="utf-8", errors="replace") as f:
             f.write(line)
         return fpath
@@ -298,9 +323,9 @@ def append_cron_history_file(record: Dict[str, Any], root: Optional[str] = None)
         os.makedirs(cron_dir, exist_ok=True)
         day_str = datetime.now().strftime("%Y-%m-%d")
         fpath = os.path.join(cron_dir, f"cron_{day_str}.jsonl")
-        payload = {"ts": datetime.now().isoformat(timespec="seconds"), **record}
+        payload = {"ts": datetime.now().isoformat(timespec="seconds"), **(record or {})}
         with open(fpath, "a", encoding="utf-8") as f:
-            f.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            f.write(json.dumps(payload, ensure_ascii=False, default=str) + "\n")
         return fpath
     except Exception:
         return None
