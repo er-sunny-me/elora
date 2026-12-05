@@ -1,0 +1,653 @@
+"""Production step handlers for the multi-step planner (roadmap #3, Run 26).
+
+Runs 23-25 built the planner, the calibration feed and goal decomposition —
+but ``plan_goal`` still needed the caller to hand-write a handler for every
+step, and no production caller did. This module is the missing piece: a
+registry that binds every step name the template library can produce to a
+real executor, so ``UserIntelligenceEngine.execute_goal(goal)`` runs a plain
+goal string end to end with no caller-supplied code.
+
+Safety is the design, not an afterthought:
+
+* **Reads are free, writes are confined.** File handlers only ever touch
+  paths under the workspace root (``workspace_manager.get_workspace_paths``);
+  a topic that tries to escape it (``../``, an absolute path outside the
+  root) is rejected before anything is opened.
+* **Organising never moves a file by default.** ``apply_changes`` plans the
+  moves and reports them; it only moves files when the registry was built
+  with ``allow_mutations=True`` (tests do; production does not). Moving
+  files is a destructive action — the approval gate (roadmap #4) owns the
+  decision to apply, this module only prepares it.
+* **Downloads are capped** (25 MB, http/https only, into the workspace
+  downloads folder) and every network call goes through an injectable
+  function, so tests run fully offline.
+* **Unknown steps fail honestly.** A step the registry does not know (e.g.
+  an LLM-invented step name) raises naming the step — the planner's normal
+  retry / substitute / skip / abort then applies instead of a silent pass.
+
+Handlers receive the step's input text. ``TaskPlanner.plan_goal`` threads
+earlier steps' results into later steps' input under the marker
+``[Previous step results]`` (JSON), so a step can build on what ran before
+it — ``extract_facts`` reads the sources ``gather_sources`` found,
+``save_file`` writes the draft ``draft_content`` produced, and so on. A
+handler run standalone (no prior results) falls back to doing its own
+lookup, so every handler is also usable on its own.
+"""
+import hashlib
+import json
+import logging
+import os
+import re
+import urllib.parse
+import urllib.request
+from typing import Any, Callable, Dict, List, Optional
+
+from workspace_manager import get_workspace_paths, get_workspace_root
+
+logger = logging.getLogger(__name__)
+
+#: Marker ``TaskPlanner.plan_goal`` appends before the JSON of prior step
+#: results. Handlers parse the block after it; the planner writes it.
+CONTEXT_MARKER = "[Previous step results]"
+
+_MAX_TOPIC_LEN = 200
+_MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024
+_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36"
+
+_FILE_CATEGORIES = {
+    "documents": {".pdf", ".doc", ".docx", ".txt", ".md", ".rtf", ".odt", ".xls", ".xlsx", ".ppt", ".pptx", ".csv"},
+    "images": {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".heic"},
+    "audio": {".mp3", ".wav", ".flac", ".ogg", ".m4a"},
+    "video": {".mp4", ".mkv", ".mov", ".avi", ".webm"},
+    "archives": {".zip", ".rar", ".7z", ".tar", ".gz"},
+    "code": {".py", ".js", ".ts", ".html", ".css", ".json"},
+}
+
+# Bare folder words in a goal map to the matching workspace folder, so
+# "organize the Downloads folder" means the workspace downloads folder,
+# not an arbitrary path on disk.
+_FOLDER_ALIASES = {
+    "downloads": "attachments_dir",
+    "notes": "notes_dir",
+    "research": "research_dir",
+    "files": "files_dir",
+    "generated files": "generated_files_dir",
+    "exports": "exports_dir",
+    "scripts": "scripts_dir",
+    "logs": "logs_dir",
+}
+
+
+def _topic_of(text: Any) -> str:
+    """The topic threaded into a step's input: the text after the first
+    colon on the first line (``Find sources about: quantum computing``),
+    or the whole first line when there is no colon."""
+    first = ""
+    if isinstance(text, str) and text.strip():
+        first = text.strip().splitlines()[0].strip()
+    topic = first.split(":", 1)[1].strip() if ":" in first else first
+    return topic[:_MAX_TOPIC_LEN]
+
+
+def _prior_results(text: Any) -> Dict[str, Any]:
+    """Parse the ``[Previous step results]`` JSON block the planner appends
+    to later steps' input. Unparseable or absent -> {} (the handler then
+    falls back to its own lookup)."""
+    if not isinstance(text, str) or CONTEXT_MARKER not in text:
+        return {}
+    tail = text.split(CONTEXT_MARKER, 1)[1].strip()
+    try:
+        data = json.loads(tail)
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _prior_step(prior: Dict[str, Any], *names: str) -> Dict[str, Any]:
+    """The result dict of the first named prior step, or {} when it did not
+    run / returned nothing usable."""
+    for name in names:
+        value = prior.get(name)
+        if isinstance(value, dict):
+            return value
+    return {}
+
+
+def _slug(text: str, max_len: int = 60) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", (text or "").lower()).strip("-")
+    return slug[:max_len].strip("-") or "item"
+
+
+def _unique_path(path: str) -> str:
+    """First non-existing sibling: ``notes.md``, ``notes-1.md``, ..."""
+    if not os.path.exists(path):
+        return path
+    base, ext = os.path.splitext(path)
+    i = 1
+    while os.path.exists(f"{base}-{i}{ext}"):
+        i += 1
+    return f"{base}-{i}{ext}"
+
+
+def _category_for(name: str) -> str:
+    ext = os.path.splitext(name or "")[1].lower()
+    for category, exts in _FILE_CATEGORIES.items():
+        if ext in exts:
+            return category
+    return "other"
+
+
+def _first_sentence(text: str, max_len: int = 300) -> str:
+    clean = (text or "").strip()
+    if not clean:
+        return ""
+    parts = re.split(r"(?<=[.!?])\s+", clean)
+    return (parts[0].strip() if parts else clean)[:max_len]
+
+
+def _safe_filename_from_url(url: str) -> str:
+    base = os.path.basename(urllib.parse.urlparse(url).path) or ""
+    base = urllib.parse.unquote(base)
+    base = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("._") or ""
+    if not base:
+        base = "download_" + hashlib.sha256(url.encode("utf-8")).hexdigest()[:8]
+    if "." not in base:
+        base += ".bin"
+    return base[:120]
+
+
+def _default_fetch_bytes(url: str) -> bytes:
+    """Download a URL with a hard size cap. Raises on failure/oversize —
+    a failed download is a step failure, not an empty file."""
+    req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT}, method="GET")
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        data = resp.read(_MAX_DOWNLOAD_BYTES + 1)
+    if len(data) > _MAX_DOWNLOAD_BYTES:
+        raise RuntimeError(f"download exceeds {_MAX_DOWNLOAD_BYTES // (1024 * 1024)} MB cap: {url}")
+    return data
+
+
+def _default_search_fn(settings_getter: Optional[Callable[[], Any]]) -> Callable[[str], Dict[str, Any]]:
+    """Search with the user's configured keys when present, free fallback
+    otherwise (``research_helper.web_search`` mode ``auto`` already does
+    Tavily -> Gemini grounding -> DuckDuckGo/Wikipedia)."""
+
+    def search(topic: str) -> Dict[str, Any]:
+        from research_helper import web_search
+
+        settings = settings_getter() if settings_getter else None
+        tavily_key = str(getattr(settings, "tavily_api_key", "") or "").strip()
+        gemini_key = str(getattr(settings, "api_key", "") or "").strip()
+        return web_search(topic, mode="auto", tavily_api_key=tavily_key, gemini_api_key=gemini_key, max_results=6)
+
+    return search
+
+
+class StepHandlerRegistry:
+    """Binds planner step names to real executors.
+
+    ``store`` is the memory store (summarise material) or None;
+    ``workspace_root`` confines every file the handlers touch;
+    ``search_fn``/``fetch_fn`` are injectable so tests run offline;
+    ``allow_mutations`` gates the one destructive handler
+    (``apply_changes`` moves files only when True).
+    """
+
+    def __init__(
+        self,
+        store: Any = None,
+        workspace_root: Optional[str] = None,
+        search_fn: Optional[Callable[[str], Dict[str, Any]]] = None,
+        fetch_fn: Optional[Callable[[str], bytes]] = None,
+        allow_mutations: bool = False,
+        settings_getter: Optional[Callable[[], Any]] = None,
+    ):
+        self.store = store
+        self.root = os.path.abspath(workspace_root) if workspace_root else get_workspace_root()
+        self.paths = get_workspace_paths(self.root)
+        self.search_fn = search_fn or _default_search_fn(settings_getter)
+        self.fetch_fn = fetch_fn or _default_fetch_bytes
+        self.allow_mutations = bool(allow_mutations)
+        self.stats: Dict[str, int] = {"handled": 0, "unknown": 0}
+        self.by_step: Dict[str, int] = {}
+        self._handlers: Dict[str, Callable[[str], Dict[str, Any]]] = {
+            "gather_sources": self._gather_sources,
+            "extract_facts": self._extract_facts,
+            "write_summary": self._write_summary,
+            "collect_material": self._collect_material,
+            "extract_key_points": self._extract_key_points,
+            "present_summary": self._present_summary,
+            "resolve_source": self._resolve_source,
+            "download": self._download,
+            "verify_download": self._verify_download,
+            "outline_content": self._outline_content,
+            "draft_content": self._draft_content,
+            "save_file": self._save_file,
+            "verify_file": self._verify_file,
+            "scan_target": self._scan_target,
+            "group_items": self._group_items,
+            "apply_changes": self._apply_changes,
+            "verify_result": self._verify_result,
+        }
+
+    def get_stats(self) -> Dict[str, Any]:
+        return {
+            "handled": self.stats["handled"],
+            "unknown": self.stats["unknown"],
+            "byStep": dict(self.by_step),
+            "allowMutations": self.allow_mutations,
+            "workspaceRoot": self.root,
+        }
+
+    # ---- dispatch ----
+
+    def default_handler(self, step_name: str, text: str) -> Dict[str, Any]:
+        """``plan_goal``'s ``default_handler(step_name, text)``: run the
+        registered executor, or raise naming an unknown step."""
+        fn = self._handlers.get(step_name)
+        if fn is None:
+            self.stats["unknown"] += 1
+            raise RuntimeError(
+                f"no handler registered for step '{step_name}' — "
+                "the goal decomposer produced a step this registry cannot run"
+            )
+        result = fn(text)
+        if not isinstance(result, dict):
+            raise RuntimeError(f"handler for step '{step_name}' returned a non-dict result")
+        self.stats["handled"] += 1
+        self.by_step[step_name] = self.by_step.get(step_name, 0) + 1
+        return result
+
+    def handlers(self) -> Dict[str, Callable[[str], Dict[str, Any]]]:
+        """Named handlers for callers that bind steps by name."""
+
+        def _bind(name: str) -> Callable[[str], Dict[str, Any]]:
+            def fn(text: str) -> Dict[str, Any]:
+                return self.default_handler(name, text)
+
+            return fn
+
+        return {name: _bind(name) for name in self._handlers}
+
+    # ---- path safety ----
+
+    def _under_root(self, *parts: str) -> str:
+        path = os.path.abspath(os.path.join(self.root, *parts))
+        if os.path.commonpath([path, self.root]) != self.root:
+            raise RuntimeError(f"path escapes the workspace root: {path}")
+        return path
+
+    def _resolve_target_dir(self, topic: str) -> str:
+        """A goal's folder, resolved inside the workspace root only."""
+        clean = (topic or "").strip()
+        if not clean:
+            raise RuntimeError("organise: no folder named in the goal")
+        key = clean.lower()
+        for alias, path_key in _FOLDER_ALIASES.items():
+            if alias in key:
+                return self.paths[path_key]
+        path = os.path.abspath(clean) if os.path.isabs(clean) else os.path.abspath(os.path.join(self.root, clean))
+        if os.path.commonpath([path, self.root]) != self.root:
+            raise RuntimeError(f"folder '{clean}' is outside the workspace root — refusing to touch it")
+        return path
+
+    # ---- research shape ----
+
+    def _gather_sources(self, text: str) -> Dict[str, Any]:
+        topic = _topic_of(text)
+        if not topic:
+            raise RuntimeError("gather_sources: no topic in the step input")
+        res = self.search_fn(topic)
+        if not isinstance(res, dict) or not res.get("ok"):
+            raise RuntimeError(f"web search failed for '{topic}': {(res or {}).get('error') or 'unknown error'}")
+        sources: List[Dict[str, str]] = []
+        for item in (res.get("results") or [])[:6]:
+            if isinstance(item, dict):
+                sources.append(
+                    {
+                        "title": str(item.get("title") or "")[:180],
+                        "url": str(item.get("url") or ""),
+                        "excerpt": str(item.get("content") or "")[:420],
+                    }
+                )
+        if res.get("answer"):
+            sources.append({"title": "Search answer", "url": "", "excerpt": str(res["answer"])[:420]})
+        if not sources:
+            raise RuntimeError(f"no sources found for '{topic}'")
+        return {
+            "confidence": 0.85 if len(sources) >= 3 else 0.6,
+            "query": topic,
+            "provider": res.get("provider"),
+            "sources": sources,
+            "sourceCount": len(sources),
+        }
+
+    def _extract_facts(self, text: str) -> Dict[str, Any]:
+        topic = _topic_of(text)
+        prior = _prior_results(text)
+        sources: List[Dict[str, Any]] = []
+        for step in ("gather_sources", "collect_material"):
+            prev = prior.get(step)
+            if isinstance(prev, dict):
+                for item in (prev.get("sources") or prev.get("material") or [])[:5]:
+                    if isinstance(item, dict):
+                        sources.append(item)
+        if not sources:
+            # Standalone: gather the material ourselves instead of failing
+            # on a missing prior step.
+            sources = self._gather_sources(text)["sources"]
+        facts = []
+        for item in sources[:5]:
+            excerpt = (item.get("excerpt") or item.get("content") or "").strip()
+            sentence = _first_sentence(excerpt)
+            if sentence:
+                facts.append({"fact": sentence, "source": str(item.get("title") or item.get("url") or "")[:180]})
+        if not facts:
+            raise RuntimeError(f"no usable facts found for '{topic}'")
+        return {"confidence": 0.75, "topic": topic, "facts": facts, "factCount": len(facts)}
+
+    def _write_summary(self, text: str) -> Dict[str, Any]:
+        topic = _topic_of(text)
+        prior = _prior_results(text)
+        facts: List[str] = []
+        for item in _prior_step(prior, "extract_facts").get("facts", []) or []:
+            if isinstance(item, dict) and item.get("fact"):
+                facts.append(str(item["fact"]))
+        if not facts:
+            facts = [f["fact"] for f in self._extract_facts(text)["facts"]]
+        lines = [f"Summary: {topic}", ""] + [f"- {fact}" for fact in facts[:6]]
+        return {"confidence": 0.7, "topic": topic, "summary": "\n".join(lines)[:2000], "factCount": len(facts)}
+
+    # ---- summarise shape ----
+
+    def _collect_material(self, text: str) -> Dict[str, Any]:
+        topic = _topic_of(text)
+        if not topic:
+            raise RuntimeError("collect_material: no topic in the step input")
+        material: List[Dict[str, str]] = []
+        if self.store is not None:
+            try:
+                for mem in self.store.search_memories(topic, limit=5) or []:
+                    material.append(
+                        {
+                            "kind": "memory",
+                            "title": str(mem.get("category") or ""),
+                            "excerpt": str(mem.get("content") or "")[:500],
+                        }
+                    )
+            except Exception as e:
+                # A broken store must not kill the plan — the web fallback
+                # below still has a chance.
+                logger.warning("step_handlers: memory search failed: %s", e)
+        if not material:
+            gathered = self._gather_sources(text)
+            for item in gathered["sources"]:
+                material.append({"kind": "web", "title": item.get("title") or "", "excerpt": item.get("excerpt") or ""})
+        if not material:
+            raise RuntimeError(f"no material found for '{topic}'")
+        return {
+            "confidence": 0.8 if material[0]["kind"] == "memory" else 0.65,
+            "topic": topic,
+            "material": material,
+            "materialCount": len(material),
+        }
+
+    def _extract_key_points(self, text: str) -> Dict[str, Any]:
+        topic = _topic_of(text)
+        prior = _prior_results(text)
+        material: List[Dict[str, Any]] = []
+        for item in _prior_step(prior, "collect_material").get("material", []) or []:
+            if isinstance(item, dict):
+                material.append(item)
+        if not material:
+            material = self._collect_material(text)["material"]
+        points: List[str] = []
+        seen = set()
+        for item in material:
+            excerpt = (item.get("excerpt") or "").strip()
+            if not excerpt:
+                continue
+            for sentence in re.split(r"(?<=[.!?])\s+", excerpt):
+                clean = sentence.strip()
+                if len(clean) >= 20 and clean.lower() not in seen:
+                    seen.add(clean.lower())
+                    points.append(clean[:280])
+                if len(points) >= 6:
+                    break
+            if len(points) >= 6:
+                break
+        if not points:
+            raise RuntimeError(f"no key points could be extracted for '{topic}'")
+        return {"confidence": 0.7, "topic": topic, "keyPoints": points, "pointCount": len(points)}
+
+    def _present_summary(self, text: str) -> Dict[str, Any]:
+        topic = _topic_of(text)
+        prior = _prior_results(text)
+        points = [p for p in _prior_step(prior, "extract_key_points").get("keyPoints", []) or [] if isinstance(p, str)]
+        if not points:
+            points = self._extract_key_points(text)["keyPoints"]
+        summary = f"Summary: {topic}\n\n" + "\n".join(f"- {point}" for point in points)
+        return {"confidence": 0.7, "topic": topic, "summary": summary[:2000], "pointCount": len(points)}
+
+    # ---- download shape ----
+
+    def _resolve_source(self, text: str) -> Dict[str, Any]:
+        topic = _topic_of(text)
+        if not topic:
+            raise RuntimeError("resolve_source: no topic in the step input")
+        if topic.startswith(("http://", "https://")):
+            return {"confidence": 0.9, "query": topic, "url": topic}
+        res = self.search_fn(topic)
+        if not isinstance(res, dict) or not res.get("ok"):
+            raise RuntimeError(f"web search failed for '{topic}': {(res or {}).get('error') or 'unknown error'}")
+        for item in res.get("results") or []:
+            url = str(item.get("url") or "") if isinstance(item, dict) else ""
+            if url.startswith(("http://", "https://")):
+                return {"confidence": 0.8, "query": topic, "url": url, "title": str(item.get("title") or "")[:180]}
+        raise RuntimeError(f"no downloadable source found for '{topic}'")
+
+    def _download(self, text: str) -> Dict[str, Any]:
+        topic = _topic_of(text)
+        prior = _prior_results(text)
+        url = str(_prior_step(prior, "resolve_source").get("url") or "")
+        if not url and topic.startswith(("http://", "https://")):
+            url = topic
+        if not url:
+            raise RuntimeError("download: no URL from resolve_source or the goal")
+        data = self.fetch_fn(url)
+        if not isinstance(data, (bytes, bytearray)) or not data:
+            raise RuntimeError(f"download returned no data for {url}")
+        dest_dir = self.paths["attachments_dir"]
+        os.makedirs(dest_dir, exist_ok=True)
+        dest = _unique_path(os.path.join(dest_dir, _safe_filename_from_url(url)))
+        with open(dest, "wb") as fh:
+            fh.write(bytes(data))
+        return {
+            "confidence": 0.85,
+            "url": url,
+            "path": dest,
+            "fileName": os.path.basename(dest),
+            "bytes": len(data),
+        }
+
+    def _verify_download(self, text: str) -> Dict[str, Any]:
+        prior = _prior_results(text)
+        path = str(_prior_step(prior, "download").get("path") or "")
+        if not path:
+            raise RuntimeError("verify_download: no download path from the previous step")
+        if not os.path.isfile(path):
+            raise RuntimeError(f"downloaded file is missing: {path}")
+        size = os.path.getsize(path)
+        if size <= 0:
+            raise RuntimeError(f"downloaded file is empty: {path}")
+        return {"confidence": 0.9, "path": path, "bytes": size, "verified": True}
+
+    # ---- write shape ----
+
+    def _outline_content(self, text: str) -> Dict[str, Any]:
+        topic = _topic_of(text)
+        if not topic:
+            raise RuntimeError("outline_content: no topic in the step input")
+        outline = ["Introduction", f"{topic} — the essentials", "Key details", "What to do next", "Conclusion"]
+        return {"confidence": 0.6, "topic": topic, "outline": outline}
+
+    def _draft_content(self, text: str) -> Dict[str, Any]:
+        topic = _topic_of(text)
+        prior = _prior_results(text)
+        outline = _prior_step(prior, "outline_content").get("outline") or []
+        if not outline:
+            outline = self._outline_content(text)["outline"]
+        sections = [f"## {heading}\n\n{heading} — {topic}." for heading in outline if isinstance(heading, str)]
+        content = f"# {topic}\n\n" + "\n\n".join(sections) + "\n"
+        # Deliberately low confidence: a skeleton is a starting point, not
+        # a finished draft — the orchestrator escalates it to the LLM when
+        # one is configured, and the plan report flags it as low.
+        return {
+            "confidence": 0.5,
+            "topic": topic,
+            "content": content,
+            "note": "Skeleton draft — flesh out each section (or let the LLM draft it when configured).",
+        }
+
+    def _save_file(self, text: str) -> Dict[str, Any]:
+        topic = _topic_of(text)
+        prior = _prior_results(text)
+        content = str(_prior_step(prior, "draft_content").get("content") or "")
+        if not content:
+            content = self._draft_content(text)["content"]
+        notes_dir = self.paths["notes_dir"]
+        os.makedirs(notes_dir, exist_ok=True)
+        dest = _unique_path(os.path.join(notes_dir, _slug(topic) + ".md"))
+        with open(dest, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        return {
+            "confidence": 0.85,
+            "topic": topic,
+            "path": dest,
+            "fileName": os.path.basename(dest),
+            "bytes": len(content.encode("utf-8")),
+        }
+
+    def _verify_file(self, text: str) -> Dict[str, Any]:
+        prior = _prior_results(text)
+        path = str(_prior_step(prior, "save_file").get("path") or "")
+        if not path:
+            raise RuntimeError("verify_file: no saved path from the previous step")
+        if not os.path.isfile(path):
+            raise RuntimeError(f"saved file is missing: {path}")
+        with open(path, encoding="utf-8", errors="ignore") as fh:
+            preview = fh.read(4096)
+        if not preview.strip():
+            raise RuntimeError(f"saved file is empty: {path}")
+        return {"confidence": 0.9, "path": path, "bytes": os.path.getsize(path), "preview": preview[:200], "verified": True}
+
+    # ---- organise shape ----
+
+    def _scan_target(self, text: str) -> Dict[str, Any]:
+        topic = _topic_of(text)
+        target = self._resolve_target_dir(topic)
+        if not os.path.isdir(target):
+            raise RuntimeError(f"folder not found: {target}")
+        entries = []
+        for name in sorted(os.listdir(target)):
+            path = os.path.join(target, name)
+            try:
+                entries.append(
+                    {
+                        "name": name,
+                        "isDir": os.path.isdir(path),
+                        "bytes": os.path.getsize(path) if os.path.isfile(path) else 0,
+                    }
+                )
+            except OSError:
+                continue
+        return {"confidence": 0.85, "topic": topic, "path": target, "entries": entries, "entryCount": len(entries)}
+
+    def _group_items(self, text: str) -> Dict[str, Any]:
+        topic = _topic_of(text)
+        prior = _prior_results(text)
+        entries = [e for e in _prior_step(prior, "scan_target").get("entries", []) or [] if isinstance(e, dict)]
+        if not entries:
+            entries = self._scan_target(text)["entries"]
+        groups: Dict[str, List[str]] = {}
+        for entry in entries:
+            name = str(entry.get("name") or "")
+            if not name:
+                continue
+            category = "folders" if entry.get("isDir") else _category_for(name)
+            groups.setdefault(category, []).append(name)
+        groups = {key: sorted(names) for key, names in sorted(groups.items()) if names}
+        return {
+            "confidence": 0.75,
+            "topic": topic,
+            "groups": groups,
+            "groupCount": len(groups),
+            "itemCount": sum(len(names) for names in groups.values()),
+        }
+
+    def _apply_changes(self, text: str) -> Dict[str, Any]:
+        topic = _topic_of(text)
+        prior = _prior_results(text)
+        groups = _prior_step(prior, "group_items").get("groups") or {}
+        target = str(_prior_step(prior, "scan_target").get("path") or "")
+        if not groups:
+            groups = self._group_items(text)["groups"]
+        if not target:
+            target = self._scan_target(text)["path"]
+        moves = []
+        for category, names in sorted(groups.items()):
+            if category == "folders":
+                continue
+            for name in names:
+                moves.append(
+                    {"from": os.path.join(target, name), "to": os.path.join(target, category, name), "category": category}
+                )
+        applied: List[Dict[str, str]] = []
+        if self.allow_mutations:
+            for move in moves:
+                try:
+                    os.makedirs(os.path.dirname(move["to"]), exist_ok=True)
+                    if os.path.isfile(move["from"]):
+                        os.rename(move["from"], move["to"])
+                        applied.append(move)
+                except OSError as e:
+                    logger.warning("step_handlers: move failed %s -> %s: %s", move["from"], move["to"], e)
+        return {
+            "confidence": 0.8 if self.allow_mutations else 0.7,
+            "topic": topic,
+            "path": target,
+            "plannedMoves": moves,
+            "appliedMoves": applied,
+            "applied": self.allow_mutations,
+            "note": None
+            if self.allow_mutations
+            else "Dry run — moves planned but not applied (file moves need approval); re-run with allow_mutations=True to apply.",
+        }
+
+    def _verify_result(self, text: str) -> Dict[str, Any]:
+        prior = _prior_results(text)
+        applied_info = _prior_step(prior, "apply_changes")
+        target = str(applied_info.get("path") or _prior_step(prior, "scan_target").get("path") or "")
+        if not target:
+            target = self._scan_target(text)["path"]
+        planned = [m for m in applied_info.get("plannedMoves", []) or [] if isinstance(m, dict)]
+        if applied_info.get("applied"):
+            missing = [m["to"] for m in applied_info.get("appliedMoves", []) or [] if not os.path.isfile(str(m.get("to") or ""))]
+            if missing:
+                raise RuntimeError(f"organised files missing after apply: {missing[:3]}")
+            return {
+                "confidence": 0.85,
+                "path": target,
+                "verified": True,
+                "checkedMoves": len(applied_info.get("appliedMoves", []) or []),
+            }
+        gone = [m["from"] for m in planned if not os.path.isfile(str(m.get("from") or ""))]
+        if gone:
+            raise RuntimeError(f"planned source files disappeared before apply: {gone[:3]}")
+        return {
+            "confidence": 0.8,
+            "path": target,
+            "verified": True,
+            "plannedMoves": len(planned),
+            "note": "Dry run verified — sources still in place, nothing moved yet.",
+        }

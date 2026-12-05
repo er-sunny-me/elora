@@ -33,12 +33,14 @@ the caller supplies and runs it. Decomposition and execution binding are
 deliberately separate: a decomposed step with no handler fails honestly
 at run time, naming the step, instead of silently succeeding.
 """
+import json
 import logging
 import time
 from collections.abc import Callable as ABCCallable
 from typing import Any, Callable, Dict, List, Optional
 
 from intelligence.goal_decomposer import GoalDecomposer
+from intelligence.step_handlers import CONTEXT_MARKER
 
 logger = logging.getLogger(__name__)
 
@@ -340,6 +342,10 @@ class TaskPlanner:
                 local_fn = self._missing_handler_fn(name)
             spec = dict(desc)
             spec["local_fn"] = local_fn
+            # Thread earlier results into this step's input: a step can
+            # build on what already ran (see _input_with_context). The
+            # first step has no prior results and gets its plain input.
+            spec["input"] = self._input_with_context(desc.get("input", ""))
             specs.append(spec)
 
         report = self.run_plan(decomposition["goal"], specs)
@@ -348,6 +354,29 @@ class TaskPlanner:
             "confidence": decomposition.get("confidence"),
         }
         return report
+
+    @staticmethod
+    def _input_with_context(base_text: Any) -> Callable[[Dict[str, Any]], str]:
+        """Wrap a step's input so later steps see earlier results.
+
+        The planner's context (``{step_name: result}``) is appended under
+        the ``CONTEXT_MARKER`` as JSON, capped so a long plan cannot bloat
+        a step's prompt. Handlers in ``intelligence/step_handlers.py``
+        parse that block; a step with no prior results gets its plain
+        input unchanged. The input stays a callable, which
+        ``_attempt_step`` already supports.
+        """
+
+        def _with_context(context: Dict[str, Any]) -> str:
+            if not context:
+                return str(base_text)
+            try:
+                prior = json.dumps(context, default=str)[:4000]
+            except Exception:
+                prior = "{}"
+            return f"{base_text}\n\n{CONTEXT_MARKER}\n{prior}"
+
+        return _with_context
 
     @staticmethod
     def _bind_default_handler(

@@ -14,6 +14,7 @@ import tempfile
 import time
 import urllib.parse
 import urllib.request
+import uuid
 import webbrowser
 from typing import Any, Deque, Dict, List, Optional, Set
 
@@ -113,6 +114,11 @@ class RosePcBackend:
         self._wake_armed = True
 
         self._lock = threading.RLock()
+        # Goal plans started from the dashboard (POST /api/intelligence/
+        # plan_goal): plan_id -> record. The plan itself runs on a daemon
+        # thread; the dashboard polls get_goal_plan for the report.
+        self._goal_plans: Dict[str, Dict[str, Any]] = {}
+        self._goal_plans_lock = threading.Lock()
         self._log_seq = 0
         self._logs: Deque[Dict[str, Any]] = deque(maxlen=300)
         self._active_in_log_id: Optional[int] = None
@@ -153,6 +159,7 @@ class RosePcBackend:
             self.memory_store,
             settings_getter=lambda: self.settings,
             on_update=lambda: self._broadcast({"type": "intelligence_changed"}),
+            workspace_root=self.workspace_info.get("root"),
         )
         self.memory_store.intelligence_engine = self.intelligence
         self.vault = BlindPasswordVault(self.memory_store)
@@ -299,6 +306,66 @@ class RosePcBackend:
         updated = PcSettings.from_dict({**self.settings.to_dict(), "chrome_profile": clean})
         self.save_settings(updated)
         self._append_log("System", f"Chrome profile switched to {clean}.", kind="system")
+
+    def start_goal_plan(self, goal: str) -> Dict[str, Any]:
+        """Start a multi-step plan for a plain goal string in the background
+        (Run 26 — the dashboard entry point for ``execute_goal``).
+
+        The plan runs on a daemon thread — research and file steps can take
+        seconds — and the dashboard polls :meth:`get_goal_plan` for the
+        report. A bad goal fails fast with no thread started. The record
+        is only ever written under ``_goal_plans_lock``.
+        """
+        clean = goal.strip() if isinstance(goal, str) else ""
+        if not clean:
+            return {"ok": False, "error": "goal must be a non-empty string"}
+        plan_id = f"gp_{uuid.uuid4().hex[:10]}"
+        record: Dict[str, Any] = {
+            "id": plan_id,
+            "goal": clean,
+            "status": "running",
+            "report": None,
+            "error": None,
+            "startedAt": int(time.time() * 1000),
+        }
+        with self._goal_plans_lock:
+            self._goal_plans[plan_id] = record
+            # Keep only the most recent plans — the dashboard polls the
+            # latest ones; old reports would otherwise pile up forever.
+            if len(self._goal_plans) > 50:
+                oldest = sorted(self._goal_plans.values(), key=lambda r: r["startedAt"])[: len(self._goal_plans) - 50]
+                for stale in oldest:
+                    self._goal_plans.pop(stale["id"], None)
+
+        def _run() -> None:
+            try:
+                report = self.intelligence.execute_goal(clean)
+                with self._goal_plans_lock:
+                    record["status"] = report.get("status") or "failed"
+                    record["report"] = report
+            except Exception as e:
+                with self._goal_plans_lock:
+                    record["status"] = "failed"
+                    record["error"] = str(e)[:300]
+                try:
+                    self._append_log("System", f"Goal plan {plan_id} failed: {e}", kind="system")
+                except Exception:
+                    pass
+            try:
+                self._broadcast({"type": "goal_plan_finished", "planId": plan_id, "status": record["status"]})
+            except Exception:
+                pass
+
+        threading.Thread(target=_run, daemon=True, name=f"RoseGoalPlan-{plan_id}").start()
+        return {"ok": True, "planId": plan_id, "status": "running"}
+
+    def get_goal_plan(self, plan_id: str) -> Dict[str, Any]:
+        """The stored record for a goal plan, or an error for an unknown id."""
+        with self._goal_plans_lock:
+            record = self._goal_plans.get(plan_id or "")
+        if record is None:
+            return {"ok": False, "error": f"unknown goal plan id '{plan_id}'"}
+        return {"ok": True, **dict(record)}
 
     def _tool_progress(self, message):
         self._append_log("Action", message, kind="system")
@@ -1411,6 +1478,12 @@ def make_http_handler(backend: RosePcBackend):
                     pass
                 self._send_json(200, payload)
                 return
+            if path == "/api/intelligence/plan_goal":
+                qs = urllib.parse.parse_qs(parsed.query)
+                plan_id = (qs.get("id") or [""])[0]
+                res = backend.get_goal_plan(plan_id)
+                self._send_json(200 if res.get("ok") else 404, res)
+                return
             if path == "/api/workspace":
                 self._send_json(200, backend.workspace_info)
                 return
@@ -1708,6 +1781,11 @@ def make_http_handler(backend: RosePcBackend):
                 res = backend.intelligence.uncertainty.recalibrate_model_version()
                 backend._broadcast({"type": "intelligence_changed"})
                 self._send_json(200, res)
+                return
+
+            if path == "/api/intelligence/plan_goal":
+                res = backend.start_goal_plan(str((body if isinstance(body, dict) else {}).get("goal", "") or ""))
+                self._send_json(200 if res.get("ok") else 400, res)
                 return
 
             if path == "/api/workspace/open":

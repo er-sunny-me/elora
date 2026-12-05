@@ -18,6 +18,7 @@ from intelligence.orchestrator import IntelligenceModelOrchestrator
 from intelligence.planner import TaskPlanner
 from intelligence.projects_sessions import ProjectSessionTracker
 from intelligence.reasoning_uncertainty import ReasoningUncertaintyEngine
+from intelligence.step_handlers import StepHandlerRegistry
 from intelligence.recommendations import RecommendationAutonomyEngine
 from intelligence.schema import AUTONOMY_LEVELS, now_utc_ms, sanitize_intelligence_text
 from intelligence.temporal_behaviour import TemporalBehaviourAnalyzer
@@ -34,6 +35,7 @@ class UserIntelligenceEngine:
         on_update: Optional[Callable[[], None]] = None,
         user_id: str = "local_user",
         start_worker: bool = True,
+        workspace_root: Optional[str] = None,
     ):
         self.store = store
         self.user_id = user_id
@@ -44,6 +46,13 @@ class UserIntelligenceEngine:
         self.uncertainty = ReasoningUncertaintyEngine(store, user_id=user_id)
         self.orchestrator = IntelligenceModelOrchestrator(settings_getter=settings_getter)
         self.planner = TaskPlanner(self.orchestrator, uncertainty=self.uncertainty)
+        # Production step handlers (Run 26): the executors `plan_goal`
+        # binds when the caller supplies no handlers of its own. File
+        # writes stay inside `workspace_root`; organising stays a dry run
+        # (allow_mutations=False) until the approval gate says otherwise.
+        self.step_handlers = StepHandlerRegistry(
+            store=store, workspace_root=workspace_root, settings_getter=settings_getter
+        )
         self.user_model = PersonalUserModel(store, user_id=user_id)
         self.recommendations = RecommendationAutonomyEngine(store, self.uncertainty, user_id=user_id)
         self.projects = ProjectSessionTracker(store, user_id=user_id, kg=self.kg, user_model=self.user_model)
@@ -483,6 +492,14 @@ class UserIntelligenceEngine:
         one-call form of run_plan for plain goal strings."""
         return self.planner.plan_goal(goal, handlers=handlers, default_handler=default_handler)
 
+    def execute_goal(self, goal: str) -> Dict[str, Any]:
+        """Run a plain goal string end to end with the production step
+        handlers (research, summarise, write, download, organise): no
+        caller-supplied handlers needed. This is the production entry
+        point the dashboard calls — see `intelligence/step_handlers.py`
+        for what each step does and what it is allowed to touch."""
+        return self.planner.plan_goal(goal, default_handler=self.step_handlers.default_handler)
+
     # ---- Stage 10 & 13-14: Quality Monitoring & Context Retrieval ----
     def get_quality_report(self) -> Dict[str, Any]:
         cal = self.uncertainty.get_calibration_stats()
@@ -541,6 +558,7 @@ class UserIntelligenceEngine:
             "orchestrator": self.orchestrator.get_routing_matrix(),
             "planner": self.planner.get_stats(),
             "goalDecomposer": self.planner.decomposer.get_stats(),
+            "stepHandlers": self.step_handlers.get_stats(),
             "recentLearningBatches": recent_batches,
             "modelVersions": versions,
         }
