@@ -137,6 +137,8 @@ class RosePcBackend:
         self.wake_detector = WakeWordDetector(
             threshold=self.settings.wake_word_threshold,
             mode=self.settings.wake_word_mode,
+            confirm_ramp=self.settings.wake_word_confirm_ramp,
+            multi_align=self.settings.wake_word_multi_align,
         )
         self.intelligence = UserIntelligenceEngine(
             self.memory_store,
@@ -237,6 +239,10 @@ class RosePcBackend:
             self.settings = effective
             self.wake_detector.threshold = max(0.15, min(0.95, float(effective.wake_word_threshold)))
             self.wake_detector.mode = effective.wake_word_mode
+            self.wake_detector.confirm_ramp = max(0.0, min(0.9, float(effective.wake_word_confirm_ramp)))
+            # Live-toggle: creates/primes the offset pipeline mid-stream
+            # (or drops it) without a restart.
+            self.wake_detector.set_multi_align(bool(effective.wake_word_multi_align))
             if effective.model_id and effective.model_id not in self.discovered_models:
                 self.discovered_models.insert(0, effective.model_id)
             if (

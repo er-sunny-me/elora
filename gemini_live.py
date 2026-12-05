@@ -146,6 +146,18 @@ def get_env_overrides(env_path: str = ENV_PATH) -> Dict[str, str]:
     return out
 
 
+def _clamped_float(value, default, lo, hi):
+    """Parse a float setting, keeping an explicit 0 (unlike `or default`,
+    which would turn a deliberate 0 into the default) and clamping into
+    [lo, hi]; garbage (None / non-numeric) falls back to `default`."""
+    try:
+        if value is None:
+            return default
+        return max(lo, min(hi, float(value)))
+    except (TypeError, ValueError):
+        return default
+
+
 @dataclass
 class PcSettings:
     api_key: str = ""
@@ -168,6 +180,15 @@ class PcSettings:
     wake_word_enabled: bool = True
     wake_word_mode: str = "both"
     wake_word_threshold: float = 0.45
+    # Ramp-confirmation bar for the false-positive guard (Run 6): a frame
+    # crossing the threshold only triggers if a neighbouring frame scores
+    # >= this for the same word. 0 disables the guard. Tunable in
+    # Settings because the right value depends on the user's room noise.
+    wake_word_confirm_ramp: float = 0.15
+    # Multi-alignment scoring (Run 8): a second feature stream half a
+    # chunk offset, so borderline phrases don't depend on chunk-grid
+    # luck. Off = old single-alignment behaviour, ~half the CPU.
+    wake_word_multi_align: bool = True
     mic_noise_gate: float = 0.0
 
     def to_dict(self) -> Dict[str, Any]:
@@ -199,6 +220,8 @@ class PcSettings:
             wake_word_enabled=bool(data.get("wake_word_enabled", True)),
             wake_word_mode=str(data.get("wake_word_mode", "both") or "both"),
             wake_word_threshold=float(data.get("wake_word_threshold", 0.45) or 0.45),
+            wake_word_confirm_ramp=_clamped_float(data.get("wake_word_confirm_ramp", 0.15), 0.15, 0.0, 0.9),
+            wake_word_multi_align=bool(data.get("wake_word_multi_align", True)),
             mic_noise_gate=float(data.get("mic_noise_gate", 0.0) or 0.0),
         )
 

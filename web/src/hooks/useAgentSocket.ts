@@ -41,6 +41,8 @@ const DEFAULT_SETTINGS: PcSettings = {
   wake_word_enabled: true,
   wake_word_mode: "both",
   wake_word_threshold: 0.45,
+  wake_word_confirm_ramp: 0.15,
+  wake_word_multi_align: true,
   mic_noise_gate: 0.0,
 };
 

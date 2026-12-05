@@ -39,6 +39,8 @@ export interface PcSettings {
   wake_word_enabled: boolean;
   wake_word_mode: string;
   wake_word_threshold: number;
+  wake_word_confirm_ramp: number;
+  wake_word_multi_align: boolean;
   mic_noise_gate: number;
 }
 

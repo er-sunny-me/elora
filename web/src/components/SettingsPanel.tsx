@@ -303,35 +303,65 @@ export function SettingsPanel({
             Hands-Free Wake Word ("Hey Jarvis" / "Hey Rose" via ONNX)
           </label>
           {draft.wake_word_enabled && (
-            <div className="grid-2" style={{ gap: 10 }}>
-              <div className="form-group" style={{ marginBottom: 4 }}>
-                <label className="form-label">Wake Phrase Model</label>
-                <select
-                  className="select-field"
-                  value={draft.wake_word_mode || "both"}
-                  onChange={(e) => setDraft({ ...draft, wake_word_mode: e.target.value })}
-                >
-                  <option value="both">Both (Hey Jarvis + Hey Rose)</option>
-                  <option value="hey_jarvis">Hey Jarvis only</option>
-                  <option value="hey_rose">Hey Rose only</option>
-                </select>
+            <>
+              <div className="grid-2" style={{ gap: 10 }}>
+                <div className="form-group" style={{ marginBottom: 4 }}>
+                  <label className="form-label">Wake Phrase Model</label>
+                  <select
+                    className="select-field"
+                    value={draft.wake_word_mode || "both"}
+                    onChange={(e) => setDraft({ ...draft, wake_word_mode: e.target.value })}
+                  >
+                    <option value="both">Both (Hey Jarvis + Hey Rose)</option>
+                    <option value="hey_jarvis">Hey Jarvis only</option>
+                    <option value="hey_rose">Hey Rose only</option>
+                  </select>
+                </div>
+                <div className="form-group" style={{ marginBottom: 4 }}>
+                  <label className="form-label">
+                    Wake Threshold ({Number(draft.wake_word_threshold || 0.45).toFixed(2)})
+                  </label>
+                  <input
+                    type="range"
+                    min={0.2}
+                    max={0.85}
+                    step={0.05}
+                    value={draft.wake_word_threshold ?? 0.45}
+                    onChange={(e) =>
+                      setDraft({ ...draft, wake_word_threshold: parseFloat(e.target.value) })
+                    }
+                  />
+                </div>
               </div>
-              <div className="form-group" style={{ marginBottom: 4 }}>
-                <label className="form-label">
-                  Wake Threshold ({Number(draft.wake_word_threshold || 0.45).toFixed(2)})
+              <div className="grid-2" style={{ gap: 10 }}>
+                <div className="form-group" style={{ marginBottom: 4 }}>
+                  <label className="form-label">
+                    Confirm Ramp ({(draft.wake_word_confirm_ramp ?? 0.15).toFixed(2)})
+                  </label>
+                  <input
+                    type="range"
+                    min={0}
+                    max={0.9}
+                    step={0.05}
+                    value={draft.wake_word_confirm_ramp ?? 0.15}
+                    onChange={(e) =>
+                      setDraft({ ...draft, wake_word_confirm_ramp: parseFloat(e.target.value) })
+                    }
+                  />
+                  <small>Neighbour-frame bar for the false-positive guard — 0 turns the guard off.</small>
+                </div>
+                <label className="toggle-row">
+                  <input
+                    type="checkbox"
+                    checked={draft.wake_word_multi_align ?? true}
+                    onChange={(e) =>
+                      setDraft({ ...draft, wake_word_multi_align: e.target.checked })
+                    }
+                  />
+                  Multi-alignment scoring (catches borderline phrases, ~2x wake CPU)
                 </label>
-                <input
-                  type="range"
-                  min={0.2}
-                  max={0.85}
-                  step={0.05}
-                  value={draft.wake_word_threshold ?? 0.45}
-                  onChange={(e) =>
-                    setDraft({ ...draft, wake_word_threshold: parseFloat(e.target.value) })
-                  }
-                />
               </div>
-            </div>
+            </>
           )}
           <div className="form-group" style={{ marginBottom: 4 }}>
             <label className="form-label">

@@ -195,6 +195,33 @@ class WakeWordDetector:
             self._pipe_off = _FeaturePipeline(self._mel_sess, self._emb_sess)
         return True
 
+    def set_multi_align(self, enabled: bool) -> None:
+        """Live-toggle multi-alignment scoring (Settings change, no
+        restart). Enabling mid-stream creates + silence-primes the offset
+        pipeline and re-seeds its queue as the main stream delayed by
+        OFFSET_SAMPLES, so the offset grid is exact from the next chunk.
+        Disabling drops the offset pipeline and resets its queue (the
+        feed loop only appends to that queue while the pipeline exists,
+        so it can never grow unbounded). Enabling before load only sets
+        the flag — `_ensure_pipelines` creates the offset pipeline once
+        the sessions exist. Idempotent: calling it twice in a row neither
+        re-creates nor re-primes the pipeline."""
+        enabled = bool(enabled)
+        with self._lock:
+            self.multi_align = enabled
+            if not enabled:
+                self._pipe_off = None
+                self._pcm_queue_off = np.zeros(OFFSET_SAMPLES, dtype=np.int16)
+                return
+            if self._pipe is None or self._pipe_off is not None:
+                return
+            self._pipe_off = _FeaturePipeline(self._mel_sess, self._emb_sess)
+            self._pipe_off.prime()
+            self._pcm_queue_off = np.concatenate((
+                np.zeros(OFFSET_SAMPLES, dtype=np.int16),
+                self._pcm_queue,
+            ))
+
     def _prime_with_silence(self) -> None:
         """Fill mel/feature buffers with silence embeddings and mark the
         warmup complete, so scoring starts on the very first real chunk.
