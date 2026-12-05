@@ -62,12 +62,21 @@ class ReasoningUncertaintyEngine:
             )
             return int(cur.lastrowid)
 
-    def get_calibration_stats(self) -> Dict[str, Any]:
+    def get_calibration_stats(self, prediction_type: Optional[str] = None) -> Dict[str, Any]:
+        """Calibration stats over evaluated predictions. With a
+        ``prediction_type`` (e.g. ``"planner_step"``) only that type is
+        counted — the planner's calibration is read separately from the
+        global one, so one noisy source cannot hide another."""
+        where = "WHERE user_id=? AND was_correct IS NOT NULL"
+        params: List[Any] = [self.user_id]
+        if prediction_type:
+            where += " AND prediction_type=?"
+            params.append(prediction_type)
         with self.store._lock, self.store._connect() as conn:
             rows = conn.execute(
                 "SELECT stated_confidence, was_correct, prediction_type FROM prediction_evaluations "
-                "WHERE user_id=? AND was_correct IS NOT NULL ORDER BY evaluated_at DESC LIMIT 200",
-                (self.user_id,),
+                f"{where} ORDER BY evaluated_at DESC LIMIT 200",
+                tuple(params),
             ).fetchall()
 
         if not rows:

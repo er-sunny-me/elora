@@ -43,7 +43,7 @@ class UserIntelligenceEngine:
         self.goals = GoalIntelligence(store, user_id=user_id)
         self.uncertainty = ReasoningUncertaintyEngine(store, user_id=user_id)
         self.orchestrator = IntelligenceModelOrchestrator(settings_getter=settings_getter)
-        self.planner = TaskPlanner(self.orchestrator)
+        self.planner = TaskPlanner(self.orchestrator, uncertainty=self.uncertainty)
         self.user_model = PersonalUserModel(store, user_id=user_id)
         self.recommendations = RecommendationAutonomyEngine(store, self.uncertainty, user_id=user_id)
         self.projects = ProjectSessionTracker(store, user_id=user_id, kg=self.kg, user_model=self.user_model)
@@ -509,6 +509,7 @@ class UserIntelligenceEngine:
         return {
             "controls": self.get_controls(),
             "calibration": cal,
+            "plannerCalibration": self.uncertainty.get_calibration_stats(prediction_type="planner_step"),
             "recommendationUsefulness": rec_usefulness,
             "recommendationCounts": rec_counts,
             "learningCounts": learn_counts,

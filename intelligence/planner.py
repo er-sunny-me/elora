@@ -20,7 +20,11 @@ substitution happened. A skipped step leaves no context entry.
 Uncertainty is used, not ignored: every step records the confidence the
 orchestrator reported (``localConfidence`` or the result's own
 ``confidence``), and the plan summary reports the minimum/mean confidence
-and flags the steps below the escalation bar.
+and flags the steps below the escalation bar. When the planner is given an
+uncertainty engine (the intelligence engine passes its own), each finished
+step is also recorded there as a prediction outcome — so the step
+confidences finally feed the calibration loop instead of only being
+reported.
 """
 import logging
 import time
@@ -36,13 +40,17 @@ _DEFAULT_ESCALATE_BELOW = 0.55
 class TaskPlanner:
     """Runs ordered multi-step plans with per-step re-planning on failure."""
 
-    def __init__(self, orchestrator=None):
+    def __init__(self, orchestrator=None, uncertainty=None):
         # Imported lazily so unit tests can inject a stub orchestrator.
         if orchestrator is None:
             from intelligence.orchestrator import IntelligenceModelOrchestrator
 
             orchestrator = IntelligenceModelOrchestrator()
         self.orchestrator = orchestrator
+        # Optional calibration sink: anything with record_prediction_outcome
+        # (the engine passes its ReasoningUncertaintyEngine). None = the
+        # planner reports confidences but records no outcomes.
+        self.uncertainty = uncertainty
         self.stats: Dict[str, int] = {
             "plans": 0,
             "completed": 0,
@@ -52,6 +60,7 @@ class TaskPlanner:
             "stepsRun": 0,
             "stepsSubstituted": 0,
             "stepsSkipped": 0,
+            "outcomesRecorded": 0,
         }
         # Injectable for tests (same pattern as the orchestrator's sleep_fn).
         self.sleep_fn: Callable[[float], None] = time.sleep
@@ -208,6 +217,54 @@ class TaskPlanner:
             "result": None,
         }
 
+    def _record_step_outcomes(self, step_records: List[Dict[str, Any]]) -> None:
+        """Feed each finished step into the calibration loop as one
+        prediction: "this step will complete, with this confidence".
+        A step that ran and produced its result (directly, or via a
+        substitution) counts as correct; a step that failed or was skipped
+        counts as incorrect. Steps that never ran (``not_run``) have no
+        observed outcome and are not recorded.
+
+        The stated confidence is the confidence the step reported — except
+        a failed step reports none (its local fn raised, so nothing was
+        ever stated). Recording only successes would censor the failures
+        out of the calibration stats and make the planner look perfectly
+        calibrated by construction, so a step with no stated confidence is
+        recorded at its own escalation bar instead: dispatching a step
+        assumes it will clear its bar, so the bar is the confidence the
+        plan implicitly predicted. That is a documented convention, not a
+        measured value. A step that explicitly opted out of escalation
+        (``escalate_below=None``) has no bar either and is skipped.
+        A broken recorder must never fail a plan, so every call is guarded.
+        """
+        if self.uncertainty is None:
+            return
+        for record in step_records:
+            status = record.get("status")
+            if status in ("not_run", None):
+                continue
+            confidence = record.get("confidence")
+            if confidence is None:
+                confidence = record.get("escalateBelow")
+            if confidence is None:
+                continue
+            try:
+                self.uncertainty.record_prediction_outcome(
+                    prediction_type="planner_step",
+                    subject=str(record["name"]),
+                    predicted_outcome="step completes",
+                    stated_confidence=float(confidence),
+                    actual_outcome=str(status),
+                    was_correct=status in ("ok", "substituted"),
+                )
+                self.stats["outcomesRecorded"] += 1
+            except Exception as e:
+                logger.warning(
+                    "planner: could not record calibration outcome for step '%s': %s",
+                    record.get("name"),
+                    e,
+                )
+
     def run_plan(self, goal: str, steps: List[Dict[str, Any]]) -> Dict[str, Any]:
         """Run a multi-step plan. Returns a full plan report (never raises
         for step failures — those are plan outcomes; only a malformed plan
@@ -340,6 +397,7 @@ class TaskPlanner:
             and r["confidence"] < r["escalateBelow"]
         ]
         self.stats[status] += 1
+        self._record_step_outcomes(step_records)
         return {
             "ok": status != "failed",
             "status": status,
