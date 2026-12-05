@@ -36,7 +36,7 @@ except Exception:
 pyautogui.FAILSAFE = False
 pyautogui.PAUSE = 0.05
 
-user32 = ctypes.windll.user32
+user32 = ctypes.windll.user32 if hasattr(ctypes, "windll") else None
 
 # Virtual key codes for Windows media & volume keys
 VK_VOLUME_MUTE = 0xAD

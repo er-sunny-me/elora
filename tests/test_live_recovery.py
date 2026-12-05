@@ -75,3 +75,95 @@ class LiveRecovery(unittest.IsolatedAsyncioTestCase):
         await client.run_session(PcSettings(api_key="test"))
         client._run_connection.assert_awaited_once()
         client.on_error.assert_called_once()
+
+    async def test_malformed_frames_and_bad_audio_do_not_kill_session(self):
+        async def server(ws):
+            await ws.recv()  # setup
+            await ws.send('{"setupComplete":{}}')
+            await ws.send(b"\xff\xfe\xfd")  # undecodable binary frame
+            await ws.send("{not json")  # invalid JSON
+            await ws.send('{"serverContent":{"modelTurn":{"parts":['
+                          '{"inlineData":{"mimeType":"audio/pcm","data":"!!!not-base64!!!"}}]}}}')
+            await ws.send('{"serverContent":{"outputTranscription":{"text":"still alive","finished":true}}}')
+            await ws.close()
+
+        client = GeminiLivePcClient()
+        client.on_audio_out = Mock()
+        client.on_output_transcript = Mock()
+        client.on_error = Mock()
+        async with websockets.serve(server, "127.0.0.1", 0) as srv:
+            port = srv.sockets[0].getsockname()[1]
+            with patch("gemini_live.WS_BASE", f"ws://127.0.0.1:{port}"), patch("gemini_live.RECONNECT_DELAYS", (0,)):
+                await asyncio.wait_for(client.run_session(PcSettings(api_key="test")), 5)
+        client.on_output_transcript.assert_called_once_with("still alive", True)
+        client.on_audio_out.assert_not_called()
+        client.on_error.assert_not_called()
+
+    async def test_raising_audio_callback_does_not_kill_session(self):
+        async def server(ws):
+            await ws.recv()  # setup
+            await ws.send('{"setupComplete":{}}')
+            await ws.send('{"serverContent":{"modelTurn":{"parts":['
+                          '{"inlineData":{"mimeType":"audio/pcm","data":"aGVsbG8="}}]}}}')
+            await ws.send('{"serverContent":{"outputTranscription":{"text":"after crash","finished":true}}}')
+            await ws.close()
+
+        client = GeminiLivePcClient()
+        client.on_audio_out = Mock(side_effect=RuntimeError("speaker died"))
+        client.on_output_transcript = Mock()
+        client.on_error = Mock()
+        async with websockets.serve(server, "127.0.0.1", 0) as srv:
+            port = srv.sockets[0].getsockname()[1]
+            with patch("gemini_live.WS_BASE", f"ws://127.0.0.1:{port}"), patch("gemini_live.RECONNECT_DELAYS", (0,)):
+                await asyncio.wait_for(client.run_session(PcSettings(api_key="test")), 5)
+        client.on_audio_out.assert_called_once()
+        client.on_output_transcript.assert_called_once_with("after crash", True)
+        client.on_error.assert_not_called()
+
+    async def test_server_error_401_is_not_retried(self):
+        connections = 0
+        async def server(ws):
+            nonlocal connections
+            connections += 1
+            await ws.recv()  # setup
+            await ws.send('{"setupComplete":{}}')
+            await ws.send('{"error":{"code":401,"status":"UNAUTHENTICATED","message":"API key not valid"}}')
+            await ws.close()
+
+        client = GeminiLivePcClient()
+        client.on_error = Mock()
+        client.on_reconnecting = Mock()
+        async with websockets.serve(server, "127.0.0.1", 0) as srv:
+            port = srv.sockets[0].getsockname()[1]
+            with patch("gemini_live.WS_BASE", f"ws://127.0.0.1:{port}"), patch("gemini_live.RECONNECT_DELAYS", (0, 0)):
+                await asyncio.wait_for(client.run_session(PcSettings(api_key="test")), 5)
+        self.assertEqual(connections, 1)
+        client.on_reconnecting.assert_not_called()
+        client.on_error.assert_called_once()
+        self.assertIn("API key not valid", client.on_error.call_args.args[0])
+
+    async def test_server_error_503_is_retried(self):
+        connections = 0
+        async def server(ws):
+            nonlocal connections
+            connections += 1
+            await ws.recv()  # setup
+            await ws.send('{"setupComplete":{}}')
+            if connections == 1:
+                await ws.send('{"error":{"code":503,"status":"UNAVAILABLE","message":"overloaded"}}')
+            else:
+                await ws.send('{"serverContent":{"outputTranscription":{"text":"recovered","finished":true}}}')
+                await ws.close()
+
+        client = GeminiLivePcClient()
+        client.on_output_transcript = Mock()
+        client.on_reconnecting = Mock()
+        client.on_error = Mock()
+        async with websockets.serve(server, "127.0.0.1", 0) as srv:
+            port = srv.sockets[0].getsockname()[1]
+            with patch("gemini_live.WS_BASE", f"ws://127.0.0.1:{port}"), patch("gemini_live.RECONNECT_DELAYS", (0,)):
+                await asyncio.wait_for(client.run_session(PcSettings(api_key="test")), 5)
+        self.assertEqual(connections, 2)
+        client.on_reconnecting.assert_called_once_with(1, 1)
+        client.on_output_transcript.assert_called_once_with("recovered", True)
+        client.on_error.assert_not_called()

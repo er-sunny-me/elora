@@ -21,3 +21,14 @@ X ka order (5 Dec 2026, ~23:01 IST): puri raat lagatar upgrade karo, har upgrade
 
 ## Run log
 _(har upgrade run yahan timestamp ke saath append hoga — kya badla, kyun, test result, commit hash)_
+
+### Run 1 — 5 Dec 2026, 23:08 IST (roadmap #1: live-session robustness)
+- **`gemini_live.py` — ek kharab frame / ek crash karta callback ab poora live session nahi maarta:**
+  - `_handle_message` me decode/JSON/base64 errors ab skip hote hain (log + continue), session zinda rehta hai.
+  - Server-sent `{"error": {...}}` payload ab samjha jata hai: 400/401/403/404 ya INVALID_ARGUMENT/UNAUTHENTICATED/PERMISSION_DENIED → `_FatalLiveError`, retry NAHI (ek baar `on_error`); 429/500/502/503/504 ya UNAVAILABLE/INTERNAL → transient, existing reconnect loop se retry.
+  - Saare callbacks (`on_audio_out`, transcripts, `on_setup_complete`, `on_interrupted`, `on_turn_complete`) try/except me — ek callback ka crash session nahi todta.
+  - `_dispatch_tool_calls` me tool-response send fail (socket band) ab silent warning hai, unretrieved task exception nahi.
+- **`pc_controller.py` — 1-line Linux import guard:** `user32 = ctypes.windll.user32 if hasattr(ctypes, "windll") else None`. Windows par behaviour bilkul same; Linux par module ab import hota hai (pehle `AttributeError` par saare tests import-fail hote the). Win32-only functions Linux par ab bhi fail karenge — wo Windows-only hain.
+- **Tests — `tests/test_live_recovery.py` me 4 naye:** malformed frame + bad base64 audio session nahi todte; raising `on_audio_out` callback session nahi todta; server 401 → no retry + ek `on_error`; server 503 → retry + recover.
+- **Test result (honest):** pehle Linux par **0 tests chalte the** (8/8 modules import-fail). Ab `xvfb-run` + local venv (`~/workspace/pc-agent/.venv`, websockets/mss/psutil/pillow/numpy/pyperclip/pyautogui/pynput) me **34 tests chale, 25 pass, 5 fail, 4 error**. Live-recovery: **8/8 pass.** Baaki 9 fail/error pehle se maujood Windows-only gaps hain, meri change se nahi aaye: `sounddevice` missing (audio tests), `ctypes.WINFUNCTYPE` Linux par nahi (window-enumeration tests), wake-word model + Hermes discovery Windows paths. Ye X ke Windows PC par chalne chahiye — Linux par inka fail hona expected hai.
+- **Commit:** (neeche push ke baad hash)

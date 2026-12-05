@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import json
+import logging
 import os
 import ssl
 import threading
@@ -15,6 +16,8 @@ from websockets.exceptions import ConnectionClosed
 
 from pc_controller import PC_TOOL_DECLARATIONS
 
+logger = logging.getLogger(__name__)
+
 WS_BASE = (
     "wss://generativelanguage.googleapis.com/ws/"
     "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
@@ -23,7 +26,40 @@ WS_BASE = (
 RECONNECT_DELAYS = (1, 2, 4)
 
 
+class _FatalLiveError(Exception):
+    """A live-session error that must NOT be retried (bad key, policy, bad setup)."""
+
+
+# Server-sent error payloads: {"error": {"code": 401, "status": "UNAUTHENTICATED", ...}}
+_FATAL_ERROR_CODES = frozenset({400, 401, 403, 404})
+_FATAL_ERROR_STATUSES = frozenset({
+    "INVALID_ARGUMENT", "UNAUTHENTICATED", "PERMISSION_DENIED",
+    "NOT_FOUND", "FAILED_PRECONDITION",
+})
+_TRANSIENT_ERROR_STATUSES = frozenset({
+    "RESOURCE_EXHAUSTED", "UNAVAILABLE", "INTERNAL", "DEADLINE_EXCEEDED",
+})
+
+
+def _error_from_server_payload(error):
+    """Map a server-sent error object to a fatal or transient exception."""
+    if not isinstance(error, dict):
+        return _FatalLiveError(f"Gemini Live error: {error!r}")
+    code = error.get("code")
+    status = str(error.get("status", "")).upper()
+    message = str(error.get("message", "")).strip() or status or "unknown error"
+    if isinstance(code, str) and code.isdigit():
+        code = int(code)
+    if code in _FATAL_ERROR_CODES or status in _FATAL_ERROR_STATUSES:
+        return _FatalLiveError(f"Gemini Live error ({status or code}): {message}")
+    if code in (429, 500, 502, 503, 504) or status in _TRANSIENT_ERROR_STATUSES:
+        return ConnectionError(f"Gemini Live transient error ({status or code}): {message}")
+    return ConnectionError(f"Gemini Live error ({status or code}): {message}")
+
+
 def _transient_connection_error(exc):
+    if isinstance(exc, _FatalLiveError):
+        return False
     if isinstance(exc, ConnectionClosed):
         frame = exc.rcvd or exc.sent
         return frame is None or frame.code in (1001, 1006, 1011, 1012, 1013)
@@ -366,48 +402,92 @@ How to Control the PC & Memory:
                 self._setup_complete = False
                 self._send_lock = None
 
+    async def _call_sync(self, name: str, callback: Optional[Callable], *args: Any) -> None:
+        """Invoke a sync callback without letting its failure kill the session."""
+        if callback is None:
+            return
+        try:
+            callback(*args)
+        except Exception:
+            logger.exception("Gemini Live callback %s failed", name)
+
     async def _handle_message(self, raw: Any) -> None:
-        text = raw if isinstance(raw, str) else raw.decode("utf-8")
-        data = json.loads(text)
+        # One bad frame must never kill a live session: skip it and keep going.
+        try:
+            text = raw if isinstance(raw, str) else raw.decode("utf-8")
+            data = json.loads(text)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            logger.warning("Skipping undecodable live frame: %s", exc)
+            return
+        if not isinstance(data, dict):
+            logger.warning("Skipping non-object live frame: %r", type(data))
+            return
+
+        if "error" in data:
+            # Server-reported error: fatal (bad key/policy) ends the session
+            # without retries; transient ones go through the reconnect loop.
+            raise _error_from_server_payload(data.get("error"))
 
         if "setupComplete" in data:
             self._setup_complete = True
             if self.on_setup_complete:
-                await asyncio.to_thread(self.on_setup_complete)
+                try:
+                    await asyncio.to_thread(self.on_setup_complete)
+                except Exception:
+                    logger.exception("on_setup_complete callback failed")
             return
 
         if "serverContent" in data:
             sc = data["serverContent"]
-            if sc.get("interrupted") is True and self.on_interrupted:
-                self.on_interrupted()
+            if not isinstance(sc, dict):
+                logger.warning("Skipping malformed serverContent: %r", type(sc))
+                return
+            if sc.get("interrupted") is True:
+                await self._call_sync("on_interrupted", self.on_interrupted)
 
             in_t = sc.get("inputTranscription")
             if isinstance(in_t, dict) and in_t.get("text"):
                 if self.on_input_transcript:
-                    await asyncio.to_thread(self.on_input_transcript, str(in_t["text"]), bool(in_t.get("finished")))
+                    try:
+                        await asyncio.to_thread(
+                            self.on_input_transcript, str(in_t["text"]), bool(in_t.get("finished"))
+                        )
+                    except Exception:
+                        logger.exception("on_input_transcript callback failed")
 
             out_t = sc.get("outputTranscription")
             if isinstance(out_t, dict) and out_t.get("text"):
-                if self.on_output_transcript:
-                    self.on_output_transcript(str(out_t["text"]), bool(out_t.get("finished")))
+                await self._call_sync(
+                    "on_output_transcript", self.on_output_transcript,
+                    str(out_t["text"]), bool(out_t.get("finished")),
+                )
 
             model_turn = sc.get("modelTurn")
             if isinstance(model_turn, dict):
-                for part in model_turn.get("parts", []):
+                for part in model_turn.get("parts", []) or []:
+                    if not isinstance(part, dict):
+                        continue
                     inline = part.get("inlineData")
                     if isinstance(inline, dict) and isinstance(inline.get("data"), str):
                         mime = inline.get("mimeType", "")
                         if mime.startswith("audio/") and self.on_audio_out:
-                            self.on_audio_out(base64.b64decode(inline["data"]))
+                            try:
+                                pcm = base64.b64decode(inline["data"], validate=True)
+                            except Exception:
+                                logger.warning("Skipping audio part with invalid base64")
+                                continue
+                            await self._call_sync("on_audio_out", self.on_audio_out, pcm)
 
-            if sc.get("turnComplete") is True and self.on_turn_complete:
-                self.on_turn_complete()
+            if sc.get("turnComplete") is True:
+                await self._call_sync("on_turn_complete", self.on_turn_complete)
 
         if "toolCall" in data:
-            calls = data["toolCall"].get("functionCalls", [])
-            task = asyncio.create_task(self._dispatch_tool_calls(calls))
-            self._tool_tasks.add(task)
-            task.add_done_callback(lambda t: self._tool_tasks.discard(t))
+            tool_call = data["toolCall"]
+            calls = tool_call.get("functionCalls", []) if isinstance(tool_call, dict) else []
+            if isinstance(calls, list) and calls:
+                task = asyncio.create_task(self._dispatch_tool_calls(calls))
+                self._tool_tasks.add(task)
+                task.add_done_callback(lambda t: self._tool_tasks.discard(t))
 
     async def _dispatch_tool_calls(self, calls: List[Dict[str, Any]]) -> None:
         responses = []
@@ -434,11 +514,16 @@ How to Control the PC & Memory:
             )
         if responses and self._ws is ws and not self._stop_requested:
             payload = json.dumps({"toolResponse": {"functionResponses": responses}})
-            if self._send_lock is not None:
-                async with self._send_lock:
+            try:
+                if self._send_lock is not None:
+                    async with self._send_lock:
+                        await ws.send(payload)
+                else:
                     await ws.send(payload)
-            else:
-                await ws.send(payload)
+            except Exception:
+                # Socket already gone (e.g. reconnect in progress): the tool
+                # already ran locally; never surface this as a task exception.
+                logger.warning("Could not send tool responses: socket closed")
 
     def send_audio_threadsafe(self, pcm16k: bytes) -> None:
         if not self.is_connected or not self._loop or not pcm16k:
