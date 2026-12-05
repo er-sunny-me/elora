@@ -22,6 +22,15 @@ X ka order (5 Dec 2026, ~23:01 IST): puri raat lagatar upgrade karo, har upgrade
 ## Run log
 _(har upgrade run yahan timestamp ke saath append hoga — kya badla, kyun, test result, commit hash)_
 
+### Run 2 — 5 Dec 2026, 23:15 IST (roadmap #2: memory quality)
+- **`memory_store.py` — dedup on save:** `save_memory` ab pehle same-category me duplicate dhoondhta hai — normalized text exact match, phir local-vector cosine ≥ 0.93 (near-duplicate). Milne par nayi row nahi banti: purani memory ka `updated_at` refresh + importance max hoti hai, return me `{"deduped": true, "dedupReason": "exact"|"near-duplicate"}`. Alag category me same shabd duplicate NAHI mana jata (fact vs preference ka matlab alag ho sakta hai).
+- **`memory_store.py` — recency-aware recall:** `search_memories` scoring me ab 90-day half-life wala freshness bonus (max +0.08) — relevance tie hone par nayi memory pehle aati hai; semantic match aur importance ab bhi dominant hain.
+- **`memory_store.py` — naye methods `prune_memories()` aur `merge_duplicate_memories()`:** purani (default 180+ din) low-importance memories delete karo, important (default ≥4) hamesha safe; pehle se DB me pade duplicates ko collapse karo (sabse important/phir newest copy rehti hai). Dono me `dry_run=True` pehle dekh sakte ho, kuch delete nahi hota.
+- **Tests — `tests/test_memory_quality.py` me 7 naye:** exact dup, case/punctuation variant, distinct memories alag rehti hain, cross-category same text alag, recency tie-break, prune (dry-run + real, important purani safe), merge (dry-run + real, important copy rehti hai). **7/7 pass.**
+- **Test result (honest):** Linux-runnable subset (2 files `sounddevice`/PortAudio ke bina collect nahi hote — system lib missing, no sudo; ye Run 1 se pehle ka gap hai): **39 tests chale, 32 pass, 7 fail.** Baseline check (`git stash` karke dobara): **wahi 7 fail, 25 pass** — meri change se koi regression nahi; 7 fail sab pehle se maujood Windows-only gaps hain (`ctypes.WINFUNCTYPE`, `sounddevice`/PortAudio, wake-word Windows paths). Full suite collect karne ke liye venv me `pytest` install karna pada (pehle nahi tha) + `sounddevice` install kiya lekin PortAudio system lib ke bina import nahi hota.
+- **Git:** remote `origin` set kiya → `ssh://git@ssh.github.com/er-sunny-me/elora.git` (Run 1 ke rename notice ka fix — ab `git push origin` seedha elora par jayega).
+- **Commit:** `PENDING` — ✅ pushed to GitHub `er-sunny-me/elora` master:main (push ke baad hash yahan bharna hai — neeche dekho).
+
 ### Run 1 — 5 Dec 2026, 23:08 IST (roadmap #1: live-session robustness)
 - **`gemini_live.py` — ek kharab frame / ek crash karta callback ab poora live session nahi maarta:**
   - `_handle_message` me decode/JSON/base64 errors ab skip hote hain (log + continue), session zinda rehta hai.

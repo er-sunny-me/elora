@@ -92,6 +92,26 @@ def cosine_similarity(a: List[float], b: List[float]) -> float:
     return float(np.dot(va, vb) / denom)
 
 
+def _normalize_memory_text(text: str) -> str:
+    """Canonical form for dedup: lowercase, punctuation/whitespace collapsed."""
+    return re.sub(r"\s+", " ", re.sub(r"[^\w\s]", " ", text.lower())).strip()
+
+
+def _recency_bonus(created_at_ms: int, now_ms: int, half_life_days: float = 90.0) -> float:
+    """Small freshness bonus (max +0.08) decaying with a 90-day half-life.
+
+    Recall should prefer recent memories when relevance is otherwise tied,
+    without letting age override semantic match or importance.
+    """
+    age_days = max(0.0, (now_ms - created_at_ms) / 86400000.0)
+    return 0.08 / (1.0 + age_days / half_life_days)
+
+
+# Near-duplicate threshold on the local (offline) vector. 0.93 is high on
+# purpose: same fact reworded slightly should merge, distinct facts must not.
+DEDUP_SIMILARITY = 0.93
+
+
 def _match_cron_field(field: str, value: int) -> bool:
     field = field.strip()
     if field == "*":
@@ -319,6 +339,31 @@ class MemoryVectorStore:
         with self._lock, self._connect() as conn:
             conn.execute("DELETE FROM task_runs WHERE state NOT IN ('queued','running')")
 
+    def _find_duplicate(self, conn, category: str, clean: str, local_vec: List[float]) -> Optional[Dict[str, Any]]:
+        """Return an existing memory that is the same fact, or None.
+
+        Exact match on normalized text first (cheap), then near-duplicate on
+        the local vector within the same category. Cross-category matches do
+        not count: the same words can mean different things as a fact vs a
+        preference.
+        """
+        norm = _normalize_memory_text(clean)
+        rows = conn.execute(
+            "SELECT id, content, importance, local_vec FROM memories WHERE lower(category) = lower(?)",
+            (category,),
+        ).fetchall()
+        for r in rows:
+            if _normalize_memory_text(r["content"]) == norm:
+                return {"id": r["id"], "importance": r["importance"], "reason": "exact"}
+        for r in rows:
+            try:
+                other_vec = json.loads(r["local_vec"])
+            except Exception:
+                continue
+            if cosine_similarity(local_vec, other_vec) >= DEDUP_SIMILARITY:
+                return {"id": r["id"], "importance": r["importance"], "reason": "near-duplicate"}
+        return None
+
     # ---- Vector Memories ----
     def save_memory(
         self,
@@ -340,17 +385,34 @@ class MemoryVectorStore:
             if key:
                 api_vec = compute_gemini_embedding(clean, key)
 
+        category = category.strip() or "fact"
+        importance = max(1, min(5, int(importance)))
         with self._lock, self._connect() as conn:
+            dup = self._find_duplicate(conn, category, clean, local_vec)
+            if dup is not None:
+                # Same fact again: refresh it instead of storing a second copy.
+                conn.execute(
+                    "UPDATE memories SET updated_at = ?, importance = MAX(importance, ?) WHERE id = ?",
+                    (now_ms, importance, dup["id"]),
+                )
+                return {
+                    "ok": True,
+                    "id": int(dup["id"]),
+                    "category": category,
+                    "deduped": True,
+                    "dedupReason": dup["reason"],
+                    "hasCloudVector": False,
+                }
             cur = conn.execute(
                 """
                 INSERT INTO memories (category, content, tags, importance, local_vec, api_vec, created_at, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    category.strip() or "fact",
+                    category,
                     clean,
                     tags.strip(),
-                    max(1, min(5, int(importance))),
+                    importance,
                     json.dumps(local_vec),
                     json.dumps(api_vec) if api_vec else None,
                     now_ms,
@@ -417,7 +479,8 @@ class MemoryVectorStore:
             if q and overlap == 0 and vec_sim < (0.65 if q_api is not None and api_vec is not None else 0.42):
                 continue
             imp_boost = (r["importance"] - 1) * 0.03
-            score = (vec_sim * 0.72) + (overlap * 0.28) + imp_boost
+            recency = _recency_bonus(r["created_at"], int(time.time() * 1000))
+            score = (vec_sim * 0.72) + (overlap * 0.28) + imp_boost + recency
 
             scored.append(
                 (
@@ -449,6 +512,91 @@ class MemoryVectorStore:
         with self._lock, self._connect() as conn:
             cur = conn.execute("DELETE FROM memories WHERE id = ?", (int(mem_id),))
             return cur.rowcount > 0
+
+    def prune_memories(
+        self,
+        max_age_days: int = 180,
+        keep_importance: int = 4,
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """Delete stale low-importance memories (decay/compression).
+
+        Memories older than ``max_age_days`` with importance below
+        ``keep_importance`` are removed; important ones are kept forever.
+        ``dry_run=True`` reports what would be deleted without deleting.
+        Returns {"deleted": n, "kept": m, "dryRun": bool}.
+        """
+        cutoff = int(time.time() * 1000) - int(max_age_days) * 86400000
+        with self._lock, self._connect() as conn:
+            stale = conn.execute(
+                "SELECT id FROM memories WHERE created_at < ? AND importance < ?",
+                (cutoff, int(keep_importance)),
+            ).fetchall()
+            total = conn.execute("SELECT COUNT(*) AS n FROM memories").fetchone()["n"]
+            if stale and not dry_run:
+                conn.execute(
+                    "DELETE FROM memories WHERE created_at < ? AND importance < ?",
+                    (cutoff, int(keep_importance)),
+                )
+            return {
+                "deleted": len(stale) if not dry_run else 0,
+                "wouldDelete": len(stale),
+                "kept": int(total) - len(stale),
+                "dryRun": bool(dry_run),
+            }
+
+    def merge_duplicate_memories(
+        self,
+        similarity: float = DEDUP_SIMILARITY,
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """Collapse duplicates already in the DB (e.g. saved before dedup).
+
+        Groups by normalized text, then by local-vector similarity within a
+        category. Keeps the highest-importance (then newest) copy, deletes
+        the rest. Returns {"merged": n, "groups": g, "dryRun": bool}.
+        """
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, category, content, importance, local_vec, created_at, updated_at "
+                "FROM memories ORDER BY importance DESC, updated_at DESC"
+            ).fetchall()
+        seen_norm: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        seen_vec: List[Dict[str, Any]] = []
+        to_delete: List[int] = []
+        groups = 0
+        for r in rows:
+            key = (r["category"].lower(), _normalize_memory_text(r["content"]))
+            if key in seen_norm:
+                to_delete.append(int(r["id"]))
+                groups += 1
+                continue
+            vec = None
+            try:
+                vec = json.loads(r["local_vec"])
+            except Exception:
+                vec = None
+            dup_of = None
+            if vec is not None:
+                for kept in seen_vec:
+                    if kept["category"].lower() == r["category"].lower() and cosine_similarity(vec, kept["vec"]) >= similarity:
+                        dup_of = kept
+                        break
+            if dup_of is not None:
+                to_delete.append(int(r["id"]))
+                groups += 1
+                continue
+            seen_norm[key] = dict(r)
+            if vec is not None:
+                seen_vec.append({"category": r["category"], "vec": vec})
+        if to_delete and not dry_run:
+            with self._lock, self._connect() as conn:
+                conn.execute(
+                    f"DELETE FROM memories WHERE id IN ({','.join('?' * len(to_delete))})",
+                    tuple(to_delete),
+                )
+        return {"merged": len(to_delete) if not dry_run else 0,
+                "wouldMerge": len(to_delete), "groups": groups, "dryRun": bool(dry_run)}
 
     # ---- Core Profile ----
     def set_profile(self, key: str, value: str) -> Dict[str, Any]:
