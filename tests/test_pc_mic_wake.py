@@ -33,9 +33,10 @@ Scope notes: a PC-mic wake trigger still needs a connected dashboard tab
 to own the session (`start_session` picks the last connected client; with
 no tab it logs "Could not start session" and keeps listening). Owner-free
 sessions are a separate refactor (the `_audio_owner` guard also gates
-Inception tasks). And the dashboard's wake toggle doesn't disarm the PC
-mic — in mic mode the backend listens whenever the wake word is enabled;
-Settings is the off switch.
+Inception tasks). Run 17: the dashboard's wake toggle now disarms the PC
+mic too — `set_wake_armed(False)` closes the idle wake engine (or just
+sets the flag during a live session, so the mic stays closed after it
+stops); Settings re-enabling the wake word re-arms it.
 
 Fake-`sounddevice` harness copied from tests/test_local_mic_input.py
 (same setUpModule/tearDownModule eviction pattern, same env-override
@@ -313,7 +314,8 @@ class TestPcMicWakeListening(unittest.TestCase):
             {"type": "state",
              "localSpeakerActive": self.b._local_speaker_active(),
              "localMicActive": self.b._local_mic_active(),
-             "pcWakeActive": self.b._pc_wake_active()}
+             "pcWakeActive": self.b._pc_wake_active(),
+             "wakeArmed": self.b._wake_armed_effective()}
         )
         self.b._append_log = lambda who, text, kind="chat": self.logs.append(
             (who, text, kind)
@@ -561,6 +563,164 @@ class TestPcMicWakeListening(unittest.TestCase):
             self.assertFalse(self.b.audio_engine._running)
             with open(paths["settings_path"], encoding="utf-8") as f:
                 self.assertIs(json.load(f)["local_mic_input"], False)
+
+
+    # -- dashboard toggle disarms the PC mic (Run 17) --------------
+
+    def test_toggle_disarm_stops_wake_listening(self):
+        self._mic_mode()
+        self.b._start_wake_listening()
+        in_stream = self.b.audio_engine._in_stream
+        res = self.b.set_wake_armed(False)
+        self.assertTrue(res["ok"])
+        self.assertIs(res["wakeArmed"], False)
+        self.assertIs(res["pcWakeActive"], False)
+        self.assertFalse(self.b._pc_wake_active())
+        self.assertFalse(self.b.audio_engine._running)
+        self.assertIsNone(self.b.audio_engine._in_stream)
+        self.assertTrue(in_stream.stopped)
+        self.assertTrue(in_stream.closed)
+        # Detector buffers cleared, so a later re-arm starts clean.
+        self.assertEqual(self.detector.reset_calls, 1)
+        self.assertTrue(
+            any("Wake listening paused" in t for _, t, _ in self.logs)
+        )
+        snap = self.b.get_snapshot()
+        self.assertIs(snap["wakeArmed"], False)
+        states = [m for m in self.broadcasts if m.get("type") == "state"]
+        self.assertIs(states[-1]["wakeArmed"], False)
+
+    def test_toggle_rearm_resumes_listening(self):
+        self._mic_mode()
+        self.b._start_wake_listening()
+        first_in = self.b.audio_engine._in_stream
+        self.b.set_wake_armed(False)
+        res = self.b.set_wake_armed(True)
+        self.assertTrue(res["ok"])
+        self.assertIs(res["wakeArmed"], True)
+        self.assertIs(res["pcWakeActive"], True)
+        self.assertTrue(self.b._pc_wake_active())
+        self.assertIsNot(self.b.audio_engine._in_stream, first_in)
+        self.assertTrue(
+            any("Listening for wake word on PC mic" in t for _, t, _ in self.logs)
+        )
+        # The re-armed detector hears again.
+        self.b.audio_engine._in_stream.drive_mic(_loud_mic_block())
+        self.assertEqual(len(self.detector.feeds), 1)
+
+    def test_toggle_is_idempotent(self):
+        self._mic_mode()
+        self.b._start_wake_listening()
+        first_in = self.b.audio_engine._in_stream
+        self.b.set_wake_armed(True)
+        self.assertIs(self.b.audio_engine._in_stream, first_in)
+        self.b.set_wake_armed(False)
+        self.assertIsNone(self.b.audio_engine._in_stream)
+        self.b.set_wake_armed(False)
+        self.assertIsNone(self.b.audio_engine._in_stream)
+        self.assertFalse(self.b.audio_engine._running)
+
+    def test_start_wake_listening_refuses_while_disarmed(self):
+        self._mic_mode()
+        self.b.set_wake_armed(False)
+        self.assertFalse(self.b._start_wake_listening())
+        self.assertFalse(self.b._pc_wake_active())
+        self.assertFalse(self.b.audio_engine._running)
+
+    def test_idle_chunk_ignored_while_disarmed(self):
+        self._mic_mode()
+        self.b.set_wake_armed(False)
+        self.b._on_engine_mic_chunk(b"\x00\x00" * 960)
+        self.assertEqual(self.detector.feeds, [])
+
+    def test_disarm_during_live_session_keeps_session_and_blocks_rearm(self):
+        self._mic_mode()
+        self.b._start_wake_listening()
+        self._start()
+        self.assertTrue(
+            self._wait_until(lambda: self.b._local_mic_active()),
+            "PC mic never became the live input",
+        )
+        res = self.b.set_wake_armed(False)
+        self.assertTrue(res["ok"])
+        self.assertIs(res["wakeArmed"], False)
+        self.assertTrue(
+            any("takes effect when the session ends" in t for _, t, _ in self.logs)
+        )
+        # The live session is untouched: the mic still feeds Gemini.
+        self.assertTrue(self.b._local_mic_active())
+        self.assertIsNotNone(self.b.audio_engine._in_stream)
+        self.b.stop_session()
+        self.assertEqual(self.b.state, "idle")
+        # No re-arm after stop: the mic stays closed.
+        self.assertFalse(self.b._pc_wake_active())
+        self.assertFalse(self.b.audio_engine._running)
+        self.assertIs(self.b.get_snapshot()["wakeArmed"], False)
+
+    def test_arm_during_live_session_rearms_on_stop(self):
+        self._mic_mode()
+        self.b.set_wake_armed(False)
+        self._start()
+        self.assertTrue(
+            self._wait_until(lambda: self.b._local_mic_active()),
+            "PC mic never became the live input",
+        )
+        res = self.b.set_wake_armed(True)
+        self.assertTrue(res["ok"])
+        self.assertIs(res["wakeArmed"], True)
+        # Still the live session's engine — no restart mid-session.
+        self.assertIs(res["pcWakeActive"], False)
+        self.assertTrue(self.b._local_mic_active())
+        self.assertTrue(
+            any("resumes when the session ends" in t for _, t, _ in self.logs)
+        )
+        self.b.stop_session()
+        self.assertEqual(self.b.state, "idle")
+        self.assertTrue(self.b._pc_wake_active())
+
+    def test_save_settings_wake_reenable_rearms_toggle(self):
+        tmp = tempfile.mkdtemp()
+        paths = {"root": tmp, "settings_path": os.path.join(tmp, "settings.json")}
+        with patch("app.get_workspace_paths", return_value=paths):
+            self._mic_mode()
+            self.b._start_wake_listening()
+            self.b.set_wake_armed(False)
+            self.assertFalse(self.b._pc_wake_active())
+            # Turning wake off and back on in Settings re-arms.
+            off = PcSettings.from_dict(
+                {**self.b.settings.to_dict(), "wake_word_enabled": False}
+            )
+            self.b.save_settings(off)
+            self.assertFalse(self.b._pc_wake_active())
+            on = PcSettings.from_dict(
+                {**self.b.settings.to_dict(), "wake_word_enabled": True}
+            )
+            self.b.save_settings(on)
+            self.assertTrue(self.b._pc_wake_active())
+            self.assertIs(self.b.get_snapshot()["wakeArmed"], True)
+            # But a save that leaves wake on does NOT re-arm a
+            # dashboard pause.
+            self.b.set_wake_armed(False)
+            same = PcSettings.from_dict(
+                {**self.b.settings.to_dict(), "wake_word_threshold": 0.5}
+            )
+            self.b.save_settings(same)
+            self.assertFalse(self.b._pc_wake_active())
+            self.assertIs(self.b.get_snapshot()["wakeArmed"], False)
+
+    def test_snapshot_wake_armed_is_effective_value(self):
+        self._mic_mode()
+        snap = self.b.get_snapshot()
+        self.assertIs(snap["wakeArmed"], True)
+        self._mic_mode(wake_word_enabled=False)
+        snap = self.b.get_snapshot()
+        # Wake disabled in Settings reads OFF even though the toggle
+        # itself is still armed.
+        self.assertIs(snap["wakeArmed"], False)
+        self._mic_mode(wake_word_enabled=True)
+        self.b.set_wake_armed(False)
+        snap = self.b.get_snapshot()
+        self.assertIs(snap["wakeArmed"], False)
 
 
 if __name__ == "__main__":

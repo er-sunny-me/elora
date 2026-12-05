@@ -148,6 +148,9 @@ export function useAgentSocket() {
   const localSpeakerActiveRef = useRef(false);
   const localMicActiveRef = useRef(false);
   const pcWakeActiveRef = useRef(false);
+  // Last backend wake-armed value (snapshot/state). The backend
+  // default is armed, so the ref starts true.
+  const wakeArmedRef = useRef(true);
   const toastSeq = useRef(0);
 
   const pushToast = useCallback((level: ToastItem["level"], message: string) => {
@@ -170,6 +173,13 @@ export function useAgentSocket() {
     if (typeof snap.localSpeakerActive === "boolean") setLocalSpeakerActive(snap.localSpeakerActive);
     if (typeof snap.localMicActive === "boolean") setLocalMicActive(snap.localMicActive);
     if (typeof snap.pcWakeActive === "boolean") setPcWakeActive(snap.pcWakeActive);
+    if (typeof snap.wakeArmed === "boolean") {
+      wakeArmedRef.current = snap.wakeArmed;
+      // PC-mic mode: the backend owns wake listening, so the toggle
+      // follows the backend flag (Run 17). Browser mode keeps the
+      // per-tab flag — arming there only opens this tab's mic.
+      if (snap.settings.local_mic_input) setWakeArmed(snap.wakeArmed);
+    }
     if (snap.envSources) setEnvSources(snap.envSources);
     setAvailableVoices(snap.availableVoices);
     setLanguageModes(snap.languageModes);
@@ -279,7 +289,11 @@ export function useAgentSocket() {
     if (!settingsRef.current.local_mic_input) {
       if (!(await ensureBrowserAudioStarted())) return;
     }
-    if (settingsRef.current.wake_word_enabled) {
+    // PC-mic mode: the backend flag rules wake listening — forcing
+    // the toggle ON here would lie after the session ends if the
+    // user had disarmed it. Browser mode still arms, so wake
+    // listening resumes when the session ends.
+    if (settingsRef.current.wake_word_enabled && !settingsRef.current.local_mic_input) {
       setWakeArmed(true);
     }
     try {
@@ -297,6 +311,30 @@ export function useAgentSocket() {
   }, []);
 
   const toggleWakeArmed = useCallback(async () => {
+    // PC-mic mode: the backend engine owns wake listening — the
+    // toggle must arm/disarm the backend, not just this tab's flag
+    // (Run 17: before this, Wake OFF lied while the PC mic kept
+    // listening). The backend broadcasts state, so every tab's
+    // toggle follows. A failed call leaves the toggle unchanged.
+    if (settingsRef.current.local_mic_input) {
+      if (!settingsRef.current.wake_word_enabled) {
+        pushToast("warn", "Enable Wake Word in Settings first.");
+        return;
+      }
+      try {
+        const res = await api.setWakeArmed(!wakeArmed);
+        setWakeArmed(Boolean(res.wakeArmed));
+        pushToast(
+          "info",
+          res.wakeArmed
+            ? "Hands-free wake listening active on the PC mic — say 'Hey Jarvis' or 'Hey Rose'!"
+            : "Wake listening paused on the PC mic."
+        );
+      } catch {
+        pushToast("error", "Could not change wake listening — backend unreachable.");
+      }
+      return;
+    }
     if (wakeArmed) {
       setWakeArmed(false);
       if (!ownsAudio) {
@@ -307,15 +345,6 @@ export function useAgentSocket() {
     }
     if (!settingsRef.current.wake_word_enabled) {
       pushToast("warn", "Enable Wake Word in Settings first.");
-      return;
-    }
-    // PC-mic mode: the backend engine already listens on the PC mic
-    // — opening the browser mic too would double-feed the detector
-    // (the backend refuses that PCM anyway). Arming just sets the
-    // flag; the auto-start effect below keeps the browser mic shut.
-    if (settingsRef.current.local_mic_input) {
-      setWakeArmed(true);
-      pushToast("info", "Hands-free wake listening active on the PC mic — say 'Hey Jarvis' or 'Hey Rose'!");
       return;
     }
     const ok = await ensureBrowserAudioStarted();
@@ -355,6 +384,16 @@ export function useAgentSocket() {
   useEffect(() => {
     pcWakeActiveRef.current = pcWakeActive;
   }, [pcWakeActive]);
+
+  useEffect(() => {
+    // Switching into PC-mic mode in Settings hands wake listening to
+    // the backend — the toggle follows the backend flag, not the
+    // stale per-tab value (e.g. disarmed in browser mode, then
+    // switched: the backend is listening, so the toggle reads ON).
+    if (settings.local_mic_input) {
+      setWakeArmed(wakeArmedRef.current);
+    }
+  }, [settings.local_mic_input]);
 
   useEffect(() => {
     const activeVoice = ownsAudio && (liveConnected || state === "connecting");
@@ -484,6 +523,14 @@ export function useAgentSocket() {
               }
               if (typeof msg.pcWakeActive === "boolean") {
                 setPcWakeActive(msg.pcWakeActive);
+              }
+              if (typeof msg.wakeArmed === "boolean") {
+                wakeArmedRef.current = msg.wakeArmed;
+                // PC-mic mode only: the backend owns wake listening,
+                // so the toggle follows its flag (Run 17).
+                if (settingsRef.current.local_mic_input) {
+                  setWakeArmed(msg.wakeArmed);
+                }
               }
               break;
             case "audio_flush":

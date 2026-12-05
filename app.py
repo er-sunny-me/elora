@@ -103,6 +103,14 @@ class RosePcBackend:
         self.mic_amp = 0.0
         self.speaker_amp = 0.0
         self.muted = False
+        # Dashboard wake toggle (Run 17): runtime-only, NOT a setting —
+        # Settings `wake_word_enabled` is the master switch. Default
+        # armed preserves today's behaviour; the toggle pauses/resumes
+        # PC-mic wake listening, and the flag is what the dashboard
+        # shows as Wake ON/OFF in mic mode. Before this, the toggle
+        # was a per-tab flag only — in mic mode Wake OFF lied while
+        # the PC mic kept listening.
+        self._wake_armed = True
 
         self._lock = threading.RLock()
         self._log_seq = 0
@@ -238,6 +246,13 @@ class RosePcBackend:
                 or bool(prev.browser_headed) != bool(effective.browser_headed)
             )
             self.settings = effective
+            if not prev.wake_word_enabled and effective.wake_word_enabled:
+                # Re-enabling the wake word in Settings re-arms the
+                # dashboard toggle too: the toggle is a pause, Settings
+                # is the master switch — otherwise the toggle would
+                # read OFF right after the user turned wake listening
+                # back on.
+                self._wake_armed = True
             self.wake_detector.threshold = max(0.15, min(0.95, float(effective.wake_word_threshold)))
             self.wake_detector.mode = effective.wake_word_mode
             self.wake_detector.confirm_ramp = max(0.0, min(0.9, float(effective.wake_word_confirm_ramp)))
@@ -439,7 +454,7 @@ class RosePcBackend:
         if self.state not in ("idle", "error"):
             self.live_client.send_audio_threadsafe(pcm)
             return
-        if not self.settings.wake_word_enabled or self.muted:
+        if not self.settings.wake_word_enabled or not self._wake_armed or self.muted:
             return
         try:
             trig = self.wake_detector.feed_pcm16k(pcm)
@@ -476,10 +491,69 @@ class RosePcBackend:
         return bool(
             self.settings.local_mic_input
             and self.settings.wake_word_enabled
+            and self._wake_armed
             and self.state in ("idle", "error")
             and self.audio_engine._running
             and self.audio_engine._in_stream is not None
         )
+
+    def _wake_armed_effective(self) -> bool:
+        """What the dashboard shows as Wake ON/OFF: the dashboard
+        toggle AND the Settings master switch. A disarmed toggle reads
+        OFF even though wake is enabled; a disabled wake word reads
+        OFF even though the toggle is armed."""
+        return bool(self._wake_armed and self.settings.wake_word_enabled)
+
+    def _stop_wake_listening(self) -> bool:
+        """Close the idle PC-mic wake-listening engine (if it is the
+        one running) and clear the detector's buffers, so a later
+        re-arm starts from silence instead of a stale phrase tail.
+        Never touches a live session's engine — while a session runs
+        there is nothing to stop here; the flag alone blocks the
+        re-arm after the session stops."""
+        if self.state not in ("idle", "error"):
+            return False
+        if not (self.audio_engine._running and self.audio_engine._in_stream is not None):
+            return False
+        self.audio_engine.stop()
+        self.wake_detector.reset()
+        return True
+
+    def set_wake_armed(self, armed: bool) -> Dict[str, Any]:
+        """Dashboard wake toggle (mic mode): arm or disarm PC-mic
+        wake listening. Disarming closes the mic right now (idle) or
+        just sets the flag (live session — the session is untouched
+        and the mic stays closed after it stops). Arming re-opens the
+        mic when idle, or takes effect at the next stop when a session
+        is live. Broadcasts state so every tab's toggle follows.
+        Never raises."""
+        self._wake_armed = bool(armed)
+        if self._wake_armed:
+            started = self._start_wake_listening()
+            if not started and self.state not in ("idle", "error"):
+                self._append_log(
+                    "System",
+                    "Wake listening armed — resumes when the session ends.",
+                    kind="system",
+                )
+        else:
+            stopped = self._stop_wake_listening()
+            if stopped:
+                self._append_log(
+                    "System", "Wake listening paused (dashboard toggle).", kind="system"
+                )
+            elif self.state not in ("idle", "error"):
+                self._append_log(
+                    "System",
+                    "Wake listening paused — takes effect when the session ends.",
+                    kind="system",
+                )
+        self._broadcast_state()
+        return {
+            "ok": True,
+            "wakeArmed": self._wake_armed_effective(),
+            "pcWakeActive": self._pc_wake_active(),
+        }
 
     def _start_wake_listening(self) -> bool:
         """Open the PC mic for idle wake-word listening (PC-mic mode
@@ -491,6 +565,10 @@ class RosePcBackend:
         if not self._running:
             return False
         if not self.settings.local_mic_input or not self.settings.wake_word_enabled:
+            return False
+        if not self._wake_armed:
+            # Dashboard toggle paused wake listening — Settings is
+            # still on, but the mic stays closed until re-armed.
             return False
         if self.state not in ("idle", "error"):
             return False
@@ -785,6 +863,7 @@ class RosePcBackend:
                 "localSpeakerActive": self._local_speaker_active(),
                 "localMicActive": self._local_mic_active(),
                 "pcWakeActive": self._pc_wake_active(),
+                "wakeArmed": self._wake_armed_effective(),
                 "inceptionModelId": self.settings.inception_model_id,
                 "liveConnected": self.live_client.is_connected,
                 "activeInput": self.audio_engine.active_input_label,
@@ -901,6 +980,7 @@ class RosePcBackend:
                 "localSpeakerActive": self._local_speaker_active(),
                 "localMicActive": self._local_mic_active(),
                 "pcWakeActive": self._pc_wake_active(),
+                "wakeArmed": self._wake_armed_effective(),
                 "settings": public_settings(self.settings),
                 "envSources": {
                     "api_key": "api_key" in env_ov,
@@ -1383,6 +1463,13 @@ def make_http_handler(backend: RosePcBackend):
 
             if path == "/api/session/mute":
                 self._send_json(200, backend.toggle_mute())
+                return
+
+            if path == "/api/wake_armed":
+                if not isinstance(body, dict) or not isinstance(body.get("armed"), bool):
+                    self._send_json(400, {"ok": False, "error": "armed (true/false) is required"})
+                    return
+                self._send_json(200, backend.set_wake_armed(body["armed"]))
                 return
 
             if path == "/api/audio/test":

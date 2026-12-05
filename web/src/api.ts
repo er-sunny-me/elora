@@ -49,6 +49,14 @@ export const api = {
       method: "POST",
       body: "{}",
     }),
+  setWakeArmed: (armed: boolean) =>
+    requestJson<{ ok: boolean; wakeArmed: boolean; pcWakeActive: boolean }>(
+      "/api/wake_armed",
+      {
+        method: "POST",
+        body: JSON.stringify({ armed }),
+      }
+    ),
   sendChat: (text: string) =>
     requestJson<{ ok: boolean; mode?: string }>("/api/chat", {
       method: "POST",
