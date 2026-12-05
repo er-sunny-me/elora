@@ -25,11 +25,20 @@ uncertainty engine (the intelligence engine passes its own), each finished
 step is also recorded there as a prediction outcome — so the step
 confidences finally feed the calibration loop instead of only being
 reported.
+
+Goals, not just step lists: ``plan_goal`` decomposes a plain goal string
+into steps first (template library, LLM fallback — see
+``intelligence/goal_decomposer.py``), then binds each step to a handler
+the caller supplies and runs it. Decomposition and execution binding are
+deliberately separate: a decomposed step with no handler fails honestly
+at run time, naming the step, instead of silently succeeding.
 """
 import logging
 import time
 from collections.abc import Callable as ABCCallable
 from typing import Any, Callable, Dict, List, Optional
+
+from intelligence.goal_decomposer import GoalDecomposer
 
 logger = logging.getLogger(__name__)
 
@@ -40,7 +49,7 @@ _DEFAULT_ESCALATE_BELOW = 0.55
 class TaskPlanner:
     """Runs ordered multi-step plans with per-step re-planning on failure."""
 
-    def __init__(self, orchestrator=None, uncertainty=None):
+    def __init__(self, orchestrator=None, uncertainty=None, decomposer=None):
         # Imported lazily so unit tests can inject a stub orchestrator.
         if orchestrator is None:
             from intelligence.orchestrator import IntelligenceModelOrchestrator
@@ -51,6 +60,9 @@ class TaskPlanner:
         # (the engine passes its ReasoningUncertaintyEngine). None = the
         # planner reports confidences but records no outcomes.
         self.uncertainty = uncertainty
+        # Goal -> steps decomposition (Run 25). A caller may inject its own;
+        # by default it shares this planner's orchestrator.
+        self.decomposer = decomposer if decomposer is not None else GoalDecomposer(orchestrator)
         self.stats: Dict[str, int] = {
             "plans": 0,
             "completed": 0,
@@ -264,6 +276,97 @@ class TaskPlanner:
                     record.get("name"),
                     e,
                 )
+
+    def plan_goal(
+        self,
+        goal: str,
+        handlers: Optional[Dict[str, Callable[[str], Dict[str, Any]]]] = None,
+        default_handler: Optional[Callable[[str, str], Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """Decompose a goal string into steps, bind handlers, run the plan.
+
+        ``handlers`` maps step name -> ``local_fn(text)``; ``default_handler``
+        is ``(step_name, text) -> result`` and covers every step without a
+        named handler. A step with neither fails honestly at run time: its
+        local fn raises naming the step, so the planner's normal re-planning
+        (retry / substitute / skip / abort) applies instead of a silent pass.
+
+        Returns the usual ``run_plan`` report plus a ``"decomposition"``
+        key (``source``/``confidence``). A goal that cannot be decomposed
+        returns a failed report with no steps run — decomposition failure
+        is a plan outcome, not an exception. Only a malformed ``handlers``
+        mapping raises ValueError, before anything runs.
+        """
+        t0 = time.perf_counter()
+        if handlers is not None:
+            if not isinstance(handlers, dict):
+                raise ValueError("plan_goal: 'handlers' must be a dict of step name -> callable")
+            for name, fn in handlers.items():
+                if not callable(fn):
+                    raise ValueError(f"plan_goal: handler for step '{name}' is not callable")
+        if default_handler is not None and not callable(default_handler):
+            raise ValueError("plan_goal: 'default_handler' must be callable")
+
+        decomposition = self.decomposer.decompose(goal)
+        if not decomposition.get("ok"):
+            return {
+                "ok": False,
+                "status": "failed",
+                "plan": goal if isinstance(goal, str) else "",
+                "steps": [],
+                "results": {},
+                "context": {},
+                "replans": [],
+                "minConfidence": None,
+                "meanConfidence": None,
+                "lowConfidenceSteps": [],
+                "latencyMs": round((time.perf_counter() - t0) * 1000, 2),
+                "error": decomposition.get("error") or "goal could not be decomposed into steps",
+                "decomposition": {
+                    "source": decomposition.get("source"),
+                    "confidence": decomposition.get("confidence"),
+                },
+            }
+
+        handlers = handlers or {}
+        specs: List[Dict[str, Any]] = []
+        for desc in decomposition["steps"]:
+            name = desc["name"]
+            if name in handlers:
+                local_fn = handlers[name]
+            elif default_handler is not None:
+                local_fn = self._bind_default_handler(default_handler, name)
+            else:
+                local_fn = self._missing_handler_fn(name)
+            spec = dict(desc)
+            spec["local_fn"] = local_fn
+            specs.append(spec)
+
+        report = self.run_plan(decomposition["goal"], specs)
+        report["decomposition"] = {
+            "source": decomposition.get("source"),
+            "confidence": decomposition.get("confidence"),
+        }
+        return report
+
+    @staticmethod
+    def _bind_default_handler(
+        default_handler: Callable[[str, str], Dict[str, Any]], step_name: str
+    ) -> Callable[[str], Dict[str, Any]]:
+        def fn(text: str) -> Dict[str, Any]:
+            return default_handler(step_name, text)
+
+        return fn
+
+    @staticmethod
+    def _missing_handler_fn(step_name: str) -> Callable[[str], Dict[str, Any]]:
+        def fn(text: str) -> Dict[str, Any]:
+            raise RuntimeError(
+                f"no handler registered for step '{step_name}' — "
+                "pass handlers={'" + step_name + "': fn} or a default_handler to plan_goal"
+            )
+
+        return fn
 
     def run_plan(self, goal: str, steps: List[Dict[str, Any]]) -> Dict[str, Any]:
         """Run a multi-step plan. Returns a full plan report (never raises

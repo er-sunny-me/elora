@@ -468,6 +468,21 @@ class UserIntelligenceEngine:
         failed required step). See intelligence/planner.py for the step spec."""
         return self.planner.run_plan(goal, steps)
 
+    def decompose_goal(self, goal: str) -> Dict[str, Any]:
+        """Decompose a goal string into step descriptors (template library,
+        LLM fallback). See intelligence/goal_decomposer.py."""
+        return self.planner.decomposer.decompose(goal)
+
+    def plan_goal(
+        self,
+        goal: str,
+        handlers: Optional[Dict[str, Callable[[str], Dict[str, Any]]]] = None,
+        default_handler: Optional[Callable[[str, str], Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """Decompose a goal into steps, bind handlers, run the plan — the
+        one-call form of run_plan for plain goal strings."""
+        return self.planner.plan_goal(goal, handlers=handlers, default_handler=default_handler)
+
     # ---- Stage 10 & 13-14: Quality Monitoring & Context Retrieval ----
     def get_quality_report(self) -> Dict[str, Any]:
         cal = self.uncertainty.get_calibration_stats()
@@ -525,6 +540,7 @@ class UserIntelligenceEngine:
             "userModelCount": self._count_table("user_model_entries"),
             "orchestrator": self.orchestrator.get_routing_matrix(),
             "planner": self.planner.get_stats(),
+            "goalDecomposer": self.planner.decomposer.get_stats(),
             "recentLearningBatches": recent_batches,
             "modelVersions": versions,
         }
