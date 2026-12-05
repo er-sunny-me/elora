@@ -21,7 +21,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api";
-import type { GoalPlan, IntelligenceOverview, UiMode } from "../types";
+import type { GoalPlan, GoalPlanReport, IntelligenceOverview, UiMode } from "../types";
 
 interface IntelligencePanelProps {
   mode: UiMode;
@@ -47,6 +47,57 @@ const PLAN_STATUS_LABEL: Record<string, string> = {
 };
 
 const planBasename = (p: string) => p.split(/[\\/]/).pop() || p;
+
+// Run 30: render one step's result readably for the full-report viewer.
+// A `summary`/`preview` string first, fact/key-point lists as bullets,
+// anything else as capped JSON. Never throws — the report comes from the
+// backend and may hold any shape. The rendered text is capped (the raw
+// JSON below it carries the full value, capped separately at 8000 chars),
+// so one big step result (e.g. `gather_sources` with full source bodies)
+// cannot flood the panel.
+const REPORT_TEXT_CAP = 4000;
+const renderStepResultText = (result: unknown): string => {
+  let text: string;
+  if (result == null) return "";
+  if (typeof result === "string") text = result;
+  else if (typeof result === "number" || typeof result === "boolean") text = String(result);
+  else if (Array.isArray(result)) {
+    text = result
+      .map((item) => (typeof item === "string" ? item : JSON.stringify(item) ?? ""))
+      .join("\n");
+  } else if (typeof result === "object") {
+    const obj = result as Record<string, unknown>;
+    if (typeof obj.summary === "string" && obj.summary) text = obj.summary;
+    else if (typeof obj.preview === "string" && obj.preview) text = obj.preview;
+    else {
+      const list = obj.facts ?? obj.keyPoints;
+      if (Array.isArray(list) && list.length > 0) {
+        text = list
+          .map((item) => {
+            if (typeof item === "string") return `- ${item}`;
+            if (item && typeof item === "object" && typeof (item as Record<string, unknown>).fact === "string")
+              return `- ${String((item as Record<string, unknown>).fact)}`;
+            return `- ${JSON.stringify(item) ?? ""}`;
+          })
+          .join("\n");
+      } else {
+        try {
+          text = JSON.stringify(obj, null, 2);
+        } catch {
+          text = String(obj);
+        }
+      }
+    }
+  } else {
+    text = String(result);
+  }
+  return text.length > REPORT_TEXT_CAP
+    ? `${text.slice(0, REPORT_TEXT_CAP)}\n… (truncated — Raw JSON below holds more)`
+    : text;
+};
+
+const formatConfidence = (c: number | null | undefined): string =>
+  c == null || Number.isNaN(c) ? "—" : `${Math.round(c * 100)}%`;
 
 // Run 29: labels for a plan's compact result summary (backend-owned
 // kind, panel only renders it).
@@ -75,6 +126,11 @@ export function IntelligencePanel({
   const [planGoal, setPlanGoal] = useState("");
   const [startingPlan, setStartingPlan] = useState(false);
   const [decidingPlanId, setDecidingPlanId] = useState<string | null>(null);
+  // Run 30: full-report viewer — one fetched report per plan, cached by id
+  // (a finished plan's report never changes), open for one plan at a time.
+  const [openReportPlanId, setOpenReportPlanId] = useState<string | null>(null);
+  const [planReports, setPlanReports] = useState<Record<string, GoalPlanReport | null>>({});
+  const [loadingReportPlanId, setLoadingReportPlanId] = useState<string | null>(null);
 
   // The hook also loads plans on (re)connect and on goal_plan_finished —
   // this covers opening the Intelligence tab after plans already exist.
@@ -185,6 +241,33 @@ export function IntelligencePanel({
       onToast("error", e instanceof Error ? e.message : String(e));
     } finally {
       setDecidingPlanId(null);
+    }
+  };
+
+  // Run 30: open/close a plan's full report. A running plan has no report
+  // yet, so the button is only rendered for finished plans. The fetch runs
+  // once per plan — the cached report stays valid because a finished plan's
+  // report never changes (deciding only changes its status/moves).
+  const handleToggleReport = async (planId: string) => {
+    if (openReportPlanId === planId) {
+      setOpenReportPlanId(null);
+      return;
+    }
+    if (planId in planReports) {
+      setOpenReportPlanId(planId);
+      return;
+    }
+    if (loadingReportPlanId) return;
+    setLoadingReportPlanId(planId);
+    try {
+      const res = await api.getGoalPlan(planId);
+      if (!res.ok) throw new Error(res.error || "Could not load plan report");
+      setPlanReports((prev) => ({ ...prev, [planId]: res.report ?? null }));
+      setOpenReportPlanId(planId);
+    } catch (e) {
+      onToast("error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoadingReportPlanId(null);
     }
   };
 
@@ -559,11 +642,14 @@ export function IntelligencePanel({
           </div>
 
           {/* Goal Plans (Run 26 start, Run 27 approval gate, Run 28 panel,
-              Run 29 result summary) — multi-step plans. An organise plan
-              stops at awaiting_approval with its file moves listed here;
-              Approve applies them through the registry (never overwrites),
-              Decline moves nothing. Finished research/write/download plans
-              show their result summary instead of just a status. */}
+              Run 29 result summary, Run 30 full-report viewer) — multi-step
+              plans. An organise plan stops at awaiting_approval with its
+              file moves listed here; Approve applies them through the
+              registry (never overwrites), Decline moves nothing. Finished
+              research/write/download plans show their result summary
+              instead of just a status, and "View full report" opens the
+              whole planner report (steps, replans, confidences, full step
+              results) for any finished plan. */}
           <div style={{ marginTop: 18, paddingTop: 14, borderTop: "1px solid var(--border-subtle)" }}>
             <div className="panel-header" style={{ marginBottom: 10 }}>
               <div className="panel-title">
@@ -613,6 +699,12 @@ export function IntelligencePanel({
                   const applied = plan.appliedMoves || [];
                   const skipped = plan.skippedMoves || [];
                   const deciding = decidingPlanId === plan.id;
+                  // Run 30: the full report for this plan, when open.
+                  // `undefined` = not fetched yet (button only shows for
+                  // finished plans, so a fetch happens on first open);
+                  // `null` = fetched, but the backend stored no report.
+                  const reportOpen = openReportPlanId === plan.id;
+                  const report = reportOpen ? planReports[plan.id] : undefined;
                   return (
                     <div key={plan.id} className="list-card">
                       <div style={{ flex: 1 }}>
@@ -681,6 +773,134 @@ export function IntelligencePanel({
                         {plan.status === "declined" && (
                           <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 6 }}>
                             Declined — no files were moved.
+                          </div>
+                        )}
+                        {/* Run 30: full-report viewer — the whole planner
+                            report (steps, replans, confidences, full step
+                            results), fetched once per plan. A running plan
+                            has no report yet, so the button hides until it
+                            finishes. The 600-char summary above stays the
+                            quick view; this is the complete one. */}
+                        {plan.status !== "running" && (
+                          <button
+                            type="button"
+                            className="btn btn-ghost"
+                            style={{ padding: "4px 8px", fontSize: 11, marginTop: 8 }}
+                            disabled={loadingReportPlanId === plan.id}
+                            onClick={() => void handleToggleReport(plan.id)}
+                          >
+                            {loadingReportPlanId === plan.id
+                              ? "Loading report…"
+                              : reportOpen
+                                ? "Hide full report"
+                                : "View full report"}
+                          </button>
+                        )}
+                        {reportOpen && (
+                          <div style={{ marginTop: 10, paddingTop: 10, borderTop: "1px solid var(--border-subtle)" }}>
+                            {report === null && (
+                              <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                                No report stored for this plan.
+                              </div>
+                            )}
+                            {report && (
+                              <>
+                                <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                                  {report.decomposition?.source
+                                    ? `Decomposed via ${report.decomposition.source}`
+                                    : "Steps supplied by caller"}
+                                  {report.decomposition?.confidence != null &&
+                                    ` · confidence ${formatConfidence(report.decomposition.confidence)}`}
+                                  {` · min ${formatConfidence(report.minConfidence)} · mean ${formatConfidence(report.meanConfidence)}`}
+                                  {report.latencyMs != null && ` · ${Math.round(report.latencyMs)}ms`}
+                                </div>
+                                {report.lowConfidenceSteps && report.lowConfidenceSteps.length > 0 && (
+                                  <div style={{ fontSize: 12, color: "#fbbf24", marginTop: 4 }}>
+                                    Low-confidence steps: {report.lowConfidenceSteps.join(", ")}
+                                  </div>
+                                )}
+                                {(report.steps || []).map((step) => {
+                                  const text = renderStepResultText(step.result);
+                                  return (
+                                    <div key={step.name} style={{ marginTop: 8 }}>
+                                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                                        <span className="pill-badge" style={{ fontSize: 10 }}>
+                                          {step.status.toUpperCase()}
+                                        </span>
+                                        <strong style={{ fontSize: 12 }}>{step.name}</strong>
+                                        {step.provider && (
+                                          <span style={{ fontSize: 11, color: "var(--text-muted)" }}>{step.provider}</span>
+                                        )}
+                                        <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                          conf {formatConfidence(step.confidence)}
+                                          {step.attempts != null && step.attempts > 1 && ` · ${step.attempts} attempts`}
+                                          {step.latencyMs != null && ` · ${Math.round(step.latencyMs)}ms`}
+                                          {step.usedAlternative && ` · via ${step.usedAlternative}`}
+                                        </span>
+                                      </div>
+                                      {step.error && (
+                                        <div style={{ fontSize: 12, color: "#f87171", marginTop: 2 }}>{step.error}</div>
+                                      )}
+                                      {text && (
+                                        <div
+                                          style={{
+                                            fontSize: 12,
+                                            color: "var(--text-secondary)",
+                                            whiteSpace: "pre-wrap",
+                                            wordBreak: "break-word",
+                                            maxHeight: 300,
+                                            overflowY: "auto",
+                                            marginTop: 4,
+                                          }}
+                                        >
+                                          {text}
+                                        </div>
+                                      )}
+                                      {step.result != null && (
+                                        <details style={{ marginTop: 4 }}>
+                                          <summary style={{ fontSize: 11, color: "var(--text-muted)", cursor: "pointer" }}>
+                                            Raw step result (JSON)
+                                          </summary>
+                                          <pre
+                                            style={{
+                                              fontSize: 11,
+                                              fontFamily: "var(--font-mono)",
+                                              whiteSpace: "pre-wrap",
+                                              wordBreak: "break-word",
+                                              maxHeight: 240,
+                                              overflowY: "auto",
+                                              marginTop: 4,
+                                            }}
+                                          >
+                                            {(() => {
+                                              try {
+                                                return JSON.stringify(step.result, null, 2)?.slice(0, 8000) ?? "";
+                                              } catch {
+                                                return String(step.result);
+                                              }
+                                            })()}
+                                          </pre>
+                                        </details>
+                                      )}
+                                    </div>
+                                  );
+                                })}
+                                {(report.replans || []).length > 0 && (
+                                  <div style={{ marginTop: 8 }}>
+                                    <div style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 3 }}>
+                                      Re-plans ({report.replans?.length}):
+                                    </div>
+                                    {(report.replans || []).map((r, i) => (
+                                      <div key={i} style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                                        {r.action} — {r.step}
+                                        {r.attempt != null && ` (attempt ${r.attempt})`}
+                                        {r.error ? `: ${r.error}` : ""}
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
+                              </>
+                            )}
                           </div>
                         )}
                       </div>

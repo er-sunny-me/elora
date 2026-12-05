@@ -226,6 +226,39 @@ export interface GoalPlanResultSummary {
   detail?: string;
 }
 
+// Run 30: the full planner report behind one goal plan — fetched per plan
+// via GET /api/intelligence/plan_goal?id=... (the list endpoint strips it,
+// Run 28). Step `result` is whatever the step handler returned (a dict with
+// `summary`/`facts`/`path`/..., or a plain value); the panel renders it
+// readably and never assumes a shape.
+export interface GoalPlanStepRecord {
+  name: string;
+  status: string;
+  attempts?: number;
+  provider?: string | null;
+  confidence?: number | null;
+  escalateBelow?: number | null;
+  latencyMs?: number;
+  error?: string | null;
+  usedAlternative?: string | null;
+  result?: unknown;
+}
+
+export interface GoalPlanReport {
+  ok?: boolean;
+  status?: string;
+  plan?: string;
+  steps?: GoalPlanStepRecord[];
+  results?: Record<string, unknown>;
+  replans?: { step?: string; action?: string; attempt?: number; error?: string }[];
+  minConfidence?: number | null;
+  meanConfidence?: number | null;
+  lowConfidenceSteps?: string[];
+  latencyMs?: number;
+  error?: string | null;
+  decomposition?: { source?: string; confidence?: number | null };
+}
+
 export interface GoalPlan {
   id: string;
   goal: string;

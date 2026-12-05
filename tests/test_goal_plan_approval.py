@@ -513,5 +513,99 @@ class TestPlanResultSummaryHelper(unittest.TestCase):
         self.assertEqual(fmt(None), "")
 
 
+class TestGetGoalPlanFullReport(_GoalPlanBackendHarness):
+    """Run 30: `get_goal_plan` is the full-report viewer's source — the
+    single-plan GET carries the whole planner report (steps, replans,
+    confidences, full step results), while the list strips it. The panel
+    fetches this per plan; these tests pin the contract it renders."""
+
+    def _run_plan(self, goal):
+        started = self.backend.start_goal_plan(goal)
+        self.assertTrue(started["ok"], started)
+        return self._wait_for(started["planId"])
+
+    def _report_for(self, goal):
+        record = self._run_plan(goal)
+        res = self.backend.get_goal_plan(record["id"])
+        self.assertTrue(res["ok"], res)
+        self.assertIsInstance(res.get("report"), dict)
+        return record, res["report"]
+
+    def test_research_plan_report_has_steps_confidences_and_full_results(self):
+        record, report = self._report_for("research quantum computing")
+        self.assertEqual(record["status"], "completed")
+        self.assertEqual(report["status"], "completed")
+        self.assertEqual(report["plan"], "research quantum computing")
+        # Decomposition — the header line the viewer shows.
+        self.assertEqual(report["decomposition"]["source"], "template")
+        self.assertEqual(report["decomposition"]["confidence"], 0.85)
+        # Every template step ran ok, with a stated confidence and provider.
+        self.assertEqual(
+            [s["name"] for s in report["steps"]],
+            ["gather_sources", "extract_facts", "write_summary"],
+        )
+        for step in report["steps"]:
+            self.assertEqual(step["status"], "ok")
+            self.assertIsInstance(step["confidence"], float)
+            self.assertGreaterEqual(step["confidence"], 0)
+            self.assertLessEqual(step["confidence"], 1)
+            self.assertTrue(step["provider"])
+        # Confidence summary + no replans on a clean run.
+        self.assertIsInstance(report["minConfidence"], float)
+        self.assertIsInstance(report["meanConfidence"], float)
+        self.assertEqual(report["lowConfidenceSteps"], [])
+        self.assertEqual(report["replans"], [])
+        # Full step results — the whole point of the viewer: the summary
+        # step's complete text (not the list's 600-char cap) and the facts
+        # from both canned sources.
+        summary = report["results"]["write_summary"]
+        self.assertIn("Quantum computing uses qubits", summary["summary"])
+        self.assertIn("Superposition lets a qubit be 0 and 1 at once", summary["summary"])
+        self.assertEqual(summary["factCount"], 2)
+        self.assertEqual(report["results"]["extract_facts"]["factCount"], 2)
+        # The list still strips the report — the single GET is the only
+        # place the panel can get it.
+        listed = self.backend.list_goal_plans()["plans"]
+        self.assertEqual(len(listed), 1)
+        self.assertNotIn("report", listed[0])
+
+    def test_organise_plan_report_has_dry_run_steps(self):
+        record = self._organise_plan()
+        report = self.backend.get_goal_plan(record["id"]).get("report")
+        self.assertIsInstance(report, dict)
+        self.assertEqual(
+            [s["name"] for s in report["steps"]],
+            ["scan_target", "group_items", "apply_changes", "verify_result"],
+        )
+        apply_step = [s for s in report["steps"] if s["name"] == "apply_changes"][0]
+        self.assertEqual(apply_step["status"], "ok")
+        self.assertEqual(len(report["results"]["apply_changes"]["plannedMoves"]), 4)
+        self.assertFalse(report["results"]["apply_changes"]["applied"])
+
+    def test_write_plan_report_has_full_draft_not_just_preview(self):
+        record, report = self._report_for("write a guide to quantum computing")
+        self.assertEqual(record["status"], "completed")
+        draft = report["results"]["draft_content"]
+        self.assertIn("# guide to quantum computing", draft["content"])
+        self.assertEqual(draft["confidence"], 0.5)
+        # The 0.5-confidence draft is flagged low-confidence in the report.
+        self.assertIn("draft_content", report["lowConfidenceSteps"])
+        verify = report["results"]["verify_file"]
+        self.assertTrue(verify["verified"])
+        self.assertTrue(verify["preview"].startswith("# guide to quantum computing"))
+
+    def test_failed_plan_report_has_empty_steps_and_error(self):
+        record, report = self._report_for("flibberty gibbet zzz")
+        self.assertEqual(record["status"], "failed")
+        self.assertEqual(report["status"], "failed")
+        self.assertEqual(report["steps"], [])
+        self.assertTrue(report["error"])
+
+    def test_unknown_plan_id_has_no_report(self):
+        res = self.backend.get_goal_plan("gp_nope")
+        self.assertFalse(res["ok"])
+        self.assertIn("unknown goal plan id", res["error"])
+
+
 if __name__ == "__main__":
     unittest.main()

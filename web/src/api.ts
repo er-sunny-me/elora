@@ -152,6 +152,12 @@ export const api = {
   exportIntelligenceData: () => requestJson<Record<string, unknown>>("/api/intelligence/export"),
   listGoalPlans: () =>
     requestJson<{ ok: boolean; plans: import("./types").GoalPlan[] }>("/api/intelligence/plan_goals"),
+  // Run 30: one plan's full record, WITH the planner report (the list
+  // endpoint strips it). The panel's full-report viewer fetches this.
+  getGoalPlan: (id: string) =>
+    requestJson<{ ok: boolean; report?: import("./types").GoalPlanReport; error?: string }>(
+      `/api/intelligence/plan_goal?id=${encodeURIComponent(id)}`,
+    ),
   startGoalPlan: (goal: string) =>
     requestJson<{ ok: boolean; planId?: string; status?: string; error?: string }>("/api/intelligence/plan_goal", {
       method: "POST",
