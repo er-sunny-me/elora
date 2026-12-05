@@ -580,30 +580,46 @@ class MemoryVectorStore:
         existed, created (``created_at``). This is the same last-touch
         definition recall uses, so a fact the agent actually uses is never
         pruned just for being old: use it or lose it applies to deletion
-        too. Importance below ``keep_importance`` is still required;
-        important ones are kept forever.
+        too. Importance is judged on the *effective* (decayed) value, not
+        the stored peak — the same ``_effective_importance`` recall ranks
+        by — so a fact whose ranking weight has decayed below
+        ``keep_importance`` no longer earns its forever-keep, even if it
+        was once importance 5. Prune and recall finally agree on what
+        "important" means.
         ``dry_run=True`` reports what would be deleted without deleting.
         Returns {"deleted": n, "kept": m, "dryRun": bool}.
         """
-        cutoff = int(time.time() * 1000) - int(max_age_days) * 86400000
+        now_ms = int(time.time() * 1000)
+        cutoff = now_ms - int(max_age_days) * 86400000
         # Last touch, same COALESCE as recall: rows written before the
         # column existed carry NULL and fall back to their last save.
         touch = "COALESCE(last_accessed_at, updated_at, created_at)"
         with self._lock, self._connect() as conn:
             stale = conn.execute(
-                f"SELECT id FROM memories WHERE {touch} < ? AND importance < ?",
-                (cutoff, int(keep_importance)),
+                f"SELECT id, importance, {touch} AS touch "
+                f"FROM memories WHERE {touch} < ?",
+                (cutoff,),
             ).fetchall()
             total = conn.execute("SELECT COUNT(*) AS n FROM memories").fetchone()["n"]
-            if stale and not dry_run:
+            # Effective importance, not the stored peak: a stale fact is
+            # kept only while its decayed weight is still at the bar.
+            # Evaluated in Python on purpose — the exact same function
+            # recall uses, so the two can never drift apart.
+            to_delete = [
+                r["id"] for r in stale
+                if _effective_importance(r["importance"], r["touch"], now_ms)
+                < int(keep_importance)
+            ]
+            if to_delete and not dry_run:
                 conn.execute(
-                    f"DELETE FROM memories WHERE {touch} < ? AND importance < ?",
-                    (cutoff, int(keep_importance)),
+                    f"DELETE FROM memories WHERE id IN "
+                    f"({','.join('?' * len(to_delete))})",
+                    tuple(to_delete),
                 )
             return {
-                "deleted": len(stale) if not dry_run else 0,
-                "wouldDelete": len(stale),
-                "kept": int(total) - len(stale),
+                "deleted": len(to_delete) if not dry_run else 0,
+                "wouldDelete": len(to_delete),
+                "kept": int(total) - len(to_delete),
                 "dryRun": bool(dry_run),
             }
 

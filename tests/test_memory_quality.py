@@ -96,7 +96,11 @@ class TestMemoryQuality(unittest.TestCase):
         self.assertEqual(hits[0]["id"], new["id"])
         self.assertEqual(hits[1]["id"], old["id"])
 
-    def test_prune_removes_only_stale_low_importance(self):
+    def test_prune_removes_stale_memories_below_effective_bar(self):
+        # Run 21: the keep-gate is the EFFECTIVE importance now, not the
+        # stored peak. A 200-day-untouched importance-5 fact has decayed
+        # to ~2.85 — below the keep bar of 4 — so prune deletes it along
+        # with the stale low-importance one. Only the fresh row survives.
         stale_low = self.store.save_memory("purana sasta note ek", category="fact", importance=2, use_api_embedding=False)
         stale_high = self.store.save_memory("purana important note do", category="fact", importance=5, use_api_embedding=False)
         fresh_low = self.store.save_memory("naya sasta note teen", category="fact", importance=1, use_api_embedding=False)
@@ -104,18 +108,82 @@ class TestMemoryQuality(unittest.TestCase):
         _backdate(self.db_path, stale_high["id"], 200)
 
         dry = self.store.prune_memories(max_age_days=180, keep_importance=4, dry_run=True)
-        self.assertEqual(dry["wouldDelete"], 1)
+        self.assertEqual(dry["wouldDelete"], 2)
         self.assertEqual(dry["deleted"], 0)
         self.assertEqual(self._count(), 3)
 
         res = self.store.prune_memories(max_age_days=180, keep_importance=4)
+        self.assertEqual(res["deleted"], 2)
+        self.assertEqual(res["kept"], 1)
+        self.assertEqual(self._count(), 1)
+        remaining = self.store.list_recent_memories(limit=10)
+        remaining_ids = {m["id"] for m in remaining}
+        self.assertNotIn(stale_high["id"], remaining_ids)
+        self.assertIn(fresh_low["id"], remaining_ids)
+
+    def test_prune_keeps_stale_memory_while_effective_importance_above_bar(self):
+        # The keep-gate still saves a stale fact while its decayed weight
+        # is at the bar: with max_age_days=30, a 40-day-untouched
+        # importance-5 fact sits at ~4.43 (>= 4) and survives, while a
+        # 40-day-untouched importance-3 fact sits at ~2.71 and is deleted.
+        stale_high = self.store.save_memory("purana important note ek", category="fact", importance=5, use_api_embedding=False)
+        stale_mid = self.store.save_memory("purana beech note do", category="fact", importance=3, use_api_embedding=False)
+        fresh_low = self.store.save_memory("naya sasta note teen", category="fact", importance=1, use_api_embedding=False)
+        _backdate(self.db_path, stale_high["id"], 40)
+        _backdate(self.db_path, stale_mid["id"], 40)
+
+        res = self.store.prune_memories(max_age_days=30, keep_importance=4)
         self.assertEqual(res["deleted"], 1)
         self.assertEqual(res["kept"], 2)
         self.assertEqual(self._count(), 2)
         remaining = self.store.list_recent_memories(limit=10)
         remaining_ids = {m["id"] for m in remaining}
         self.assertIn(stale_high["id"], remaining_ids)
+        self.assertNotIn(stale_mid["id"], remaining_ids)
         self.assertIn(fresh_low["id"], remaining_ids)
+
+    def test_prune_keep_bar_follows_decay_not_stored_peak(self):
+        # Same stored importance, different decay: with keep_importance=3
+        # and max_age_days=30, a 100-day-untouched importance-5 fact is
+        # still ~3.72 and kept, while a 200-day-untouched one is ~2.85
+        # and deleted. The bar is the current weight, not the peak.
+        kept = self.store.save_memory("sau din purana delhi metro card recharge note", category="fact", importance=5, use_api_embedding=False)
+        dropped = self.store.save_memory("do sau din purana monsoon harvest festival note", category="fact", importance=5, use_api_embedding=False)
+        self.assertNotEqual(kept["id"], dropped["id"])
+        _backdate(self.db_path, kept["id"], 100)
+        _backdate(self.db_path, dropped["id"], 200)
+
+        res = self.store.prune_memories(max_age_days=30, keep_importance=3)
+        self.assertEqual(res["deleted"], 1)
+        self.assertEqual(self._count(), 1)
+        self.assertEqual(_row(self.db_path, kept["id"])["id"], kept["id"])
+
+    def test_prune_effective_gate_with_null_touch_clock(self):
+        # Rows written before last_accessed_at existed: the effective
+        # gate still applies, with the touch falling back to updated_at.
+        stale_high = _insert_raw(self.db_path, "bina touch clock purana important note", importance=5)
+        recent_high = _insert_raw(self.db_path, "bina touch clock halka purana important note", importance=5)
+        self.assertIsNone(_row(self.db_path, stale_high)["last_accessed_at"])
+        now = int(time.time() * 1000)
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("UPDATE memories SET created_at=?, updated_at=? WHERE id=?", (now - 200 * 86400000, now - 200 * 86400000, stale_high))
+            conn.execute("UPDATE memories SET created_at=?, updated_at=? WHERE id=?", (now - 40 * 86400000, now - 40 * 86400000, recent_high))
+        res = self.store.prune_memories(max_age_days=30, keep_importance=4)
+        self.assertEqual(res["deleted"], 1)
+        self.assertEqual(self._count(), 1)
+        self.assertEqual(_row(self.db_path, recent_high)["id"], recent_high)
+
+    def test_prune_dry_run_reports_effective_gate(self):
+        # Dry run counts only the stale rows whose effective importance
+        # is below the bar — the still-heavy stale one is not counted.
+        kept = self.store.save_memory("chalis din purana important note", category="fact", importance=5, use_api_embedding=False)
+        dropped = self.store.save_memory("chalis din purana sasta note", category="fact", importance=2, use_api_embedding=False)
+        _backdate(self.db_path, kept["id"], 40)
+        _backdate(self.db_path, dropped["id"], 40)
+        dry = self.store.prune_memories(max_age_days=30, keep_importance=4, dry_run=True)
+        self.assertEqual(dry["wouldDelete"], 1)
+        self.assertEqual(dry["deleted"], 0)
+        self.assertEqual(self._count(), 2)
 
     def test_merge_duplicate_memories_collapses_existing_copies(self):
         _insert_raw(self.db_path, "duplicate fact about delhi metro timings", "fact", 3)
