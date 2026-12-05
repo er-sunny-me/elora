@@ -21,7 +21,7 @@ import pyautogui
 import pyperclip
 from PIL import Image
 import agent_caller
-from approval import ApprovalDialog, needs_approval
+from approval import ApprovalAudit, ApprovalDialog, needs_approval
 import research_helper
 from browser_provider import BrowserProvider
 from desktop_provider import DesktopProvider
@@ -715,6 +715,7 @@ class PcController:
         vault_manager: Any = None,
         approval_level=None,
         on_progress=None,
+        audit_log_path=None,
     ):
         self.should_send_screenshots = should_send_screenshots
         self.send_video_frame = send_video_frame
@@ -726,6 +727,7 @@ class PcController:
         self.approval_level = approval_level
         self.on_progress = on_progress or (lambda text: None)
         self.approval = ApprovalDialog()
+        self.audit = ApprovalAudit(path=audit_log_path)
         self._last_elements: Dict[str, Dict[str, Any]] = {}
         self._observed_hwnd = None
         self.desktop = DesktopProvider()
@@ -1021,12 +1023,16 @@ class PcController:
     def execute(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
         try:
             level = self.approval_level() if self.approval_level else ("balanced" if self.confirm_sensitive() else None)
-            if level and needs_approval(level, name, args):
-                decision = self.approval.ask(name, args, self.on_progress)
-                if decision != "approved":
-                    return {"ok": False, "declined": True, "approval": decision,
-                            "error": f"Approval {decision.replace('_', ' ')}. Action did not run."}
-                self.on_progress(f"Approved. Running {name}...")
+            if level:
+                if needs_approval(level, name, args):
+                    decision = self.approval.ask(name, args, self.on_progress)
+                    self.audit.record(level, name, args, decision)
+                    if decision != "approved":
+                        return {"ok": False, "declined": True, "approval": decision,
+                                "error": f"Approval {decision.replace('_', ' ')}. Action did not run."}
+                    self.on_progress(f"Approved. Running {name}...")
+                else:
+                    self.audit.record(level, name, args, "auto_allowed")
             if name == "get_screen_state":
                 return self.get_screen_state(
                     include_screenshot=bool(args.get("includeScreenshot", True)),

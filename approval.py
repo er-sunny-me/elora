@@ -1,4 +1,5 @@
 import ctypes
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -18,13 +19,50 @@ ROUTINE = set("""move_mouse scroll_screen focus_window control_volume media_cont
 save_memory set_user_profile toggle_reminder record_recommendation_outcome""".split())
 FULL_AUTO_ALLOWED = set("""browser_click browser_fill browser_press browser_tabs browser_switch_profile
 browser_close click_coordinates click_element click_screen_text drag_mouse type_text press_hotkey
-open_app call_pc_agent resume_project_session manage_goal correct_user_model set_clipboard
-delete_reminder""".split())
+open_app call_pc_agent resume_project_session manage_goal correct_user_model set_clipboard""".split())
+
+# Destructive actions: ALWAYS need explicit user approval at every level
+# except full_access (where the user explicitly chose no popups at all).
+# This also covers deletes hidden inside multi-action tools — e.g.
+# manage_goal/correct_user_model with action="delete" used to be
+# auto-allowed in full_auto just because the tool name was listed above.
+DESTRUCTIVE_TOOLS = frozenset({"delete_memory", "delete_reminder", "delete_cron_job"})
+DESTRUCTIVE_SUBACTIONS = {
+    "manage_goal": frozenset({"delete"}),
+    "correct_user_model": frozenset({"delete"}),
+}
+
+
+def is_destructive(name, args):
+    """True when this call permanently deletes user data."""
+    if name in DESTRUCTIVE_TOOLS:
+        return True
+    sub = DESTRUCTIVE_SUBACTIONS.get(name)
+    if sub:
+        action = str((args or {}).get("action", "") or "").strip().lower()
+        return action in sub
+    return False
+
+
+SENSITIVE_ARG_KEYS = ("password", "token", "apiKey")
+CONTENT_ARG_KEYS = ("text", "value", "content")
+
+
+def sanitize_args(name, args):
+    """Copy of args safe to show in a dialog preview or write to the audit
+    log: secret keys removed, and free-text payloads dropped for
+    fill/write tools (their content is never needed to review a decision)."""
+    details = {k: v for k, v in (args or {}).items() if k not in SENSITIVE_ARG_KEYS}
+    if name in ("browser_fill", "type_text", "set_clipboard", "write_file"):
+        details = {k: v for k, v in details.items() if k not in CONTENT_ARG_KEYS}
+    return details
 
 
 def needs_approval(level, name, args):
     if level == "full_access":
         return False
+    if is_destructive(name, args):
+        return True
     if name in READ_ONLY or (name == "browser_tabs" and args.get("action", "list") == "list"):
         return False
     if level == "ask" or level not in VALID_LEVELS:
@@ -56,9 +94,7 @@ class ApprovalDialog:
                 signal.set()
 
     def ask(self, name, args, notify, timeout=60):
-        details = {k: v for k, v in args.items() if k not in ("password", "token", "apiKey")}
-        if name in ("browser_fill", "type_text", "set_clipboard", "write_file"):
-            details = {k: v for k, v in details.items() if k not in ("text", "value", "content")}
+        details = sanitize_args(name, args)
         preview = str(args.get("command", "")) if name == "run_powershell" else json.dumps(details, ensure_ascii=False)
         if len(preview) > 3000 or "\0" in preview:
             return "preview_unavailable"
@@ -87,6 +123,68 @@ class ApprovalDialog:
         finally:
             with self._lock:
                 self._pending.discard(signal)
+
+
+class ApprovalAudit:
+    """Append-only JSONL audit of every approval decision: auto-allowed,
+    approved, declined, expired, cancelled, dialog_unavailable,
+    preview_unavailable. One file per day in the workspace logs folder
+    (06_Logs_And_Cron/approval_YYYY-MM-DD.jsonl), mirroring the
+    cron-history convention; falls back to ~/.rose_pc when the workspace
+    cannot be resolved. Never raises: a broken audit must never block
+    the action it records."""
+
+    def __init__(self, path=None, root=None):
+        self._explicit_path = str(path) if path else None
+        self._root = root
+        self._lock = threading.Lock()
+
+    def _resolve_path(self):
+        if self._explicit_path:
+            return self._explicit_path
+        try:
+            import workspace_manager as wm
+            logs_dir = wm.get_workspace_paths(self._root)["logs_dir"]
+        except Exception:
+            logs_dir = os.path.join(os.path.expanduser("~"), ".rose_pc")
+        day = datetime.now().strftime("%Y-%m-%d")
+        return os.path.join(logs_dir, f"approval_{day}.jsonl")
+
+    def record(self, level, name, args, decision, reason=None):
+        """Append one audit line. Returns the file path, or None if the
+        audit could not be written (never raises)."""
+        try:
+            summary = sanitize_args(name, args)
+            try:
+                args_json = json.dumps(summary, ensure_ascii=False, default=str)
+            except Exception:
+                args_json = "{}"
+            if len(args_json) > 2000:
+                args_value = {"_truncated": args_json[:2000]}
+            else:
+                args_value = summary
+            entry = {
+                "ts": datetime.now().isoformat(timespec="seconds"),
+                "level": level,
+                "tool": name,
+                "decision": decision,
+                "args": args_value,
+            }
+            action = str((args or {}).get("action", "") or "").strip()
+            if action:
+                entry["action"] = action
+            if reason:
+                entry["reason"] = str(reason)[:500]
+            path = self._resolve_path()
+            with self._lock:
+                parent = os.path.dirname(path)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                with open(path, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            return path
+        except Exception:
+            return None
 
 
 if __name__ == "__main__":
