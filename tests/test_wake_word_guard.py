@@ -74,8 +74,11 @@ def feed_chunks(det, n):
 
 
 def warm_up(det):
-    # 16 chunks of feature warmup before any frame is scored.
-    feed_chunks(det, 16)
+    # Since Run 7 the detector primes its buffers with silence at load, so
+    # it scores from the first chunk — there is no 16-chunk warmup to feed
+    # through anymore. Priming runs only mel/embedding (no wake scoring),
+    # so the scripted wake scores stay untouched for the test.
+    det._prime_with_silence()
 
 
 class TestRampGuard(unittest.TestCase):
@@ -154,9 +157,10 @@ class TestRampGuard(unittest.TestCase):
         feed_chunks(det, 1)                      # 0.3 ramp
         self.assertIsNotNone(feed_chunks(det, 1))  # 0.9 triggers
         self.assertEqual(det.stats["triggers"], 1)
-        # Trigger resets buffers -> 16 warmup chunks again, then a second
-        # genuine-looking phrase confirms but cooldown blocks the trigger.
-        warm_up(det)
+        # Since Run 7 the trigger no longer wipes the buffers (the cooldown
+        # already blocks a re-trigger from the phrase tail), so the second
+        # genuine-looking phrase scores immediately — no warmup to feed —
+        # but the cooldown still blocks the trigger.
         feed_chunks(det, 1)                      # 0.3 ramp
         self.assertIsNone(feed_chunks(det, 1))   # 0.9 confirms, cooldown blocks
         self.assertEqual(det.stats["triggers"], 1)

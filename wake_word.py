@@ -97,10 +97,54 @@ class WakeWordDetector:
                     self._wake_sessions[label] = (sess, in_name)
 
             self._loaded = bool(self._wake_sessions)
+            if self._loaded:
+                # Prime the feature pipeline with silence embeddings so the
+                # first real chunk scores immediately — no 16-chunk (~1.3s)
+                # blind window at startup. This mirrors reference
+                # openWakeWord, whose preprocessor fills its feature buffer
+                # with blank-data embeddings at construction and scores from
+                # the first frame (only zeroing the first few predictions).
+                self._prime_with_silence()
             return self._loaded
         except Exception as e:
             self._load_error = str(e)
             return False
+
+    def _advance_pipeline(self, chunk: np.ndarray) -> None:
+        """Run one 80ms chunk through mel + embedding stages, shifting the
+        rolling buffers. No wake-model scoring happens here."""
+        mel_in = np.concatenate((self._pcm_context, chunk))[None, :]
+        self._pcm_context = mel_in[0, -CONTEXT_SAMPLES:].copy()
+
+        mel_in_name = self._mel_sess.get_inputs()[0].name
+        mel_out = self._mel_sess.run(None, {mel_in_name: mel_in})[0]
+        new_mel = np.squeeze(mel_out).reshape(-1, MEL_BINS)[:MEL_NEW_FRAMES]
+        new_mel = (new_mel / 10.0) + 2.0
+
+        self._mel_buffer[:-MEL_NEW_FRAMES] = self._mel_buffer[MEL_NEW_FRAMES:]
+        self._mel_buffer[-MEL_NEW_FRAMES:] = new_mel
+
+        emb_in_name = self._emb_sess.get_inputs()[0].name
+        emb_out = self._emb_sess.run(
+            None, {emb_in_name: self._mel_buffer[None, :, :, None]}
+        )[0]
+        new_emb = np.squeeze(emb_out).reshape(EMB_DIM)
+
+        self._feat_buffer[:-1] = self._feat_buffer[1:]
+        self._feat_buffer[-1] = new_emb
+
+    def _prime_with_silence(self) -> None:
+        """Fill mel/feature buffers with silence embeddings and mark the
+        warmup complete, so scoring starts on the very first real chunk.
+        A window of silence embeddings + real speech is exactly what the
+        model sees mid-phrase in normal streaming; the ramp guard still
+        suppresses single-frame spikes. No-op until sessions are loaded."""
+        if not self._loaded:
+            return
+        silence = np.zeros(CHUNK_SAMPLES, dtype=np.float32)
+        for _ in range(FEAT_FRAMES):
+            self._advance_pipeline(silence)
+        self._warmup = FEAT_FRAMES
 
     def reset(self) -> None:
         with self._lock:
@@ -112,6 +156,14 @@ class WakeWordDetector:
             self.last_scores = {}
             self._prev_scores = {}
             self._pending = None
+            # A reset is a fresh listen: forget the last trigger too, so a
+            # phrase spoken right after a stop/start is not swallowed by a
+            # cooldown left over from before the reset.
+            self._last_trigger_ts = 0.0
+            # Re-prime so there is no blind window after a reset either
+            # (reset is called on stop; the next listen starts scoring
+            # immediately).
+            self._prime_with_silence()
 
     def _active_labels(self) -> set:
         m = (self.mode or "both").strip().lower()
@@ -141,27 +193,11 @@ class WakeWordDetector:
                 chunk = self._pcm_queue[:CHUNK_SAMPLES].astype(np.float32)
                 self._pcm_queue = self._pcm_queue[CHUNK_SAMPLES:]
 
-                mel_in = np.concatenate((self._pcm_context, chunk))[None, :]
-                self._pcm_context = mel_in[0, -CONTEXT_SAMPLES:].copy()
-
-                mel_in_name = self._mel_sess.get_inputs()[0].name
-                mel_out = self._mel_sess.run(None, {mel_in_name: mel_in})[0]
-                new_mel = np.squeeze(mel_out).reshape(-1, MEL_BINS)[:MEL_NEW_FRAMES]
-                new_mel = (new_mel / 10.0) + 2.0
-
-                self._mel_buffer[:-MEL_NEW_FRAMES] = self._mel_buffer[MEL_NEW_FRAMES:]
-                self._mel_buffer[-MEL_NEW_FRAMES:] = new_mel
-
-                emb_in_name = self._emb_sess.get_inputs()[0].name
-                emb_out = self._emb_sess.run(
-                    None, {emb_in_name: self._mel_buffer[None, :, :, None]}
-                )[0]
-                new_emb = np.squeeze(emb_out).reshape(EMB_DIM)
-
-                self._feat_buffer[:-1] = self._feat_buffer[1:]
-                self._feat_buffer[-1] = new_emb
+                self._advance_pipeline(chunk)
 
                 if self._warmup < FEAT_FRAMES:
+                    # Safety net only: buffers are primed with silence at
+                    # load/reset, so this is normally already complete.
                     self._warmup += 1
                     continue
 
@@ -213,10 +249,12 @@ class WakeWordDetector:
                             }
                             self._prev_scores = {}
                             self._pending = None
-                            # Reset buffers so the trailing wake phrase doesn't re-trigger immediately
-                            self._pcm_queue = np.empty(0, dtype=np.int16)
-                            self._feat_buffer.fill(0.0)
-                            self._warmup = 0
+                            # Buffers are NOT wiped here: the 3s cooldown
+                            # already blocks an immediate re-trigger from the
+                            # phrase tail, and the buffers flush themselves
+                            # within 16 chunks (1.28s < cooldown). Wiping
+                            # used to re-open the 1.28s blind window after
+                            # every trigger for no benefit.
                             break
                         # Confirmed but in cooldown: drop it quietly — it was
                         # a real confirmation, not a suppressed spike.
