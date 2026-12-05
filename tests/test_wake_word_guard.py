@@ -40,14 +40,18 @@ class _FakeArraySession:
 
 
 class _FakeWakeSession:
-    """Wake-model session: returns one scripted score per scored chunk."""
+    """Wake-model session: returns one scripted score per scored chunk.
+
+    Since Run 8 the detector scores each chunk twice (main + half-chunk
+    offset alignment), so two run() calls belong to one chunk — both see
+    the same scripted score (script[idx // 2])."""
 
     def __init__(self, script):
         self._script = list(script)
         self._idx = 0
 
     def run(self, _output_names, _inputs):
-        score = self._script[self._idx] if self._idx < len(self._script) else 0.0
+        score = self._script[self._idx // 2] if self._idx // 2 < len(self._script) else 0.0
         self._idx += 1
         return [np.array([[score]], dtype=np.float32)]
 
