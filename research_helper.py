@@ -12,6 +12,18 @@ except Exception:
     TavilyClient = None
 
 
+def _safe_int(value, default):
+    """Parse an int arg that may come from LLM tool args (str/float/garbage).
+
+    Anything unparseable falls back to `default` instead of raising —
+    a bad `maxResults` must never turn a search into a crash.
+    """
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def web_search(
     query: str,
     mode: str = "auto",
@@ -27,7 +39,7 @@ def web_search(
     norm_mode = (mode or "auto").strip().lower()
     tv_key = (tavily_api_key or "").strip()
     gem_key = (gemini_api_key or "").strip()
-    max_res = max(1, min(10, int(max_results or 6)))
+    max_res = max(1, min(10, _safe_int(max_results, 6)))
 
     if norm_mode == "tavily":
         if not tv_key:
@@ -272,6 +284,7 @@ def fetch_webpage(
     target = (url or "").strip()
     if not target.startswith(("http://", "https://")):
         return {"ok": False, "error": "Valid http/https URL required"}
+    max_chars = max(1, _safe_int(max_chars, 12000))
 
     tv_key = (tavily_api_key or "").strip()
     if tv_key and TavilyClient is not None:
