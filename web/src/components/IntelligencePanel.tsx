@@ -48,6 +48,15 @@ const PLAN_STATUS_LABEL: Record<string, string> = {
 
 const planBasename = (p: string) => p.split(/[\\/]/).pop() || p;
 
+// Run 29: labels for a plan's compact result summary (backend-owned
+// kind, panel only renders it).
+const PLAN_RESULT_LABEL: Record<string, string> = {
+  research: "Research summary",
+  summary: "Summary",
+  file: "File saved",
+  download: "Download",
+};
+
 type SubView = "graph" | "temporal" | "goals" | "model" | "recs" | "quality";
 
 export function IntelligencePanel({
@@ -549,10 +558,12 @@ export function IntelligencePanel({
             )}
           </div>
 
-          {/* Goal Plans (Run 26 start, Run 27 approval gate, Run 28 panel) —
-              multi-step plans. An organise plan stops at awaiting_approval
-              with its file moves listed here; Approve applies them through
-              the registry (never overwrites), Decline moves nothing. */}
+          {/* Goal Plans (Run 26 start, Run 27 approval gate, Run 28 panel,
+              Run 29 result summary) — multi-step plans. An organise plan
+              stops at awaiting_approval with its file moves listed here;
+              Approve applies them through the registry (never overwrites),
+              Decline moves nothing. Finished research/write/download plans
+              show their result summary instead of just a status. */}
           <div style={{ marginTop: 18, paddingTop: 14, borderTop: "1px solid var(--border-subtle)" }}>
             <div className="panel-header" style={{ marginBottom: 10 }}>
               <div className="panel-title">
@@ -616,6 +627,30 @@ export function IntelligencePanel({
                         </div>
                         {plan.error && (
                           <div style={{ fontSize: 12, color: "#f87171", marginTop: 4 }}>{plan.error}</div>
+                        )}
+                        {/* Run 29: what a finished non-organise plan produced —
+                            research/summarise text, or the file/download it
+                            verified. Organise plans have no summary (their
+                            move list below is the result). */}
+                        {plan.resultSummary && (
+                          <div style={{ marginTop: 8 }}>
+                            <div style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 3 }}>
+                              {PLAN_RESULT_LABEL[plan.resultSummary.kind] || "Result"}
+                              {plan.resultSummary.detail ? ` · ${plan.resultSummary.detail}` : ""}
+                            </div>
+                            <div
+                              style={{
+                                fontSize: 12,
+                                color: "var(--text-secondary)",
+                                whiteSpace: "pre-wrap",
+                                wordBreak: "break-word",
+                                maxHeight: 160,
+                                overflowY: "auto",
+                              }}
+                            >
+                              {plan.resultSummary.text}
+                            </div>
+                          </div>
                         )}
                         {awaiting && pending.length > 0 && (
                           <div style={{ marginTop: 8 }}>

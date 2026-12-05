@@ -21,6 +21,9 @@ Covered here, all offline (temp workspace, stub search):
 - Run 28: `list_goal_plans` — the dashboard panel's source: empty list,
   newest-first summaries with the report stripped, and a decide
   reflected in the next list read.
+- Run 29: `resultSummary` — finished research/summarise/write/download
+  plans carry a compact result summary (text + detail) in the record
+  and the list; organise and failed plans carry none.
 """
 import json
 import os
@@ -382,6 +385,132 @@ class TestListGoalPlans(_GoalPlanBackendHarness):
         self.assertEqual(listed[0]["status"], "applied")
         self.assertEqual(len(listed[0]["appliedMoves"]), 4)
         self.assertEqual(listed[1]["status"], "awaiting_approval")
+
+
+class TestGoalPlanResultSummary(_GoalPlanBackendHarness):
+    """Run 29: finished non-organise plans carry a compact result summary
+    in the record (and therefore in the list) — the panel can show what
+    the plan produced instead of just its status."""
+
+    def _run_plan(self, goal):
+        started = self.backend.start_goal_plan(goal)
+        self.assertTrue(started["ok"], started)
+        return self._wait_for(started["planId"])
+
+    def test_research_plan_carries_summary_in_record_and_list(self):
+        record = self._run_plan("research quantum computing")
+        self.assertEqual(record["status"], "completed")
+        summary = record.get("resultSummary")
+        self.assertIsNotNone(summary)
+        self.assertEqual(summary["kind"], "research")
+        self.assertIn("Summary: quantum computing", summary["text"])
+        self.assertIn("Quantum computing uses qubits", summary["text"])
+        self.assertEqual(summary["detail"], "2 facts")
+        # The list carries the same summary — and still no full report.
+        listed = self.backend.list_goal_plans()["plans"]
+        self.assertEqual(len(listed), 1)
+        self.assertNotIn("report", listed[0])
+        self.assertEqual(listed[0].get("resultSummary"), summary)
+
+    def test_summarise_plan_carries_summary(self):
+        record = self._run_plan("write a summary of quantum computing")
+        self.assertEqual(record["status"], "completed")
+        summary = record.get("resultSummary")
+        self.assertIsNotNone(summary)
+        self.assertEqual(summary["kind"], "summary")
+        self.assertIn("Summary: quantum computing", summary["text"])
+        self.assertIn("Quantum computing uses qubits", summary["text"])
+        self.assertIn("key points", summary["detail"])
+        self.assertGreaterEqual(int(summary["detail"].split()[0]), 1)
+
+    def test_write_plan_carries_file_summary_and_file_exists(self):
+        record = self._run_plan("write a guide to quantum computing")
+        self.assertEqual(record["status"], "completed")
+        summary = record.get("resultSummary")
+        self.assertIsNotNone(summary)
+        self.assertEqual(summary["kind"], "file")
+        self.assertTrue(summary["text"].startswith("# guide to quantum computing"), summary["text"][:80])
+        basename, _, size = summary["detail"].partition(" · ")
+        self.assertTrue(basename.endswith(".md"), summary["detail"])
+        self.assertIn("bytes", size)
+        # The named file really is on disk under the workspace.
+        import glob
+
+        found = glob.glob(os.path.join(self.tmp.name, "**", basename), recursive=True)
+        self.assertEqual(len(found), 1)
+        self.assertGreater(os.path.getsize(found[0]), 0)
+
+    def test_download_plan_carries_download_summary(self):
+        self.engine.step_handlers.fetch_fn = lambda url: b"PDFBYTES"
+        record = self._run_plan("download https://example.com/report.pdf")
+        self.assertEqual(record["status"], "completed")
+        summary = record.get("resultSummary")
+        self.assertIsNotNone(summary)
+        self.assertEqual(summary["kind"], "download")
+        self.assertEqual(summary["text"], "report.pdf")
+        self.assertEqual(summary["detail"], "8 bytes · verified")
+
+    def test_organise_plan_has_no_result_summary(self):
+        record = self._organise_plan()
+        self.assertEqual(record["status"], "awaiting_approval")
+        self.assertNotIn("resultSummary", record)
+        listed = self.backend.list_goal_plans()["plans"]
+        self.assertEqual(len(listed), 1)
+        self.assertNotIn("resultSummary", listed[0])
+
+    def test_failed_plan_has_no_result_summary(self):
+        record = self._run_plan("flibberty gibbet zzz")
+        self.assertEqual(record["status"], "failed")
+        self.assertNotIn("resultSummary", record)
+
+
+class TestPlanResultSummaryHelper(unittest.TestCase):
+    """Run 29: `_plan_result_summary` / `_format_bytes` on their own —
+    malformed reports, truncation, and the unverified fall-throughs."""
+
+    def test_malformed_reports_yield_none(self):
+        helper = RosePcBackend._plan_result_summary
+        for bad in (None, "nope", 42, {}, {"results": None}, {"results": "x"}, {"results": {}}):
+            self.assertIsNone(helper(bad), bad)
+        # Organise-only results are not a summary (the moves are).
+        self.assertIsNone(helper({"results": {"apply_changes": {"applied": False, "plannedMoves": []}}}))
+        # A blank summary is not a summary either.
+        self.assertIsNone(helper({"results": {"write_summary": {"summary": "   ", "factCount": 0}}}))
+        # Unverified file/download steps are not summaries.
+        self.assertIsNone(helper({"results": {"verify_file": {"verified": False, "path": "/x.md"}}}))
+        self.assertIsNone(helper({"results": {"verify_download": {"verified": False, "path": "/x.pdf"}}}))
+
+    def test_research_text_is_capped_at_600_chars(self):
+        long_text = "x" * 700
+        summary = RosePcBackend._plan_result_summary(
+            {"results": {"write_summary": {"summary": long_text, "factCount": 3}}}
+        )
+        self.assertEqual(summary["kind"], "research")
+        self.assertEqual(len(summary["text"]), 600)
+        self.assertEqual(summary["detail"], "3 facts")
+
+    def test_file_summary_uses_preview_and_basename(self):
+        summary = RosePcBackend._plan_result_summary(
+            {"results": {"verify_file": {"verified": True, "path": "/notes/guide.md", "bytes": 2048, "preview": "# guide\n\nhello"}}}
+        )
+        self.assertEqual(summary["kind"], "file")
+        self.assertEqual(summary["text"], "# guide\n\nhello")
+        self.assertEqual(summary["detail"], "guide.md · 2.0 KB")
+        # No preview: the filename stands in as the text.
+        summary = RosePcBackend._plan_result_summary(
+            {"results": {"verify_file": {"verified": True, "path": "/notes/guide.md", "bytes": 10, "preview": "  "}}}
+        )
+        self.assertEqual(summary["text"], "guide.md")
+
+    def test_format_bytes(self):
+        fmt = RosePcBackend._format_bytes
+        self.assertEqual(fmt(0), "0 bytes")
+        self.assertEqual(fmt(1), "1 byte")
+        self.assertEqual(fmt(999), "999 bytes")
+        self.assertEqual(fmt(1536), "1.5 KB")
+        self.assertEqual(fmt(2_500_000), "2.4 MB")
+        self.assertEqual(fmt("garbage"), "")
+        self.assertEqual(fmt(None), "")
 
 
 if __name__ == "__main__":

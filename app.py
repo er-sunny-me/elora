@@ -383,6 +383,16 @@ class RosePcBackend:
                     with self._goal_plans_lock:
                         record["status"] = report.get("status") or "failed"
                         record["report"] = report
+                # Run 29: attach the compact result summary so the list
+                # endpoint (which strips the report) can still show what
+                # a non-organise plan produced. Organise plans get None
+                # here — their move list is the summary.
+                with self._goal_plans_lock:
+                    stored = record.get("report")
+                    if isinstance(stored, dict):
+                        summary = self._plan_result_summary(stored)
+                        if summary is not None:
+                            record["resultSummary"] = summary
             except Exception as e:
                 with self._goal_plans_lock:
                     record["status"] = "failed"
@@ -413,13 +423,102 @@ class RosePcBackend:
         Same records as :meth:`get_goal_plan`, newest first, but WITHOUT
         the full ``report`` — the report can hold research text and step
         results the panel never shows; the panel needs the status and the
-        move lists only. The full record (with report) is still available
-        per plan via :meth:`get_goal_plan`.
+        move lists only. Each finished non-organise plan also carries a
+        compact ``resultSummary`` (Run 29) derived from its report, so
+        the panel can show what the plan produced without the full text.
+        The full record (with report) is still available per plan via
+        :meth:`get_goal_plan`.
         """
         with self._goal_plans_lock:
             records = sorted(self._goal_plans.values(), key=lambda r: r["startedAt"], reverse=True)
         plans = [{k: v for k, v in record.items() if k != "report"} for record in records]
         return {"ok": True, "plans": plans}
+
+    @staticmethod
+    def _format_bytes(size: Any) -> str:
+        """Human size for a plan-summary detail line ("312 bytes", "1.2 KB")."""
+        try:
+            n = int(size)
+        except (TypeError, ValueError):
+            return ""
+        if n < 0:
+            return ""
+        if n < 1024:
+            return f"{n} byte{'s' if n != 1 else ''}"
+        if n < 1024 * 1024:
+            return f"{n / 1024:.1f} KB"
+        if n < 1024 * 1024 * 1024:
+            return f"{n / (1024 * 1024):.1f} MB"
+        return f"{n / (1024 * 1024 * 1024):.1f} GB"
+
+    @staticmethod
+    def _plan_result_summary(report: Any) -> Optional[Dict[str, Any]]:
+        """A compact result summary for a finished non-organise plan, or None.
+
+        (Run 29.) The list endpoint strips the full ``report``, so the
+        dashboard panel could only show a plan's status — a research
+        plan's summary, a write plan's file, a download's verification
+        were all invisible. This derives the one thing worth showing
+        from the report's step ``results`` (keyed by step name):
+
+        - research: ``write_summary``'s text (capped at 600 chars) + fact count
+        - summarise: ``present_summary``'s text + key-point count
+        - write: ``verify_file``'s preview + saved filename/size
+        - download: ``verify_download``'s filename/size
+
+        Organise plans return None — their move list IS the summary —
+        and so do failed plans, LLM-decomposed plans with unknown step
+        names, and anything malformed. Never raises: a bad report shape
+        yields None, never a crash in the plan thread.
+        """
+        try:
+            if not isinstance(report, dict):
+                return None
+            results = report.get("results")
+            if not isinstance(results, dict):
+                return None
+            written = results.get("write_summary")
+            if isinstance(written, dict):
+                text = written.get("summary")
+                if isinstance(text, str) and text.strip():
+                    return {
+                        "kind": "research",
+                        "text": text[:600],
+                        "detail": f"{written.get('factCount') or 0} facts",
+                    }
+            presented = results.get("present_summary")
+            if isinstance(presented, dict):
+                text = presented.get("summary")
+                if isinstance(text, str) and text.strip():
+                    return {
+                        "kind": "summary",
+                        "text": text[:600],
+                        "detail": f"{presented.get('pointCount') or 0} key points",
+                    }
+            verified_file = results.get("verify_file")
+            if isinstance(verified_file, dict) and verified_file.get("verified"):
+                path = verified_file.get("path")
+                if isinstance(path, str) and path:
+                    preview = verified_file.get("preview")
+                    size = RosePcBackend._format_bytes(verified_file.get("bytes"))
+                    return {
+                        "kind": "file",
+                        "text": preview[:200] if isinstance(preview, str) and preview.strip() else os.path.basename(path),
+                        "detail": " · ".join(p for p in (os.path.basename(path), size) if p),
+                    }
+            verified_dl = results.get("verify_download")
+            if isinstance(verified_dl, dict) and verified_dl.get("verified"):
+                path = verified_dl.get("path")
+                if isinstance(path, str) and path:
+                    size = RosePcBackend._format_bytes(verified_dl.get("bytes"))
+                    return {
+                        "kind": "download",
+                        "text": os.path.basename(path),
+                        "detail": " · ".join(p for p in (size, "verified") if p),
+                    }
+            return None
+        except Exception:
+            return None
 
     @staticmethod
     def _pending_organise_moves(report: Any) -> Optional[Dict[str, Any]]:
