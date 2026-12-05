@@ -199,6 +199,7 @@ class PcAudioEngine:
 
         self._last_speaker_rms = 0.0
         self._last_speaker_ts = 0.0
+        self._last_mic_rms = 0.0
         self._last_amp_emit = 0.0
 
     def set_muted(self, muted: bool) -> None:
@@ -321,6 +322,28 @@ class PcAudioEngine:
         except Exception as e:
             raise RuntimeError(f"Could not open any speaker ({last_err or e})") from e
 
+    def start_output(self, output_device: str = "auto") -> None:
+        """Open only the speaker stream (no mic).
+
+        Used by the live session: the browser mic owns input, but
+        Gemini's voice should also reach the PC speakers. Starting the
+        full engine here would feed the PC mic into Gemini alongside
+        the browser mic — two live inputs interleaved. Output-only
+        keeps exactly one mic (browser) and one speaker path (local).
+        """
+        if self._running:
+            return
+        self._running = True
+        self.flush_playback()
+
+        try:
+            self._out_stream, self._out_samplerate, self.active_output_label = self._open_output_stream(
+                output_device
+            )
+        except Exception:
+            self.stop()
+            raise
+
     def start(self, input_device: str = "auto", output_device: str = "auto") -> None:
         if self._running:
             return
@@ -346,6 +369,7 @@ class PcAudioEngine:
             self._last_speaker_rms = 0.0
 
         if self._muted:
+            self._last_mic_rms = 0.0
             if now - self._last_amp_emit >= 0.065:
                 self._last_amp_emit = now
                 self.on_amplitude(0.0, self._last_speaker_rms)
@@ -360,6 +384,7 @@ class PcAudioEngine:
             self._last_amp_emit = now
             arr = resampled.astype(np.float32) / 32768.0
             rms = float(min(1.0, np.sqrt(np.mean(arr * arr)) * 4.5)) if len(arr) else 0.0
+            self._last_mic_rms = rms
             self.on_amplitude(rms, self._last_speaker_rms)
 
     def _out_callback(self, outdata, frames, time_info, status) -> None:
@@ -403,6 +428,13 @@ class PcAudioEngine:
             norm = out[:written].astype(np.float32) / 32768.0
             self._last_speaker_rms = float(min(1.0, np.sqrt(np.mean(norm * norm)) * 3.2))
             self._last_speaker_ts = now
+            # The speaker meter must also flow when only the output stream
+            # runs (output-only sessions have no mic callback to emit it).
+            # Throttled on the shared timestamp, so mic + speaker
+            # emissions together stay at ~18 Hz.
+            if now - self._last_amp_emit >= 0.055:
+                self._last_amp_emit = now
+                self.on_amplitude(self._last_mic_rms, self._last_speaker_rms)
 
     def play_audio_chunk(self, pcm_bytes: bytes) -> None:
         if not self._running or not pcm_bytes:

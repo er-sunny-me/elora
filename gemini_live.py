@@ -190,6 +190,13 @@ class PcSettings:
     # luck. Off = old single-alignment behaviour, ~half the CPU.
     wake_word_multi_align: bool = True
     mic_noise_gate: float = 0.0
+    # Local speaker playback (Run 14): Gemini's voice also plays on the
+    # PC speakers via PcAudioEngine, not only in the dashboard tab.
+    # While the local speakers are active the dashboard suppresses its
+    # own browser playback of the same PCM (WS is loopback-only, so the
+    # browser is always on this PC — playing both would double the
+    # voice). Off = browser-only, as before. Mute stays mic-only.
+    local_speaker_playback: bool = True
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -223,6 +230,7 @@ class PcSettings:
             wake_word_confirm_ramp=_clamped_float(data.get("wake_word_confirm_ramp", 0.15), 0.15, 0.0, 0.9),
             wake_word_multi_align=bool(data.get("wake_word_multi_align", True)),
             mic_noise_gate=float(data.get("mic_noise_gate", 0.0) or 0.0),
+            local_speaker_playback=bool(data.get("local_speaker_playback", True)),
         )
 
     def with_env_overrides(self, env_path: str = ENV_PATH) -> "PcSettings":

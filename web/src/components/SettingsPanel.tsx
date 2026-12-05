@@ -245,6 +245,17 @@ export function SettingsPanel({
           )}
         </div>
 
+        <label className="toggle-row">
+          <input
+            type="checkbox"
+            checked={draft.local_speaker_playback ?? true}
+            onChange={(e) =>
+              setDraft({ ...draft, local_speaker_playback: e.target.checked })
+            }
+          />
+          Play Rose&apos;s voice on PC speakers (dashboard stays silent while speakers are active)
+        </label>
+
         <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 4 }}>
           <div className="form-group" style={{ marginBottom: 4 }}>
             <label className="form-label">Real Google Chrome Profile (agent-browser)</label>

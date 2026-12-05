@@ -44,6 +44,7 @@ const DEFAULT_SETTINGS: PcSettings = {
   wake_word_confirm_ramp: 0.15,
   wake_word_multi_align: true,
   mic_noise_gate: 0.0,
+  local_speaker_playback: true,
 };
 
 const DEFAULT_TELEMETRY: TelemetryData = {
@@ -66,6 +67,11 @@ export function useAgentSocket() {
   const [liveConnected, setLiveConnected] = useState(false);
   const [micAmp, setMicAmp] = useState(0);
   const [speakerAmp, setSpeakerAmp] = useState(0);
+  // True while Gemini's voice is playing on the PC speakers. The
+  // dashboard then skips its own browser playback of the same PCM —
+  // the WS server is loopback-only, so the browser is always on this
+  // PC and playing both would double the voice.
+  const [localSpeakerActive, setLocalSpeakerActive] = useState(false);
 
   const [settings, setSettings] = useState<PcSettings>(DEFAULT_SETTINGS);
   const [envSources, setEnvSources] = useState<EnvSources>({
@@ -130,6 +136,7 @@ export function useAgentSocket() {
   const audioRef = useRef<WebAudioEngine>(new WebAudioEngine());
   const settingsRef = useRef<PcSettings>(DEFAULT_SETTINGS);
   const mutedRef = useRef(false);
+  const localSpeakerActiveRef = useRef(false);
   const toastSeq = useRef(0);
 
   const pushToast = useCallback((level: ToastItem["level"], message: string) => {
@@ -149,6 +156,7 @@ export function useAgentSocket() {
     setOwnsAudio(Boolean(snap.audioOwner && snap.audioOwner === clientId.current));
     setSettings(snap.settings);
     settingsRef.current = snap.settings;
+    if (typeof snap.localSpeakerActive === "boolean") setLocalSpeakerActive(snap.localSpeakerActive);
     if (snap.envSources) setEnvSources(snap.envSources);
     setAvailableVoices(snap.availableVoices);
     setLanguageModes(snap.languageModes);
@@ -302,6 +310,10 @@ export function useAgentSocket() {
   }, [muted]);
 
   useEffect(() => {
+    localSpeakerActiveRef.current = localSpeakerActive;
+  }, [localSpeakerActive]);
+
+  useEffect(() => {
     const activeVoice = ownsAudio && (liveConnected || state === "connecting");
     const passiveWake =
       wakeArmed &&
@@ -378,7 +390,11 @@ export function useAgentSocket() {
 
       ws.onmessage = (evt) => {
         if (evt.data instanceof ArrayBuffer) {
-          void audioRef.current.playPcm24k(evt.data);
+          // Local speakers own the voice while active — playing the
+          // same PCM in the browser too would double it.
+          if (!localSpeakerActiveRef.current) {
+            void audioRef.current.playPcm24k(evt.data);
+          }
           return;
         }
         try {
@@ -397,6 +413,9 @@ export function useAgentSocket() {
               setStatusText(String(msg.status || ""));
               setMuted(Boolean(msg.muted));
               setLiveConnected(Boolean(msg.liveConnected));
+              if (typeof msg.localSpeakerActive === "boolean") {
+                setLocalSpeakerActive(msg.localSpeakerActive);
+              }
               break;
             case "audio_flush":
               audioRef.current.flushPlayback();
@@ -420,6 +439,12 @@ export function useAgentSocket() {
             case "amplitude":
               if (!audioRef.current.isRunning) {
                 setMicAmp(Number(msg.mic || 0));
+                setSpeakerAmp(Number(msg.speaker || 0));
+              } else if (localSpeakerActiveRef.current) {
+                // Browser playback is suppressed while the PC speakers
+                // own the voice, so the speaker meter comes from the
+                // backend engine instead. The mic meter still comes
+                // from the browser mic above (isRunning).
                 setSpeakerAmp(Number(msg.speaker || 0));
               }
               break;

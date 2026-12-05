@@ -121,6 +121,7 @@ class RosePcBackend:
         self._ws_loop: Optional[asyncio.AbstractEventLoop] = None
         self._ws_clients: Set[Any] = set()
         self._audio_owner = None
+        self._local_speaker_failed = False
         self._running = True
 
         self.live_client = GeminiLivePcClient()
@@ -250,6 +251,20 @@ class RosePcBackend:
                 and effective.inception_model_id not in self.discovered_inception_models
             ):
                 self.discovered_inception_models.insert(0, effective.inception_model_id)
+        if prev.local_speaker_playback != effective.local_speaker_playback:
+            self._local_speaker_failed = False
+            if effective.local_speaker_playback:
+                # Takes effect without a restart if a session is live;
+                # while idle it applies at the next session start.
+                if self.state not in ("idle", "error"):
+                    try:
+                        self.audio_engine.start_output(effective.output_device)
+                    except Exception as e:
+                        self._append_log("System", f"Local speakers unavailable ({e}) — browser audio only.", kind="system")
+            else:
+                # Cut the queued tail now; the state broadcast below
+                # tells the dashboard to resume browser playback.
+                self.audio_engine.stop()
         if profile_changed:
             self.browser_provider.close_all_sessions()
         self._broadcast_state()
@@ -281,6 +296,17 @@ class RosePcBackend:
         def on_audio(pcm24k: bytes):
             if self.state not in ("acting", "speaking"):
                 self._set_state("speaking", "Rose bol rahi hai...")
+            if self.settings.local_speaker_playback:
+                # PC speakers: no-op while the engine isn't running, so a
+                # failed start_output degrades to browser-only audio.
+                try:
+                    self.audio_engine.play_audio_chunk(pcm24k)
+                except Exception:
+                    # Log once — a per-chunk failure must not spam the log
+                    # or (via _call_sync) fill the session log.
+                    if not self._local_speaker_failed:
+                        self._local_speaker_failed = True
+                        self._append_log("System", "Local speaker playback failed — browser audio only.", kind="system")
             self._broadcast_bytes(pcm24k)
 
         def on_in_trans(text: str, finished: bool):
@@ -295,6 +321,9 @@ class RosePcBackend:
 
         def on_interrupted():
             self._reset_stream_logs()
+            # Cut the local speaker queue too — otherwise the interrupted
+            # turn's tail keeps playing over the new turn.
+            self.audio_engine.flush_playback()
             self._broadcast({"type": "audio_flush"})
             if self.state != "acting":
                 self._set_state("listening", "Listening...")
@@ -381,6 +410,18 @@ class RosePcBackend:
     def _on_amplitude(self, mic: float, spk: float) -> None:
         self.mic_amp = float(mic)
         self.speaker_amp = float(spk)
+
+    def _local_speaker_active(self) -> bool:
+        """True only while Gemini's voice is actually reaching the PC
+        speakers — the setting is on AND the output stream is open.
+        The dashboard uses this to suppress its own browser playback
+        of the same PCM (no double voice); if the engine failed to
+        start, the flag stays False and browser playback carries on."""
+        return bool(
+            self.settings.local_speaker_playback
+            and self.audio_engine._running
+            and self.audio_engine._out_stream is not None
+        )
 
     def start_background_workers(self) -> None:
         self.memory_store.interrupt_unfinished_tasks()
@@ -554,6 +595,7 @@ class RosePcBackend:
                 "muted": self.muted,
                 "modelId": self.settings.model_id,
                 "audioOwner": str(self._audio_owner.id) if self._audio_owner else None,
+                "localSpeakerActive": self._local_speaker_active(),
                 "inceptionModelId": self.settings.inception_model_id,
                 "liveConnected": self.live_client.is_connected,
                 "activeInput": self.audio_engine.active_input_label,
@@ -667,6 +709,7 @@ class RosePcBackend:
                 "liveConnected": self.live_client.is_connected,
                 "wsPort": self.ws_port,
                 "audioOwner": str(self._audio_owner.id) if self._audio_owner else None,
+                "localSpeakerActive": self._local_speaker_active(),
                 "settings": public_settings(self.settings),
                 "envSources": {
                     "api_key": "api_key" in env_ov,
@@ -727,8 +770,24 @@ class RosePcBackend:
 
         self._audio_owner = owner
         self._new_voice_request()
+        self._local_speaker_failed = False
         self._set_state("connecting", "Connecting to Gemini Live...")
         self._append_log("System", "Web Browser Audio mode active.", kind="system")
+        if self.settings.local_speaker_playback:
+            # Output-only: the browser mic owns input (starting the full
+            # engine would feed the PC mic into Gemini alongside it).
+            # A failure here never fails the session — browser audio
+            # keeps working and localSpeakerActive stays False.
+            try:
+                self.audio_engine.start_output(self.settings.output_device)
+                self._append_log(
+                    "System",
+                    f"Local speakers active ({self.audio_engine.active_output_label}).",
+                    kind="system",
+                )
+            except Exception as e:
+                self._append_log("System", f"Local speakers unavailable ({e}) — browser audio only.", kind="system")
+            self._broadcast_state()
 
         def run_loop():
             mem_ctx = self.memory_store.build_context_snapshot()
