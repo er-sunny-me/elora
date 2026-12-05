@@ -2,12 +2,15 @@
 from collections import deque
 import hashlib
 import json
+import logging
 import queue
 import sqlite3
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional
 import uuid
+
+logger = logging.getLogger(__name__)
 
 from intelligence.goals_engine import GoalIntelligence
 from intelligence.knowledge_graph import PersonalKnowledgeGraph, canonicalize_name
@@ -204,6 +207,25 @@ class UserIntelligenceEngine:
                 return {"ok": True, "duplicate": True}
 
         affected: Dict[str, List[int]] = {"kg_rel_ids": [], "temporal_ids": [], "goal_ids": [], "rec_ids": [], "user_model_ids": []}
+        # Per-stage fault isolation: every stage runs on its own. A stage that
+        # throws is logged + recorded in stage_errors and the pipeline keeps
+        # going with the remaining stages — one bad stage used to abort the
+        # whole event, so a single failing writer (e.g. the knowledge graph)
+        # silently threw away the temporal observation, the goal link and the
+        # recommendation that the same event would have produced. The event is
+        # 'completed' when every stage ran, 'partial' when some stage failed
+        # but something was still learned, and 'failed' only when nothing was
+        # learned at all.
+        stage_errors: Dict[str, str] = {}
+
+        def _run_stage(name: str, fn: Callable[[], Any]) -> Optional[Any]:
+            try:
+                return fn()
+            except Exception as e:
+                stage_errors[name] = str(e)[:300]
+                logger.exception("intelligence pipeline stage '%s' failed (batch %s)", name, batch_id)
+                return None
+
         try:
             # Stage 4: Extract (Orchestrator local heuristic first)
             def _local_extract(txt: str) -> Dict[str, Any]:
@@ -222,118 +244,160 @@ class UserIntelligenceEngine:
                     "epistemic": "explicit_fact" if explicit_pref else "observed_behaviour",
                 }
 
-            ext_res = self.orchestrator.run_subtask("classification", content, _local_extract, use_llm=False)
-            eff_domain = ext_res["result"]["domain"] if ext_res.get("ok") else domain
-            epistemic = ext_res["result"]["epistemic"] if ext_res.get("ok") else "observed_behaviour"
+            def _extract() -> Dict[str, Any]:
+                ext_res = self.orchestrator.run_subtask("classification", content, _local_extract, use_llm=False)
+                return {
+                    "domain": ext_res["result"]["domain"] if ext_res.get("ok") else domain,
+                    "epistemic": ext_res["result"]["epistemic"] if ext_res.get("ok") else "observed_behaviour",
+                }
+
+            # A failed extract falls back to the raw domain/epistemic — no
+            # later stage depends on classification succeeding.
+            ext = _run_stage("extract", _extract)
+            eff_domain = ext["domain"] if ext else domain
+            epistemic = ext["epistemic"] if ext else "observed_behaviour"
 
             # Stage 5: Temporal observation & pattern analysis
             if controls["consentTemporalTracking"]:
-                t_res = self.temporal.record_observation(
-                    source=source,
-                    activity=content[:180],
-                    domain=eff_domain,
-                    project=project,
-                    tool_name=tool_name,
-                    duration_ms=evt.get("duration_ms", 0),
-                    success=evt.get("success", True),
-                    observed_at_ms=ts,
-                    event_hash=event_hash,
+                t_res = _run_stage(
+                    "temporal",
+                    lambda: self.temporal.record_observation(
+                        source=source,
+                        activity=content[:180],
+                        domain=eff_domain,
+                        project=project,
+                        tool_name=tool_name,
+                        duration_ms=evt.get("duration_ms", 0),
+                        success=evt.get("success", True),
+                        observed_at_ms=ts,
+                        event_hash=event_hash,
+                    ),
                 )
-                if t_res.get("id"):
+                if t_res and t_res.get("id"):
                     affected["temporal_ids"].append(t_res["id"])
 
             # Stage 6-9: Detect, Validate Confidence & Consolidate Memory into KG + User Model + Goals
-            kg_ids = self.kg.ingest_text_and_memory(
-                content,
-                source=source,
-                project=project,
-                domain=eff_domain,
-                memory_id=evt.get("memory_id"),
-                epistemic_level=epistemic,
+            kg_ids = (
+                _run_stage(
+                    "knowledge_graph",
+                    lambda: self.kg.ingest_text_and_memory(
+                        content,
+                        source=source,
+                        project=project,
+                        domain=eff_domain,
+                        memory_id=evt.get("memory_id"),
+                        epistemic_level=epistemic,
+                    ),
+                )
+                or []
             )
             affected["kg_rel_ids"].extend(kg_ids)
 
-            if project:
-                um_proj = self.user_model.upsert_entry(
-                    "current_projects",
-                    f"project_{canonicalize_name(project)}",
-                    project,
-                    context_scope=f"project:{canonicalize_name(project)}",
-                    epistemic_level="observed_behaviour",
-                    confidence=0.78,
-                    evidence={"source": source, "note": content[:120]},
-                )
-                if um_proj.get("id"):
-                    affected["user_model_ids"].append(um_proj["id"])
+            def _user_model() -> None:
+                # Appends straight into `affected`: if the second upsert
+                # throws, the first entry is still recorded for rollback.
+                if project:
+                    um_proj = self.user_model.upsert_entry(
+                        "current_projects",
+                        f"project_{canonicalize_name(project)}",
+                        project,
+                        context_scope=f"project:{canonicalize_name(project)}",
+                        epistemic_level="observed_behaviour",
+                        confidence=0.78,
+                        evidence={"source": source, "note": content[:120]},
+                    )
+                    if um_proj.get("id"):
+                        affected["user_model_ids"].append(um_proj["id"])
 
-            if tool_name and eff_domain != "general":
-                um_tool = self.user_model.upsert_entry(
-                    "candidate_preferences",
-                    f"tool_{eff_domain}",
-                    tool_name,
-                    context_scope=f"domain:{eff_domain}",
-                    epistemic_level="inferred_preference",
-                    confidence=0.58,
-                    evidence={"source": source, "note": content[:120]},
-                )
-                if um_tool.get("id"):
-                    affected["user_model_ids"].append(um_tool["id"])
+                if tool_name and eff_domain != "general":
+                    um_tool = self.user_model.upsert_entry(
+                        "candidate_preferences",
+                        f"tool_{eff_domain}",
+                        tool_name,
+                        context_scope=f"domain:{eff_domain}",
+                        epistemic_level="inferred_preference",
+                        confidence=0.58,
+                        evidence={"source": source, "note": content[:120]},
+                    )
+                    if um_tool.get("id"):
+                        affected["user_model_ids"].append(um_tool["id"])
 
-            goal_res = self.goals.detect_explicit_goal_or_link(content, project=project)
+            _run_stage("user_model", _user_model)
+
+            goal_res = _run_stage("goals", lambda: self.goals.detect_explicit_goal_or_link(content, project=project)) or {}
             if goal_res.get("capturedGoal") and goal_res["capturedGoal"].get("id"):
                 affected["goal_ids"].append(goal_res["capturedGoal"]["id"])
 
             # Periodic behaviour change & proactive recommendation synthesis
-            obs_count = self._count_table("temporal_observations")
-            if obs_count >= 3 and obs_count % 3 == 0:
-                changes = self.temporal.detect_behaviour_changes()
-                if controls["consentProactiveRecommendations"]:
-                    for ch in changes[:2]:
-                        if ch["classification"] in ("emerging_pattern", "confirmed_preference_shift"):
-                            rec = self.recommendations.create_ranked_recommendation(
-                                title=f"Adapt workflow for {ch['subject']}",
-                                rationale=ch["summary"],
-                                category="workflow_adaptation",
-                                suggested_action=f"Prioritize {ch['subject']} when working in {ch['domain']}.",
-                                action_risk="low",
-                                context_project=project,
-                                preference_fit=0.75,
-                                context_relevance=0.72,
-                                raw_confidence=ch["confidence"],
-                                interruption_cost=0.35,
-                                evidence=[{"changeId": ch["id"], "supportCount": ch["supportCount"]}],
-                            )
-                            if rec.get("id"):
-                                affected["rec_ids"].append(rec["id"])
+            def _recommendations() -> None:
+                # Appends straight into `affected`: if creating the second
+                # recommendation throws, the first is still recorded.
+                obs_count = self._count_table("temporal_observations")
+                if obs_count >= 3 and obs_count % 3 == 0:
+                    changes = self.temporal.detect_behaviour_changes()
+                    if controls["consentProactiveRecommendations"]:
+                        for ch in changes[:2]:
+                            if ch["classification"] in ("emerging_pattern", "confirmed_preference_shift"):
+                                rec = self.recommendations.create_ranked_recommendation(
+                                    title=f"Adapt workflow for {ch['subject']}",
+                                    rationale=ch["summary"],
+                                    category="workflow_adaptation",
+                                    suggested_action=f"Prioritize {ch['subject']} when working in {ch['domain']}.",
+                                    action_risk="low",
+                                    context_project=project,
+                                    preference_fit=0.75,
+                                    context_relevance=0.72,
+                                    raw_confidence=ch["confidence"],
+                                    interruption_cost=0.35,
+                                    evidence=[{"changeId": ch["id"], "supportCount": ch["supportCount"]}],
+                                )
+                                if rec.get("id"):
+                                    affected["rec_ids"].append(rec["id"])
+
+            _run_stage("recommendations", _recommendations)
 
             # Suggest Hermes research workflow automatically when repeated research without Hermes is observed
-            if eff_domain == "research" and "hermes" not in content.lower() and controls["consentProactiveRecommendations"]:
-                rec = self.recommendations.create_ranked_recommendation(
-                    title="Use Hermes Agent for deep Research & Writing",
-                    rationale="Hermes Agent is installed locally and configured as the top research & writing tool.",
-                    category="research_routing",
-                    suggested_action="call_pc_agent(agent='hermes', taskType='research')",
-                    action_risk="low",
-                    context_project=project,
-                    preference_fit=0.82,
-                    context_relevance=0.78,
-                    raw_confidence=0.74,
-                    interruption_cost=0.22,
-                    evidence=[{"source": source}],
-                )
-                if rec.get("id"):
-                    affected["rec_ids"].append(rec["id"])
+            def _hermes_suggestion() -> Optional[int]:
+                if eff_domain == "research" and "hermes" not in content.lower() and controls["consentProactiveRecommendations"]:
+                    rec = self.recommendations.create_ranked_recommendation(
+                        title="Use Hermes Agent for deep Research & Writing",
+                        rationale="Hermes Agent is installed locally and configured as the top research & writing tool.",
+                        category="research_routing",
+                        suggested_action="call_pc_agent(agent='hermes', taskType='research')",
+                        action_risk="low",
+                        context_project=project,
+                        preference_fit=0.82,
+                        context_relevance=0.78,
+                        raw_confidence=0.74,
+                        interruption_cost=0.22,
+                        evidence=[{"source": source}],
+                    )
+                    if rec.get("id"):
+                        return rec["id"]
+                return None
+
+            hermes_rec = _run_stage("hermes_suggestion", _hermes_suggestion)
+            if hermes_rec:
+                affected["rec_ids"].append(hermes_rec)
 
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             self._recent_latencies.append(latency_ms)
+            learned_anything = any(len(v) > 0 for v in affected.values())
+            if not stage_errors:
+                status = "completed"
+            elif learned_anything:
+                status = "partial"
+            else:
+                status = "failed"
+            error_text = "; ".join(f"{k}: {v}" for k, v in stage_errors.items())[:300] if stage_errors else ""
             with self.store._lock, self.store._connect() as conn:
                 conn.execute(
                     """
                     UPDATE learning_events
-                    SET stage_reached='evaluated', status='completed', affected_records_json=?, latency_ms=?
+                    SET stage_reached=?, status=?, affected_records_json=?, latency_ms=?, error_text=?
                     WHERE batch_id=?
                     """,
-                    (json.dumps(affected), latency_ms, batch_id),
+                    ("evaluated" if status != "failed" else "collected", status, json.dumps(affected), latency_ms, error_text, batch_id),
                 )
                 conn.execute(
                     "INSERT INTO intelligence_metrics(user_id, metric_name, metric_value, model_version, details_json, recorded_at) "
@@ -346,7 +410,14 @@ class UserIntelligenceEngine:
                     self.on_update()
                 except Exception:
                     pass
-            return {"ok": True, "batchId": batch_id, "affected": affected, "latencyMs": latency_ms}
+            return {
+                "ok": status != "failed",
+                "batchId": batch_id,
+                "affected": affected,
+                "latencyMs": latency_ms,
+                "partial": status == "partial",
+                "stageErrors": stage_errors,
+            }
         except Exception as e:
             with self.store._lock, self.store._connect() as conn:
                 conn.execute(
