@@ -473,12 +473,42 @@ class RosePcBackend:
         and browser mic): log it, tell the dashboard, start a session.
         `client_id` is the dashboard tab that owns the audio; None
         (PC-mic wake) lets `start_session` pick a connected tab, and
-        fails honestly with a log line when no tab is connected."""
+        fails honestly with a log line when no tab is connected.
+
+        The arming is re-checked HERE, not just where the chunk was
+        fed: the PC-mic trigger runs on a thread spawned by the audio
+        callback, and the browser-mic trigger runs after an `await` —
+        either way the user may have paused wake listening in the gap
+        (dashboard toggle, Settings save, mute). A trigger that fires
+        after the pause must not start a session, flash a wake banner,
+        or log a detection. The check and the session start run under
+        `self._lock`, and the two disarm paths (`set_wake_armed`,
+        `save_settings`, `toggle_mute`) take the same lock, so a
+        disarm can no longer slip between the check and the start.
+        The backend flag only governs the PC-mic path: in browser mode
+        the tab's own toggle is the control, so a browser trigger
+        still starts even if the flag was left disarmed from mic mode.
+        """
         word = str(trig.get("word", ""))
         score = float(trig.get("score", 0.0))
-        self._append_log("Wake", f"{word} detected ({int(score * 100)}%)", kind="system")
-        self._broadcast({"type": "wake_detected", "word": word, "score": score})
-        res = self.start_session(client_id)
+        with self._lock:
+            if self.muted or not self.settings.wake_word_enabled:
+                self._append_log(
+                    "Wake",
+                    "Wake trigger ignored — wake listening is off or muted.",
+                    kind="system",
+                )
+                return
+            if client_id is None and not self._wake_armed:
+                self._append_log(
+                    "Wake",
+                    "Wake trigger ignored — wake listening paused (dashboard toggle).",
+                    kind="system",
+                )
+                return
+            self._append_log("Wake", f"{word} detected ({int(score * 100)}%)", kind="system")
+            self._broadcast({"type": "wake_detected", "word": word, "score": score})
+            res = self.start_session(client_id)
         if not res.get("ok"):
             self._append_log("Wake", f"Could not start session: {res.get('error')}", kind="system")
 
@@ -526,9 +556,16 @@ class RosePcBackend:
         and the mic stays closed after it stops). Arming re-opens the
         mic when idle, or takes effect at the next stop when a session
         is live. Broadcasts state so every tab's toggle follows.
-        Never raises."""
-        self._wake_armed = bool(armed)
-        if self._wake_armed:
+        Never raises. The flag flip takes `self._lock` so it cannot
+        slip between `_on_wake_trigger`'s re-check and its session
+        start (both under the same lock): a disarm either lands
+        before the trigger is handled — and the trigger is ignored —
+        or after the session has started, in which case the mic stays
+        closed after it stops, as documented above."""
+        with self._lock:
+            self._wake_armed = bool(armed)
+            armed_now = self._wake_armed
+        if armed_now:
             started = self._start_wake_listening()
             if not started and self.state not in ("idle", "error"):
                 self._append_log(
@@ -1098,10 +1135,14 @@ class RosePcBackend:
         return {"ok": True}
 
     def toggle_mute(self) -> Dict[str, Any]:
-        self.muted = not self.muted
-        self.audio_engine.set_muted(self.muted)
+        # Same lock as _on_wake_trigger's re-check: a mute cannot
+        # slip between the trigger's check and its session start.
+        with self._lock:
+            self.muted = not self.muted
+            self.audio_engine.set_muted(self.muted)
+            muted = self.muted
         self._broadcast_state()
-        return {"ok": True, "muted": self.muted}
+        return {"ok": True, "muted": muted}
 
     def send_text(self, text: str) -> Dict[str, Any]:
         self._refresh_env_settings()

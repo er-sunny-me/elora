@@ -36,7 +36,11 @@ sessions are a separate refactor (the `_audio_owner` guard also gates
 Inception tasks). Run 17: the dashboard's wake toggle now disarms the PC
 mic too — `set_wake_armed(False)` closes the idle wake engine (or just
 sets the flag during a live session, so the mic stays closed after it
-stops); Settings re-enabling the wake word re-arms it.
+stops); Settings re-enabling the wake word re-arms it. Run 18: the
+trigger re-checks arming at trigger time — a disarm / Settings save /
+mute landing between the detector feed and the trigger thread start no
+longer starts a session (the check and the start run under the backend
+lock, and the disarm paths take the same lock).
 
 Fake-`sounddevice` harness copied from tests/test_local_mic_input.py
 (same setUpModule/tearDownModule eviction pattern, same env-override
@@ -47,6 +51,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -513,6 +518,91 @@ class TestPcMicWakeListening(unittest.TestCase):
             any("Could not start session" in t for _, t, _ in self.logs)
         )
         self.assertTrue(self.b._pc_wake_active())
+
+    # -- trigger re-checks arming at trigger time (Run 18) --------
+
+    def test_pc_trigger_ignored_after_dashboard_disarm(self):
+        # The Run 17 limitation: disarming between the detector feed
+        # and the trigger thread start still started one session.
+        self._mic_mode()
+        self.b._start_wake_listening()
+        self.b.set_wake_armed(False)
+        self.b._on_wake_trigger({"word": "Hey Rose", "score": 0.9})
+        self.assertEqual(self.b.state, "idle")
+        self.assertIsNone(self.b._session_thread)
+        self.assertEqual(
+            [m for m in self.broadcasts if m.get("type") == "wake_detected"], []
+        )
+        self.assertTrue(
+            any("ignored" in t and "paused" in t for _, t, _ in self.logs)
+        )
+
+    def test_pc_trigger_ignored_after_wake_disabled(self):
+        self._mic_mode()
+        self.b._start_wake_listening()
+        self._mic_mode(wake_word_enabled=False)
+        self.b._on_wake_trigger({"word": "Hey Rose", "score": 0.9})
+        self.assertEqual(self.b.state, "idle")
+        self.assertIsNone(self.b._session_thread)
+        self.assertEqual(
+            [m for m in self.broadcasts if m.get("type") == "wake_detected"], []
+        )
+        self.assertTrue(any("ignored" in t for _, t, _ in self.logs))
+
+    def test_pc_trigger_ignored_while_muted(self):
+        self._mic_mode()
+        self.b._start_wake_listening()
+        self.b.muted = True
+        self.b._on_wake_trigger({"word": "Hey Rose", "score": 0.9})
+        self.assertEqual(self.b.state, "idle")
+        self.assertIsNone(self.b._session_thread)
+        self.assertEqual(
+            [m for m in self.broadcasts if m.get("type") == "wake_detected"], []
+        )
+        self.assertTrue(any("ignored" in t for _, t, _ in self.logs))
+
+    def test_browser_trigger_starts_despite_disarmed_backend_flag(self):
+        # Browser mode: the tab's own toggle is the control, not the
+        # backend flag — a disarm left over from mic mode must not
+        # block a browser-mic wake trigger.
+        self.b._wake_armed = False
+        self.b._on_wake_trigger({"word": "Hey Rose", "score": 0.9}, "c1")
+        self.assertTrue(self._wait_state("connecting"), self.b.state)
+        self.assertEqual(
+            len([m for m in self.broadcasts if m.get("type") == "wake_detected"]),
+            1,
+        )
+
+    def test_inflight_pc_trigger_dropped_after_disarm(self):
+        # The actual race, deterministically: capture the trigger
+        # thread the audio callback spawns, disarm before it runs,
+        # then run it — no session may start.
+        self._mic_mode()
+        self.b._start_wake_listening()
+        self.detector.trigger = {
+            "word": "Hey Rose", "score": 0.9, "detected": True,
+        }
+        real_thread = threading.Thread
+        captured = {}
+
+        def _capture(*args, **kwargs):
+            captured["target"] = kwargs.get("target") or (args[0] if args else None)
+            captured["args"] = kwargs.get("args", ())
+            return real_thread(target=lambda: None, daemon=True)
+
+        with patch("app.threading.Thread", side_effect=_capture):
+            self.b.audio_engine._in_stream.drive_mic(_loud_mic_block())
+        self.assertIn("target", captured)
+        self.b.set_wake_armed(False)
+        captured["target"](*captured["args"])
+        self.assertEqual(self.b.state, "idle")
+        self.assertIsNone(self.b._session_thread)
+        self.assertEqual(
+            [m for m in self.broadcasts if m.get("type") == "wake_detected"], []
+        )
+        self.assertTrue(
+            any("ignored" in t and "paused" in t for _, t, _ in self.logs)
+        )
 
     # -- flags in snapshot / state ----------------------------------
 
