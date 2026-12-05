@@ -207,6 +207,29 @@ export interface IntelligenceOverview {
   };
 }
 
+export interface GoalPlanMove {
+  from: string;
+  to: string;
+  category?: string;
+  reason?: string;
+}
+
+// One multi-step goal plan (Run 26 start, Run 27 approval gate, Run 28
+// dashboard panel). The list endpoint strips the full `report` — the
+// panel shows status + move lists only.
+export interface GoalPlan {
+  id: string;
+  goal: string;
+  status: string;
+  decision?: string;
+  error?: string | null;
+  startedAt: number;
+  pendingMoves?: GoalPlanMove[];
+  pendingTarget?: string;
+  appliedMoves?: GoalPlanMove[];
+  skippedMoves?: GoalPlanMove[];
+}
+
 export interface VaultEntryMeta {
   id: number;
   label: string;

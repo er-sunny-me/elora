@@ -125,6 +125,7 @@ export function useAgentSocket() {
   const [pcAgents, setPcAgents] = useState<import("../types").PcAgentInfo[]>([]);
   const [workspaceRoot, setWorkspaceRoot] = useState<string>("");
   const [intelligenceOverview, setIntelligenceOverview] = useState<import("../types").IntelligenceOverview | null>(null);
+  const [goalPlans, setGoalPlans] = useState<import("../types").GoalPlan[]>([]);
   const [vaultEntries, setVaultEntries] = useState<import("../types").VaultEntryMeta[]>([]);
   const [liveVision, setLiveVision] = useState<{
     imageBase64: string;
@@ -219,6 +220,17 @@ export function useAgentSocket() {
     try {
       const ov = await api.getIntelligenceOverview();
       setIntelligenceOverview(ov);
+    } catch {
+      // ignore transient poll failures
+    }
+  }, []);
+
+  const refreshGoalPlans = useCallback(async () => {
+    // Run 28: the Goal Plans panel list — kept beside the overview
+    // refresh so a plan finishing (or a reload) always re-syncs it.
+    try {
+      const res = await api.listGoalPlans();
+      setGoalPlans(res.plans || []);
     } catch {
       // ignore transient poll failures
     }
@@ -461,6 +473,9 @@ export function useAgentSocket() {
         const snap = await api.getSnapshot();
         if (cancelled) return;
         applySnapshot(snap);
+        // Run 28: plans are not part of the snapshot — fetch them once
+        // per (re)connect so a reload still shows awaiting plans.
+        void refreshGoalPlans();
         wsPort = snap.wsPort || 8766;
       } catch {
         setStatusText("Waiting for Python PC backend on 127.0.0.1:8765...");
@@ -601,6 +616,13 @@ export function useAgentSocket() {
             case "intelligence_changed":
               void refreshIntelligence();
               break;
+            case "goal_plan_finished":
+              // Run 28: a plan finished or was decided — re-list so the
+              // Goal Plans panel shows the new status (and any pending
+              // moves) without a manual refresh.
+              void refreshGoalPlans();
+              void refreshIntelligence();
+              break;
             case "vault_changed":
               void refreshVault();
               break;
@@ -625,7 +647,7 @@ export function useAgentSocket() {
       audioRef.current.stop();
       wsRef.current?.close();
     };
-  }, [applySnapshot, pushToast, refreshData]);
+  }, [applySnapshot, pushToast, refreshData, refreshGoalPlans]);
 
   return {
     wsConnected,
@@ -659,6 +681,8 @@ export function useAgentSocket() {
     workspaceRoot,
     intelligenceOverview,
     refreshIntelligence,
+    goalPlans,
+    refreshGoalPlans,
     vaultEntries,
     refreshVault,
     setCdpChromeConnected,

@@ -18,6 +18,9 @@ Covered here, all offline (temp workspace, stub search):
   ids, non-bool `approved`, deciding a non-organise plan, and deciding
   twice are all rejected; `full_access` auto-applies (audited
   `auto_allowed`) instead of waiting.
+- Run 28: `list_goal_plans` — the dashboard panel's source: empty list,
+  newest-first summaries with the report stripped, and a decide
+  reflected in the next list read.
 """
 import json
 import os
@@ -195,7 +198,9 @@ class TestEngineApplyWiring(unittest.TestCase):
             eng.stop()
 
 
-class TestBackendGoalPlanApproval(unittest.TestCase):
+class _GoalPlanBackendHarness(unittest.TestCase):
+    """Shared bare-backend harness for the goal-plan backend tests."""
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.inbox = os.path.join(self.tmp.name, "inbox")
@@ -248,6 +253,7 @@ class TestBackendGoalPlanApproval(unittest.TestCase):
         self.assertTrue(started["ok"], started)
         return self._wait_for(started["planId"])
 
+class TestBackendGoalPlanApproval(_GoalPlanBackendHarness):
     def test_organise_plan_waits_for_approval_and_moves_nothing(self):
         record = self._organise_plan()
         self.assertEqual(record["status"], "awaiting_approval")
@@ -336,6 +342,46 @@ class TestBackendGoalPlanApproval(unittest.TestCase):
         lines = self._audit_lines()
         self.assertEqual(len(lines), 1)
         self.assertEqual(lines[0]["decision"], "auto_allowed")
+
+
+class TestListGoalPlans(_GoalPlanBackendHarness):
+    """Run 28: `list_goal_plans` — the dashboard panel's source.
+
+    The panel needs every recent plan (not just ids the tab already
+    knows, so a reload still shows an awaiting plan), newest first, and
+    without the full report payload — status + move lists only.
+    """
+
+    def test_empty_list(self):
+        backend = object.__new__(RosePcBackend)
+        backend._goal_plans = {}
+        backend._goal_plans_lock = threading.Lock()
+        self.assertEqual(backend.list_goal_plans(), {"ok": True, "plans": []})
+
+    def test_list_has_plan_without_report_newest_first_and_reflects_decision(self):
+        # Two organise plans, started one after the other.
+        first = self._organise_plan()
+        second = self._organise_plan()
+        listed = self.backend.list_goal_plans()
+        self.assertTrue(listed["ok"])
+        plans = listed["plans"]
+        self.assertEqual(len(plans), 2)
+        # Newest first.
+        self.assertEqual(plans[0]["id"], second["id"])
+        self.assertEqual(plans[1]["id"], first["id"])
+        # The full report is stripped — the panel never shows it and it
+        # can hold research text; status + move lists are what remain.
+        for plan in plans:
+            self.assertNotIn("report", plan)
+            self.assertEqual(plan["status"], "awaiting_approval")
+            self.assertEqual(len(plan["pendingMoves"]), 4)
+            self.assertEqual(plan["pendingTarget"], self.inbox)
+        # A decide is reflected in the next list read.
+        self.assertTrue(self.backend.decide_goal_plan(second["id"], True)["ok"])
+        listed = self.backend.list_goal_plans()["plans"]
+        self.assertEqual(listed[0]["status"], "applied")
+        self.assertEqual(len(listed[0]["appliedMoves"]), 4)
+        self.assertEqual(listed[1]["status"], "awaiting_approval")
 
 
 if __name__ == "__main__":

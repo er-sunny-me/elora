@@ -47,6 +47,8 @@ export function App() {
     workspaceRoot,
     intelligenceOverview,
     refreshIntelligence,
+    goalPlans,
+    refreshGoalPlans,
     vaultEntries,
     refreshVault,
     setCdpChromeConnected,
@@ -277,6 +279,8 @@ export function App() {
             mode={mode}
             overview={intelligenceOverview}
             workspaceRoot={workspaceRoot}
+            goalPlans={goalPlans}
+            onRefreshGoalPlans={refreshGoalPlans}
             onRefresh={refreshIntelligence}
             onToast={pushToast}
           />

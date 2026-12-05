@@ -150,6 +150,18 @@ export const api = {
       `/api/intelligence/overview?q=${encodeURIComponent(q)}&project=${encodeURIComponent(project)}`
     ),
   exportIntelligenceData: () => requestJson<Record<string, unknown>>("/api/intelligence/export"),
+  listGoalPlans: () =>
+    requestJson<{ ok: boolean; plans: import("./types").GoalPlan[] }>("/api/intelligence/plan_goals"),
+  startGoalPlan: (goal: string) =>
+    requestJson<{ ok: boolean; planId?: string; status?: string; error?: string }>("/api/intelligence/plan_goal", {
+      method: "POST",
+      body: JSON.stringify({ goal }),
+    }),
+  decideGoalPlan: (id: string, approved: boolean) =>
+    requestJson<{ ok: boolean; status?: string; error?: string }>("/api/intelligence/plan_goal/decision", {
+      method: "POST",
+      body: JSON.stringify({ id, approved }),
+    }),
   updateIntelligenceControls: (updates: Record<string, unknown>) =>
     requestJson<{ ok: boolean }>("/api/intelligence/controls", {
       method: "POST",

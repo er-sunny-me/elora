@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Activity,
   Brain,
@@ -21,15 +21,32 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api";
-import type { IntelligenceOverview, UiMode } from "../types";
+import type { GoalPlan, IntelligenceOverview, UiMode } from "../types";
 
 interface IntelligencePanelProps {
   mode: UiMode;
   overview: IntelligenceOverview | null;
   workspaceRoot?: string;
+  goalPlans: GoalPlan[];
+  onRefreshGoalPlans: () => Promise<void>;
   onRefresh: () => Promise<void>;
   onToast: (level: "info" | "warn" | "error", msg: string) => void;
 }
+
+// Run 28: the Goal Plans panel. A plan's status is backend-owned
+// (running / awaiting_approval / applied / partially_applied / declined /
+// failed / completed) — the labels below only render it, never decide it.
+const PLAN_STATUS_LABEL: Record<string, string> = {
+  running: "Running…",
+  awaiting_approval: "Awaiting approval",
+  applied: "Applied",
+  partially_applied: "Partially applied",
+  declined: "Declined",
+  failed: "Failed",
+  completed: "Completed",
+};
+
+const planBasename = (p: string) => p.split(/[\\/]/).pop() || p;
 
 type SubView = "graph" | "temporal" | "goals" | "model" | "recs" | "quality";
 
@@ -37,6 +54,8 @@ export function IntelligencePanel({
   mode,
   overview,
   workspaceRoot,
+  goalPlans,
+  onRefreshGoalPlans,
   onRefresh,
   onToast,
 }: IntelligencePanelProps) {
@@ -44,6 +63,15 @@ export function IntelligencePanel({
   const [goalTitle, setGoalTitle] = useState("");
   const [goalHorizon, setGoalHorizon] = useState("short_term");
   const [goalProject, setGoalProject] = useState("");
+  const [planGoal, setPlanGoal] = useState("");
+  const [startingPlan, setStartingPlan] = useState(false);
+  const [decidingPlanId, setDecidingPlanId] = useState<string | null>(null);
+
+  // The hook also loads plans on (re)connect and on goal_plan_finished —
+  // this covers opening the Intelligence tab after plans already exist.
+  useEffect(() => {
+    void onRefreshGoalPlans();
+  }, [onRefreshGoalPlans]);
   const [editingEntryId, setEditingEntryId] = useState<number | null>(null);
   const [editValue, setEditValue] = useState("");
   const [newPrefKey, setNewPrefKey] = useState("");
@@ -116,6 +144,38 @@ export function IntelligencePanel({
       onToast("info", `Goal added: ${clean}`);
     } catch (e) {
       onToast("error", e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handleStartPlan = async () => {
+    const clean = planGoal.trim();
+    if (!clean || startingPlan) return;
+    setStartingPlan(true);
+    try {
+      const res = await api.startGoalPlan(clean);
+      if (!res.ok) throw new Error(res.error || "Could not start plan");
+      setPlanGoal("");
+      await onRefreshGoalPlans();
+      onToast("info", "Goal plan started — it will appear below when it finishes.");
+    } catch (e) {
+      onToast("error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setStartingPlan(false);
+    }
+  };
+
+  const handleDecidePlan = async (planId: string, approved: boolean) => {
+    if (decidingPlanId) return;
+    setDecidingPlanId(planId);
+    try {
+      const res = await api.decideGoalPlan(planId, approved);
+      if (!res.ok) throw new Error(res.error || "Decision failed");
+      await onRefreshGoalPlans();
+      onToast("info", approved ? "Plan approved — file moves applied." : "Plan declined — nothing was moved.");
+    } catch (e) {
+      onToast("error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setDecidingPlanId(null);
     }
   };
 
@@ -487,6 +547,137 @@ export function IntelligencePanel({
                 </div>
               ))
             )}
+          </div>
+
+          {/* Goal Plans (Run 26 start, Run 27 approval gate, Run 28 panel) —
+              multi-step plans. An organise plan stops at awaiting_approval
+              with its file moves listed here; Approve applies them through
+              the registry (never overwrites), Decline moves nothing. */}
+          <div style={{ marginTop: 18, paddingTop: 14, borderTop: "1px solid var(--border-subtle)" }}>
+            <div className="panel-header" style={{ marginBottom: 10 }}>
+              <div className="panel-title">
+                <Target size={14} /> Goal Plans ({goalPlans.length})
+              </div>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                style={{ padding: "4px 8px", fontSize: 11 }}
+                onClick={() => void onRefreshGoalPlans()}
+                title="Refresh goal plans"
+              >
+                <RefreshCw size={12} /> Refresh
+              </button>
+            </div>
+
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
+              <input
+                className="field"
+                style={{ flex: 2, minWidth: 220 }}
+                value={planGoal}
+                onChange={(e) => setPlanGoal(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void handleStartPlan();
+                }}
+                placeholder="Run a multi-step plan (e.g. Organize my Downloads folder)"
+              />
+              <button
+                type="button"
+                className="btn btn-cyan"
+                disabled={startingPlan || !planGoal.trim()}
+                onClick={() => void handleStartPlan()}
+              >
+                <Play size={14} /> {startingPlan ? "Starting…" : "Run Plan"}
+              </button>
+            </div>
+
+            <div className="list-stack">
+              {goalPlans.length === 0 ? (
+                <div style={{ fontSize: 13, color: "var(--text-muted)" }}>
+                  No goal plans yet — run one above. Organise plans pause here for your approval before moving any file.
+                </div>
+              ) : (
+                goalPlans.map((plan) => {
+                  const awaiting = plan.status === "awaiting_approval";
+                  const pending = plan.pendingMoves || [];
+                  const applied = plan.appliedMoves || [];
+                  const skipped = plan.skippedMoves || [];
+                  const deciding = decidingPlanId === plan.id;
+                  return (
+                    <div key={plan.id} className="list-card">
+                      <div style={{ flex: 1 }}>
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                          <span className="pill-badge" style={{ fontSize: 10 }}>
+                            {(PLAN_STATUS_LABEL[plan.status] || plan.status).toUpperCase()}
+                          </span>
+                          <strong style={{ fontSize: 13 }}>{plan.goal}</strong>
+                          <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                            {new Date(plan.startedAt).toLocaleString()}
+                          </span>
+                        </div>
+                        {plan.error && (
+                          <div style={{ fontSize: 12, color: "#f87171", marginTop: 4 }}>{plan.error}</div>
+                        )}
+                        {awaiting && pending.length > 0 && (
+                          <div style={{ marginTop: 8 }}>
+                            <div style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 4 }}>
+                              {pending.length} file move{pending.length === 1 ? "" : "s"} waiting for approval
+                              {plan.pendingTarget ? ` — target: ${plan.pendingTarget}` : ""}:
+                            </div>
+                            {pending.map((m, i) => (
+                              <div
+                                key={`${m.from}-${i}`}
+                                style={{ fontSize: 12, fontFamily: "var(--font-mono)", color: "var(--text-secondary)", marginTop: 2 }}
+                                title={`${m.from} → ${m.to}`}
+                              >
+                                {planBasename(m.from)} → {m.category ? `${m.category}/` : ""}
+                                {planBasename(m.to)}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                        {!awaiting && (applied.length > 0 || skipped.length > 0) && (
+                          <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 6 }}>
+                            {applied.length > 0 && `${applied.length} move${applied.length === 1 ? "" : "s"} applied`}
+                            {applied.length > 0 && skipped.length > 0 && " · "}
+                            {skipped.length > 0 &&
+                              `${skipped.length} skipped${skipped[0]?.reason ? ` (${skipped[0].reason})` : ""}`}
+                          </div>
+                        )}
+                        {plan.status === "declined" && (
+                          <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 6 }}>
+                            Declined — no files were moved.
+                          </div>
+                        )}
+                      </div>
+                      {awaiting && (
+                        <div style={{ display: "flex", gap: 6 }}>
+                          <button
+                            type="button"
+                            className="btn btn-primary"
+                            style={{ padding: "5px 10px", fontSize: 11 }}
+                            disabled={deciding}
+                            onClick={() => void handleDecidePlan(plan.id, true)}
+                            title="Approve — apply the listed file moves"
+                          >
+                            <Check size={12} /> {deciding ? "…" : "Approve"}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-danger"
+                            style={{ padding: "5px 10px", fontSize: 11 }}
+                            disabled={deciding}
+                            onClick={() => void handleDecidePlan(plan.id, false)}
+                            title="Decline — move nothing"
+                          >
+                            <X size={12} /> Decline
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
           </div>
 
           {/* Tracked Projects, History & Coding Agent Sessions */}

@@ -407,6 +407,20 @@ class RosePcBackend:
             return {"ok": False, "error": f"unknown goal plan id '{plan_id}'"}
         return {"ok": True, **dict(record)}
 
+    def list_goal_plans(self) -> Dict[str, Any]:
+        """Recent goal-plan summaries for the dashboard (Run 28).
+
+        Same records as :meth:`get_goal_plan`, newest first, but WITHOUT
+        the full ``report`` — the report can hold research text and step
+        results the panel never shows; the panel needs the status and the
+        move lists only. The full record (with report) is still available
+        per plan via :meth:`get_goal_plan`.
+        """
+        with self._goal_plans_lock:
+            records = sorted(self._goal_plans.values(), key=lambda r: r["startedAt"], reverse=True)
+        plans = [{k: v for k, v in record.items() if k != "report"} for record in records]
+        return {"ok": True, "plans": plans}
+
     @staticmethod
     def _pending_organise_moves(report: Any) -> Optional[Dict[str, Any]]:
         """The unapplied move list from an organise plan's report, or None.
@@ -1616,6 +1630,13 @@ def make_http_handler(backend: RosePcBackend):
                 plan_id = (qs.get("id") or [""])[0]
                 res = backend.get_goal_plan(plan_id)
                 self._send_json(200 if res.get("ok") else 404, res)
+                return
+            if path == "/api/intelligence/plan_goals":
+                # Run 28: the dashboard's Goal Plans panel lists the recent
+                # plans (newest first, report stripped) so awaiting_approval
+                # plans survive a page reload — a single-plan GET alone
+                # could only show ids the tab already knew.
+                self._send_json(200, backend.list_goal_plans())
                 return
             if path == "/api/workspace":
                 self._send_json(200, backend.workspace_info)
