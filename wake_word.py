@@ -29,11 +29,20 @@ class WakeWordDetector:
         threshold: float = 0.45,
         mode: str = "both",
         cooldown_sec: float = 3.0,
+        confirm_ramp: float = 0.15,
     ):
         self.models_dir = models_dir
         self.threshold = float(threshold)
         self.mode = mode  # "both", "hey_jarvis", "hey_rose"
         self.cooldown_sec = float(cooldown_sec)
+        # False-positive guard: a frame that crosses `threshold` only
+        # triggers if a NEIGHBOURING frame (the one before it, or the next
+        # one if the previous was cold) scores >= `confirm_ramp` for the
+        # SAME word. Measured on the verified test set: a genuine phrase
+        # ramps up/down (neighbours 0.1-0.9), while a transient noise spike
+        # is one hot frame with ~0.001 neighbours. 0 disables the guard
+        # (old single-frame behaviour).
+        self.confirm_ramp = float(confirm_ramp)
 
         self._lock = threading.Lock()
         self._loaded = False
@@ -49,6 +58,13 @@ class WakeWordDetector:
         self._warmup = 0
         self._last_trigger_ts = 0.0
         self.last_scores: Dict[str, float] = {}
+        # Lifetime counters (reset() does not clear these — they describe
+        # the detector, not the current audio buffers).
+        self.stats: Dict[str, int] = {"triggers": 0, "suppressed_spikes": 0}
+        # Guard state: previous scored frame's scores, and a threshold
+        # crossing waiting one frame for its ramp confirmation.
+        self._prev_scores: Dict[str, float] = {}
+        self._pending: Optional[tuple] = None  # (label, score)
 
     def is_available(self) -> bool:
         if ort is None:
@@ -94,6 +110,8 @@ class WakeWordDetector:
             self._feat_buffer.fill(0.0)
             self._warmup = 0
             self.last_scores = {}
+            self._prev_scores = {}
+            self._pending = None
 
     def _active_labels(self) -> set:
         m = (self.mode or "both").strip().lower()
@@ -157,21 +175,59 @@ class WakeWordDetector:
 
                 self.last_scores = scores
                 now = time.monotonic()
-                if scores and (now - self._last_trigger_ts) >= self.cooldown_sec:
+                if scores:
                     best_label = max(scores, key=scores.get)  # type: ignore[arg-type]
                     best_score = scores[best_label]
-                    if best_score >= self.threshold:
-                        self._last_trigger_ts = now
-                        triggered = {
-                            "detected": True,
-                            "word": best_label,
-                            "score": best_score,
-                            "scores": scores,
-                        }
-                        # Reset buffers so the trailing wake phrase doesn't re-trigger immediately
-                        self._pcm_queue = np.empty(0, dtype=np.int16)
-                        self._feat_buffer.fill(0.0)
-                        self._warmup = 0
-                        break
+                    confirmed_by: Optional[str] = None
+                    # Resolve a pending threshold-crossing with this frame:
+                    # the frame after the peak confirms it if the same word
+                    # still scores >= confirm_ramp (rising/falling ramp).
+                    if self._pending is not None:
+                        p_label, p_score = self._pending
+                        if scores.get(p_label, 0.0) >= self.confirm_ramp:
+                            confirmed_by = "ramp_next"
+                            best_label, best_score = p_label, p_score
+                        else:
+                            # Lone hot frame with cold neighbours: spike.
+                            self.stats["suppressed_spikes"] += 1
+                        self._pending = None
+                    if confirmed_by is None and best_score >= self.threshold:
+                        if self.confirm_ramp <= 0:
+                            confirmed_by = "guard_off"
+                        elif self._prev_scores.get(best_label, 0.0) >= self.confirm_ramp:
+                            confirmed_by = "ramp_prev"
+                        else:
+                            # Real phrase whose ramp follows the peak — wait
+                            # one frame before deciding.
+                            self._pending = (best_label, best_score)
+                    if confirmed_by is not None:
+                        if (now - self._last_trigger_ts) >= self.cooldown_sec:
+                            self._last_trigger_ts = now
+                            self.stats["triggers"] += 1
+                            triggered = {
+                                "detected": True,
+                                "word": best_label,
+                                "score": best_score,
+                                "scores": scores,
+                                "confirmed_by": confirmed_by,
+                            }
+                            self._prev_scores = {}
+                            self._pending = None
+                            # Reset buffers so the trailing wake phrase doesn't re-trigger immediately
+                            self._pcm_queue = np.empty(0, dtype=np.int16)
+                            self._feat_buffer.fill(0.0)
+                            self._warmup = 0
+                            break
+                        # Confirmed but in cooldown: drop it quietly — it was
+                        # a real confirmation, not a suppressed spike.
+                        self._pending = None
+                    self._prev_scores = scores
+                else:
+                    # No scores this frame (no active models): a pending
+                    # candidate can never confirm.
+                    if self._pending is not None:
+                        self.stats["suppressed_spikes"] += 1
+                        self._pending = None
+                    self._prev_scores = {}
 
             return triggered
