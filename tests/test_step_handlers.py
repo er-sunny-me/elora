@@ -1147,6 +1147,145 @@ class TestCompareHandlers(unittest.TestCase):
             "shared",
         )
 
+    def test_fact_side_as_opposed_to_contrast(self):
+        # Run 49: Run 48 limitation (9) — "as opposed to" was a clause
+        # preceder but not a three-word lookback phrase, so "The former
+        # as opposed to the latter wins." stayed shared: the latter was
+        # already the object (the two-word lookback catches it via
+        # "opposed" in the preceders) but the former read nothing, so
+        # no subject was recovered. The probe measured it before the
+        # change (shared, detail ("shared", "unattributed"), kind of
+        # the former ""). The phrase now joins the three-word lookback,
+        # the forward parenthetical skip and the markers — so the true
+        # subject is recovered, both directions:
+        self.assertEqual(
+            _fact_side("The former as opposed to the latter wins.", "Gemini 4", "Claude Opus"),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side("The latter as opposed to the former wins.", "Gemini 4", "Claude Opus"),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side_detail(
+                "The former as opposed to the latter wins.", "Gemini 4", "Claude Opus"
+            ),
+            ("a", "pronoun"),
+        )
+        self.assertEqual(
+            _fact_side_detail(
+                "The latter as opposed to the former wins.", "Gemini 4", "Claude Opus"
+            ),
+            ("b", "pronoun"),
+        )
+        # Same shape via a parenthetical contrast, and with other verbs:
+        self.assertEqual(
+            _fact_side("The former, as opposed to the latter, wins.", "Gemini 4", "Claude Opus"),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side("The latter, as opposed to the former, is faster.", "Gemini 4", "Claude Opus"),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side("The former as opposed to the latter is faster.", "Gemini 4", "Claude Opus"),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The latter as opposed to the former writes careful code.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        # Adverbs on either side of the phrase still read through:
+        self.assertEqual(
+            _fact_side(
+                "The former clearly as opposed to the latter wins.", "Gemini 4", "Claude Opus"
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former as opposed to the latter clearly wins.", "Gemini 4", "Claude Opus"
+            ),
+            "a",
+        )
+        # Ordinals, including one whose only comparative marker is the
+        # phrase itself ("runs" is a verb, not a marker — and
+        # "opposed" matches no other marker, so the phrase has to
+        # supply the context, Run 49):
+        self.assertEqual(
+            _fact_side("The first as opposed to the second wins.", "Gemini 4", "Claude Opus"),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side("The first as opposed to the second runs.", "Gemini 4", "Claude Opus"),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side("The second as opposed to the first runs.", "Gemini 4", "Claude Opus"),
+            "b",
+        )
+        # A fronted phrase does not steal the subject — the latter
+        # really wins here:
+        self.assertEqual(
+            _fact_side("As opposed to the former, the latter wins.", "Gemini 4", "Claude Opus"),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side("As opposed to the latter, the former wins.", "Gemini 4", "Claude Opus"),
+            "a",
+        )
+        # An object pointer on its own still attributes nothing:
+        self.assertEqual(
+            _fact_side("It is cheap, as opposed to the latter.", "Gemini 4", "Claude Opus"),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side_detail(
+                "It is cheap, as opposed to the latter.", "Gemini 4", "Claude Opus"
+            ),
+            ("shared", "unattributed"),
+        )
+        # The marker does not leak onto sequence language: "step" is
+        # no pointer follower, so the phrase alone cannot attribute.
+        self.assertEqual(
+            _fact_side(
+                "The first step runs as opposed to the download.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        # The phrase only skips when it points at the other side —
+        # "the download" is not a pointer, and neither is "the
+        # other" (the skip names pointer words only, same as every
+        # earlier phrase), so nothing is read through.
+        self.assertEqual(
+            _fact_side(
+                "The former as opposed to the download wins.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former as opposed to the other wins.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        # A bare phrase with no verb after it fails closed.
+        self.assertEqual(
+            _fact_side("The former as opposed to the latter.", "Gemini 4", "Claude Opus"),
+            "shared",
+        )
+        # "opposed" as a genuine verb is not stolen by the skip:
+        # "The former opposed the latter." still lands on A via the
+        # Run 41 shape rule ("opposed" followed by "the latter").
+        self.assertEqual(
+            _fact_side("The former opposed the latter.", "Gemini 4", "Claude Opus"),
+            "a",
+        )
+
     def test_fact_side_pointer_unknown_verb_structural_object(self):
         # Run 41: Run 40 limitation (9) — a verb the list does not know
         # ("The latter outshines the other.") failed closed to shared.
@@ -1714,6 +1853,40 @@ class TestCompareHandlers(unittest.TestCase):
         self.assertEqual(kind("In favour of the former, the latter wins.", "latter"), "verb")
         self.assertEqual(kind("In favour of the former, the latter wins.", "former"), "preceded")
         self.assertEqual(kind("In favor of the former, the latter wins.", "latter"), "verb")
+        # Run 49: "as opposed to" — same three-word shape. The probe
+        # measured the bug before the change: the latter was already
+        # "preceded" (via "opposed" in the preceders) while the former
+        # read nothing, so the fact stayed shared.
+        self.assertEqual(kind("The former as opposed to the latter wins.", "former"), "verb")
+        self.assertEqual(kind("The former as opposed to the latter wins.", "latter"), "preceded")
+        self.assertEqual(kind("The latter as opposed to the former wins.", "latter"), "verb")
+        self.assertEqual(kind("The latter as opposed to the former wins.", "former"), "preceded")
+        self.assertEqual(kind("The former as opposed to the latter is faster.", "former"), "verb")
+        self.assertEqual(kind("The former as opposed to the latter is faster.", "latter"), "preceded")
+        # The object half of a parenthetical "as opposed to" is
+        # "preceded" too; the subject half reads its verb through it.
+        self.assertEqual(kind("The former, as opposed to the latter, wins.", "former"), "verb")
+        self.assertEqual(kind("The former, as opposed to the latter, wins.", "latter"), "preceded")
+        self.assertEqual(kind("The latter, as opposed to the former, is faster.", "latter"), "verb")
+        self.assertEqual(kind("The latter, as opposed to the former, is faster.", "former"), "preceded")
+        # Adverbs on either side of the phrase still read through.
+        self.assertEqual(kind("The former clearly as opposed to the latter wins.", "former"), "verb")
+        self.assertEqual(kind("The former as opposed to the latter clearly wins.", "former"), "verb")
+        # A fronted "as opposed to" phrase does not steal the
+        # subject: the latter reads its verb, and the fronted pointer
+        # itself is the object of its own phrase.
+        self.assertEqual(kind("As opposed to the former, the latter wins.", "latter"), "verb")
+        self.assertEqual(kind("As opposed to the former, the latter wins.", "former"), "preceded")
+        self.assertEqual(kind("As opposed to the latter, the former wins.", "former"), "verb")
+        # The phrase only skips when it points at the other side, and
+        # a bare phrase with no verb after it fails closed.
+        self.assertEqual(kind("The former as opposed to the download wins.", "former"), "")
+        self.assertEqual(kind("The former as opposed to the other wins.", "former"), "")
+        self.assertEqual(kind("The former as opposed to the latter.", "former"), "")
+        self.assertEqual(kind("The former as opposed to the latter.", "latter"), "preceded")
+        # "opposed" as a genuine verb is not stolen: the Run 41 shape
+        # rule still reads it ("opposed" followed by "the latter").
+        self.assertEqual(kind("The former opposed the latter.", "former"), "verb")
         # The phrase only skips when it points at the other side, and
         # a bare phrase with no verb after it fails closed.
         self.assertEqual(kind("The former in favour of the download wins.", "former"), "")
@@ -2502,6 +2675,25 @@ class TestCompareHandlers(unittest.TestCase):
         self.assertEqual(
             _scrub_pointer_clause("In favour of the latter."), "In favour of the latter."
         )
+        # Run 49: "as opposed to" clauses scrub the same way, trailing
+        # and leading (the clause preceder already wrote the phrase
+        # out in full before this run — the scrub needed no change).
+        self.assertEqual(
+            _scrub_pointer_clause("It is cheap, as opposed to the latter."), "It is cheap"
+        )
+        self.assertEqual(
+            _scrub_pointer_clause("As opposed to the latter, it is cheap."), "it is cheap."
+        )
+        # A mid-sentence "as opposed to" clause is NOT stripped — fail closed.
+        self.assertEqual(
+            _scrub_pointer_clause("It is cheap, as opposed to the latter, and fast."),
+            "It is cheap, as opposed to the latter, and fast.",
+        )
+        # A bare "as opposed to" clause leaves nothing meaningful: the
+        # original comes back, so the fact degrades to the old behaviour.
+        self.assertEqual(
+            _scrub_pointer_clause("As opposed to the latter."), "As opposed to the latter."
+        )
         # A mid-sentence "in place of" clause is NOT stripped — fail closed.
         self.assertEqual(
             _scrub_pointer_clause("It is cheap, in place of the latter, and fast."),
@@ -2548,6 +2740,12 @@ class TestCompareHandlers(unittest.TestCase):
         self.assertEqual(_object_pointer_side("It is cheap, in favour of the former.", a, b), "a")
         self.assertEqual(_object_pointer_side("It is cheap, in favor of the latter.", a, b), "b")
         self.assertEqual(_object_pointer_side("It is cheap, in favor of the former.", a, b), "a")
+        # Run 49: the "as opposed to" object pointer is an exclusion
+        # the same way — it already was before this run (the latter's
+        # kind was already "preceded" via "opposed"), pinned so the
+        # level-2 change cannot silently break it.
+        self.assertEqual(_object_pointer_side("It is cheap, as opposed to the latter.", a, b), "b")
+        self.assertEqual(_object_pointer_side("It is cheap, as opposed to the former.", a, b), "a")
         # A subject pointer is not an object pointer, even with an
         # object pointer in the same fact — level 2 owns those.
         self.assertEqual(_object_pointer_side("The former is faster than the latter.", a, b), "")
@@ -2864,6 +3062,35 @@ class TestCompareHandlers(unittest.TestCase):
         self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (2, 2, 1))
         self.assertEqual(out["sideAFacts"][1]["fact"], "The former in favour of the latter wins.")
         self.assertEqual(out["sideBFacts"][1]["fact"], "The latter in favor of the former wins.")
+        self.assertEqual(out["sharedFacts"][0]["fact"], "It does something.")
+        self.assertEqual(out["confidence"], 0.7)
+
+    def test_compare_items_as_opposed_to_pointer_facts(self):
+        # Run 49, end to end: a subject pointer plus an "as opposed
+        # to" object pointer lands on the subject's side through
+        # level 2 — no embedder needed. Before Run 49 these facts
+        # stayed shared (the object pointer was already the object,
+        # but the subject pointer read nothing, probe-measured).
+        facts = {
+            "facts": [
+                {"fact": "Gemini 4 is fast and cheap.", "source": "Gemini 4 speed"},
+                {"fact": "Claude Opus writes careful code.", "source": "Claude Opus coding"},
+                {"fact": "The former as opposed to the latter wins.", "source": "AI news roundup"},
+                {"fact": "The latter as opposed to the former wins.", "source": "AI news roundup"},
+                {"fact": "It does something.", "source": "AI news roundup"},
+            ],
+            "factCount": 5,
+        }
+        out = self.registry.default_handler(
+            "compare_items",
+            _threaded_input(
+                "Compare Gemini 4 with Claude Opus — sort the gathered facts by side",
+                {"extract_facts": facts},
+            ),
+        )
+        self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (2, 2, 1))
+        self.assertEqual(out["sideAFacts"][1]["fact"], "The former as opposed to the latter wins.")
+        self.assertEqual(out["sideBFacts"][1]["fact"], "The latter as opposed to the former wins.")
         self.assertEqual(out["sharedFacts"][0]["fact"], "It does something.")
         self.assertEqual(out["confidence"], 0.7)
 

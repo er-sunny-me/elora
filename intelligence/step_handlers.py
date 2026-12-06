@@ -495,6 +495,13 @@ _COMPARATIVE_MARKERS = (
     # American spellings both, and the same hole: "The first in
     # favour of the second runs." has no other marker ("favour" /
     # "favor" matches nothing else in the list).
+    # Run 49: "as opposed to" joins them too — the same three-word
+    # shape, and the same hole: "The first as opposed to the second
+    # runs." has no other marker ("runs" is a verb, not a marker,
+    # and "opposed" matches nothing else in the list — "opposed" is
+    # a preceder, not a marker). The "wins" cases already had a
+    # marker ("wins" is one), so the marker entry only matters for
+    # the ordinal facts whose only marker is the phrase itself.
     # A marker anywhere in the fact counts, and the kind gate still
     # protects sequence facts — "The first step runs in place of
     # the download." stays shared because "step" is no pointer
@@ -504,6 +511,7 @@ _COMPARATIVE_MARKERS = (
     r"\bin\s+preference\s+to\b",
     r"\bin\s+favour\s+of\b",
     r"\bin\s+favor\s+of\b",
+    r"\bas\s+opposed\s+to\b",
     r"\bdifference\b",
     r"\bdiffers?\b",
     r"\badvantage\b",
@@ -709,6 +717,34 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
     ``_LY_NON_ADVERBS``), and no existing marker matches either
     spelling, so each needs its own marker entry.
 
+    Run 49: "as opposed to" — the same three-word shape, and a
+    milder version of the same bug the probe measured before the
+    change: "The former as opposed to the latter wins." stayed
+    shared, not wrong-side — the latter was already the object
+    (the two-word lookback catches it via "opposed" in
+    ``_POINTER_PRECEDERS``), but the former read nothing, so no
+    subject was recovered. It joins the three-word lookback (belt
+    and braces — the backward half already worked), the forward
+    parenthetical skip (the half that was actually missing), and
+    the markers — "The former as opposed to the latter wins." is
+    side A, "The latter as opposed to the former wins." is side B,
+    and "The first as opposed to the second runs." (whose only
+    marker is the phrase itself) consults its ordinals. The clause
+    scrub needed no change: ``_POINTER_CLAUSE_PRECEDER`` already
+    writes the phrase out in full, so "It is cheap, as opposed to
+    the latter." was already scrubbed and excluded on side B before
+    this run (probe-measured). A fronted phrase ("As opposed to
+    the former, the latter wins.") still leaves the latter its
+    subject: the fronted pointer itself is read as the object of
+    its own phrase (kind "preceded", via "opposed"), while the
+    fact lands on B. "as" / "opposed" / "to" collide with no word
+    the gate reads as a verb or noun (verified programmatically
+    before the edit — "opposed" is a preceder, "oppose" is not in
+    ``_POINTER_VERBS``, so the skip cannot steal a genuine verb:
+    "The former opposed the latter." still lands on A via the Run
+    41 shape rule), and no existing marker matches the phrase, so
+    it needs its own marker entry.
+
     A parenthetical contrast is skipped: in "The latter, unlike the
     former, is faster." the word after "the latter" is "unlike", but the
     pointer's real follower is the verb after the parenthetical closes
@@ -736,12 +772,20 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
     # family (preference, not substitution). Run 48: "in favour of"
     # / "in favor of" join them too — same three-word shape,
     # preference family, British and American spellings both.
+    # Run 49: "as opposed to" joins them too — same three-word
+    # shape. Its backward half already worked before this run: the
+    # two-word lookback above catches it via "opposed" in
+    # ``_POINTER_PRECEDERS`` (probe-measured: the latter's kind was
+    # already "preceded"), so the three-word entry here is belt and
+    # braces — the list now names every contrast phrase in one
+    # place, and stays correct if the preceder set ever changes.
     if len(words_before) >= 3 and words_before[-3:] in (
         ["in", "place", "of"],
         ["in", "lieu", "of"],
         ["in", "preference", "to"],
         ["in", "favour", "of"],
         ["in", "favor", "of"],
+        ["as", "opposed", "to"],
     ):
         return "preceded"
     words_after = re.findall(r"[a-z0-9]+", text[match.end():])
@@ -761,9 +805,20 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
     # "in preference to" is skipped the same way ("in preference to
     # the latter" is five words, like the other two). Run 48: "in
     # favour of" / "in favor of" are skipped the same way too.
+    # Run 49: "as opposed to" is skipped the same way — "as opposed
+    # to the latter" is five words too. This is the half that was
+    # actually missing: the backward check already made the latter
+    # the object (via "opposed" in the preceders), but the former
+    # read nothing, so the fact stayed shared; skipping the phrase
+    # lets the former read "wins" and recover the subject. "opposed"
+    # is a preceder, not a verb ("oppose" is not in
+    # ``_POINTER_VERBS``), so the skip can never steal a genuine
+    # verb — "The former opposed the latter." still lands on A via
+    # the Run 41 shape rule ("opposed" followed by "the latter"),
+    # pinned by test.
     if (
         len(words_after) >= 5
-        and words_after[0:3] in (["in", "place", "of"], ["in", "lieu", "of"], ["in", "preference", "to"], ["in", "favour", "of"], ["in", "favor", "of"])
+        and words_after[0:3] in (["in", "place", "of"], ["in", "lieu", "of"], ["in", "preference", "to"], ["in", "favour", "of"], ["in", "favor", "of"], ["as", "opposed", "to"])
         and words_after[3] == "the"
         and words_after[4] in _POINTER_WORDS
     ):
