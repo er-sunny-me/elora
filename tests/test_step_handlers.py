@@ -1008,6 +1008,145 @@ class TestCompareHandlers(unittest.TestCase):
             "shared",
         )
 
+    def test_fact_side_in_favour_of_contrast(self):
+        # Run 48: Run 47 limitation (9) — "in favour of" / "in favor
+        # of" was not a contrast phrase, so "The former in favour of
+        # the latter wins." landed on the WRONG side (B): the latter
+        # misread "wins" as its own subject, the same shape as the
+        # old rather/instead bug. The probe measured it before the
+        # change (side b, detail ("b", "pronoun"), kind of the former
+        # ""). Both spellings now join the three-word lookback, the
+        # forward parenthetical skip, the markers and the clause
+        # scrub — so the true subject is recovered, both directions,
+        # both spellings:
+        self.assertEqual(
+            _fact_side("The former in favour of the latter wins.", "Gemini 4", "Claude Opus"),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side("The latter in favour of the former wins.", "Gemini 4", "Claude Opus"),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side("The former in favor of the latter wins.", "Gemini 4", "Claude Opus"),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side("The latter in favor of the former wins.", "Gemini 4", "Claude Opus"),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side_detail(
+                "The former in favour of the latter wins.", "Gemini 4", "Claude Opus"
+            ),
+            ("a", "pronoun"),
+        )
+        self.assertEqual(
+            _fact_side_detail(
+                "The latter in favor of the former wins.", "Gemini 4", "Claude Opus"
+            ),
+            ("b", "pronoun"),
+        )
+        # Same shape via a parenthetical contrast, and with other verbs:
+        self.assertEqual(
+            _fact_side("The former, in favour of the latter, wins.", "Gemini 4", "Claude Opus"),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side("The latter, in favor of the former, is faster.", "Gemini 4", "Claude Opus"),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side("The former in favor of the latter is faster.", "Gemini 4", "Claude Opus"),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The latter in favour of the former writes careful code.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        # Adverbs on either side of the phrase still read through:
+        self.assertEqual(
+            _fact_side(
+                "The former clearly in favor of the latter wins.", "Gemini 4", "Claude Opus"
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former in favour of the latter clearly wins.", "Gemini 4", "Claude Opus"
+            ),
+            "a",
+        )
+        # Ordinals, including one whose only comparative marker is the
+        # phrase itself ("runs" is a verb, not a marker — and
+        # "favour" / "favor" matches no other marker, so the phrase
+        # has to supply the context, Run 48):
+        self.assertEqual(
+            _fact_side("The first in favour of the second wins.", "Gemini 4", "Claude Opus"),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side("The first in favor of the second runs.", "Gemini 4", "Claude Opus"),
+            "a",
+        )
+        # A fronted phrase does not steal the subject — the latter
+        # really wins here, both spellings:
+        self.assertEqual(
+            _fact_side("In favour of the former, the latter wins.", "Gemini 4", "Claude Opus"),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side("In favor of the former, the latter wins.", "Gemini 4", "Claude Opus"),
+            "b",
+        )
+        # An object pointer on its own still attributes nothing:
+        self.assertEqual(
+            _fact_side("It is cheap, in favour of the latter.", "Gemini 4", "Claude Opus"),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side("It is cheap, in favor of the latter.", "Gemini 4", "Claude Opus"),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side_detail(
+                "It is cheap, in favour of the latter.", "Gemini 4", "Claude Opus"
+            ),
+            ("shared", "unattributed"),
+        )
+        # The marker does not leak onto sequence language: "step" is
+        # no pointer follower, so the phrase alone cannot attribute.
+        self.assertEqual(
+            _fact_side(
+                "The first step runs in favour of the download.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The first step runs in favor of the download.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        # The phrase only skips when it points at the other side —
+        # "the download" is not a pointer, so nothing is read through.
+        self.assertEqual(
+            _fact_side(
+                "The former in favour of the download wins.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former in favor of the download wins.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+
     def test_fact_side_pointer_unknown_verb_structural_object(self):
         # Run 41: Run 40 limitation (9) — a verb the list does not know
         # ("The latter outshines the other.") failed closed to shared.
@@ -1545,6 +1684,44 @@ class TestCompareHandlers(unittest.TestCase):
         self.assertEqual(kind("The former in preference to the download wins.", "former"), "")
         self.assertEqual(kind("The former in preference to the latter.", "former"), "")
         self.assertEqual(kind("The former in preference to the latter.", "latter"), "preceded")
+        # Run 48: "in favour of" / "in favor of" — same three-word
+        # shape, preference family, British and American spellings
+        # both. The probe measured the bug before the change: the
+        # latter misread "wins" as its own subject while the former
+        # read nothing.
+        self.assertEqual(kind("The former in favour of the latter wins.", "former"), "verb")
+        self.assertEqual(kind("The former in favour of the latter wins.", "latter"), "preceded")
+        self.assertEqual(kind("The latter in favour of the former wins.", "latter"), "verb")
+        self.assertEqual(kind("The latter in favour of the former wins.", "former"), "preceded")
+        self.assertEqual(kind("The former in favor of the latter wins.", "former"), "verb")
+        self.assertEqual(kind("The former in favor of the latter wins.", "latter"), "preceded")
+        self.assertEqual(kind("The latter in favor of the former wins.", "latter"), "verb")
+        self.assertEqual(kind("The latter in favor of the former wins.", "former"), "preceded")
+        self.assertEqual(kind("The former in favour of the latter is faster.", "former"), "verb")
+        self.assertEqual(kind("The former in favour of the latter is faster.", "latter"), "preceded")
+        # The object half of a parenthetical "in favour of" is
+        # "preceded" too; the subject half reads its verb through it.
+        self.assertEqual(kind("The former, in favour of the latter, wins.", "former"), "verb")
+        self.assertEqual(kind("The former, in favour of the latter, wins.", "latter"), "preceded")
+        self.assertEqual(kind("The latter, in favor of the former, is faster.", "latter"), "verb")
+        self.assertEqual(kind("The latter, in favor of the former, is faster.", "former"), "preceded")
+        # Adverbs on either side of the phrase still read through.
+        self.assertEqual(kind("The former clearly in favor of the latter wins.", "former"), "verb")
+        self.assertEqual(kind("The former in favour of the latter clearly wins.", "former"), "verb")
+        # A fronted "in favour of" phrase does not steal the
+        # subject: the latter reads its verb, and the fronted pointer
+        # itself is the object of its own phrase.
+        self.assertEqual(kind("In favour of the former, the latter wins.", "latter"), "verb")
+        self.assertEqual(kind("In favour of the former, the latter wins.", "former"), "preceded")
+        self.assertEqual(kind("In favor of the former, the latter wins.", "latter"), "verb")
+        # The phrase only skips when it points at the other side, and
+        # a bare phrase with no verb after it fails closed.
+        self.assertEqual(kind("The former in favour of the download wins.", "former"), "")
+        self.assertEqual(kind("The former in favour of the latter.", "former"), "")
+        self.assertEqual(kind("The former in favour of the latter.", "latter"), "preceded")
+        self.assertEqual(kind("The former in favor of the download wins.", "former"), "")
+        self.assertEqual(kind("The former in favor of the latter.", "former"), "")
+        self.assertEqual(kind("The former in favor of the latter.", "latter"), "preceded")
         # The leak controls still hold with a new adverb in the
         # sentence: the role noun / step is the first word after the
         # pointer, so the skip never gets a chance to look past it.
@@ -2301,6 +2478,30 @@ class TestCompareHandlers(unittest.TestCase):
         self.assertEqual(
             _scrub_pointer_clause("In preference to the latter."), "In preference to the latter."
         )
+        # Run 48: "in favour of" / "in favor of" clauses scrub the
+        # same way, trailing and leading, both spellings.
+        self.assertEqual(
+            _scrub_pointer_clause("It is cheap, in favour of the latter."), "It is cheap"
+        )
+        self.assertEqual(
+            _scrub_pointer_clause("In favour of the latter, it is cheap."), "it is cheap."
+        )
+        self.assertEqual(
+            _scrub_pointer_clause("It is cheap, in favor of the former."), "It is cheap"
+        )
+        self.assertEqual(
+            _scrub_pointer_clause("In favor of the former, it is cheap."), "it is cheap."
+        )
+        # A mid-sentence "in favour of" clause is NOT stripped — fail closed.
+        self.assertEqual(
+            _scrub_pointer_clause("It is cheap, in favour of the latter, and fast."),
+            "It is cheap, in favour of the latter, and fast.",
+        )
+        # A bare "in favour of" clause leaves nothing meaningful: the
+        # original comes back, so the fact degrades to the old behaviour.
+        self.assertEqual(
+            _scrub_pointer_clause("In favour of the latter."), "In favour of the latter."
+        )
         # A mid-sentence "in place of" clause is NOT stripped — fail closed.
         self.assertEqual(
             _scrub_pointer_clause("It is cheap, in place of the latter, and fast."),
@@ -2341,6 +2542,12 @@ class TestCompareHandlers(unittest.TestCase):
         # exclusion the same way.
         self.assertEqual(_object_pointer_side("It is cheap, in preference to the latter.", a, b), "b")
         self.assertEqual(_object_pointer_side("It is cheap, in preference to the former.", a, b), "a")
+        # Run 48: the "in favour of" / "in favor of" object pointer is
+        # an exclusion the same way, both spellings.
+        self.assertEqual(_object_pointer_side("It is cheap, in favour of the latter.", a, b), "b")
+        self.assertEqual(_object_pointer_side("It is cheap, in favour of the former.", a, b), "a")
+        self.assertEqual(_object_pointer_side("It is cheap, in favor of the latter.", a, b), "b")
+        self.assertEqual(_object_pointer_side("It is cheap, in favor of the former.", a, b), "a")
         # A subject pointer is not an object pointer, even with an
         # object pointer in the same fact — level 2 owns those.
         self.assertEqual(_object_pointer_side("The former is faster than the latter.", a, b), "")
@@ -2628,6 +2835,35 @@ class TestCompareHandlers(unittest.TestCase):
         self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (2, 2, 1))
         self.assertEqual(out["sideAFacts"][1]["fact"], "The former in preference to the latter wins.")
         self.assertEqual(out["sideBFacts"][1]["fact"], "The latter in preference to the former wins.")
+        self.assertEqual(out["sharedFacts"][0]["fact"], "It does something.")
+        self.assertEqual(out["confidence"], 0.7)
+
+    def test_compare_items_in_favour_of_pointer_facts(self):
+        # Run 48, end to end: a subject pointer plus an "in favour of"
+        # / "in favor of" object pointer lands on the subject's side
+        # through level 2 — no embedder needed. Before Run 48 these
+        # facts landed on the WRONG side (the object pointer misread
+        # the clause verb as its own subject, probe-measured).
+        facts = {
+            "facts": [
+                {"fact": "Gemini 4 is fast and cheap.", "source": "Gemini 4 speed"},
+                {"fact": "Claude Opus writes careful code.", "source": "Claude Opus coding"},
+                {"fact": "The former in favour of the latter wins.", "source": "AI news roundup"},
+                {"fact": "The latter in favor of the former wins.", "source": "AI news roundup"},
+                {"fact": "It does something.", "source": "AI news roundup"},
+            ],
+            "factCount": 5,
+        }
+        out = self.registry.default_handler(
+            "compare_items",
+            _threaded_input(
+                "Compare Gemini 4 with Claude Opus — sort the gathered facts by side",
+                {"extract_facts": facts},
+            ),
+        )
+        self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (2, 2, 1))
+        self.assertEqual(out["sideAFacts"][1]["fact"], "The former in favour of the latter wins.")
+        self.assertEqual(out["sideBFacts"][1]["fact"], "The latter in favor of the former wins.")
         self.assertEqual(out["sharedFacts"][0]["fact"], "It does something.")
         self.assertEqual(out["confidence"], 0.7)
 
