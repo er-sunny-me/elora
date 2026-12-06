@@ -10,6 +10,7 @@ except Exception:
     winsound = None
 
 from src.memory.active_hours import is_within_active_hours, parse_active_hours
+from src.memory.cron_events import job_event_payload
 from src.memory.cron_timezone import now_in_timezone, resolve_timezone
 from src.memory.cron_retry import (
     MAX_RETRIES,
@@ -26,16 +27,25 @@ logger = logging.getLogger(__name__)
 # falls outside its active-hours window (the store already disabled it).
 SKIPPED_OUTSIDE_ACTIVE_HOURS = "skipped_outside_active_hours"
 
-#: Cron job lifecycle hook events (Run 85). OpenClaw has no cron hook
-#: events — its cron failures go to failure alerts (``src/cron/
+#: Cron job lifecycle hook events — the canonical names live in
+#: ``src/memory/cron_events.py`` (Run 86); they are re-exported here
+#: so existing imports keep working. OpenClaw has no cron hook events
+#: — its cron failures go to failure alerts (``src/cron/
 #: failure-notification-text.ts``) and webhooks (``cron:run-outcome-
 #: notice``) instead — so these names are Elora's own, in the same
 #: ``family:thing:verb`` shape as the rest of KNOWN_EVENTS. A hook may
 #: subscribe to any one of them, or to the ``cron:*`` family.
-CRON_JOB_TRIGGERED = "cron:job:triggered"
-CRON_JOB_SKIPPED = "cron:job:skipped"
-CRON_JOB_RETRY = "cron:job:retry"
-CRON_JOB_FAILED = "cron:job:failed"
+#:
+#: (Re-exported from cron_events: CRON_JOB_TRIGGERED, CRON_JOB_SKIPPED,
+#: CRON_JOB_RETRY, CRON_JOB_FAILED. The CRUD events CRON_JOB_CREATED /
+#: CRON_JOB_UPDATED / CRON_JOB_DELETED live there too; the store fires
+#: them — see ``src/memory/memory_store.py``.)
+from src.memory.cron_events import (  # noqa: F401  (re-exported)
+    CRON_JOB_FAILED,
+    CRON_JOB_RETRY,
+    CRON_JOB_SKIPPED,
+    CRON_JOB_TRIGGERED,
+)
 #: Skip reason for an active-hours skip (the only skip reason so far).
 SKIP_REASON_OUTSIDE_ACTIVE_HOURS = "outside_active_hours"
 
@@ -77,21 +87,11 @@ class PcCronScheduler:
     def _job_payload(job: Dict[str, Any], **extra: Any) -> Dict[str, Any]:
         """A hook payload for ``job``: identity + outcome fields only.
 
-        The job dict carries the reminder's instruction text, which a
-        hook must never see (the session-logger privacy rule — a hook
-        log is an audit trail, not a transcript). Only the id, the
-        title, the schedule shape and the event's own fields are passed
-        on; anything else the caller adds via ``extra`` must be equally
-        free of instruction text.
+        Delegates to the shared builder in ``cron_events`` (Run 86) so
+        the scheduler and the store can never drift apart on what a
+        hook is allowed to see — the instruction text stays out.
         """
-        payload: Dict[str, Any] = {
-            "jobId": job.get("id"),
-            "title": job.get("title"),
-            "scheduleType": job.get("schedule_type"),
-            "isRetry": bool(job.get("is_retry")),
-        }
-        payload.update(extra)
-        return payload
+        return job_event_payload(job, **extra)
 
     def _emit_event(self, event: str, payload: Dict[str, Any]) -> None:
         """Fire one lifecycle event at ``on_event``; never raises.
@@ -134,10 +134,21 @@ class PcCronScheduler:
             )
 
     def _disable_job(self, job_id: Any) -> None:
+        # Run 86: the store's public toggle_cron_job emits
+        # cron:job:updated — a user-facing mutation event. A disable
+        # here is scheduler bookkeeping (final failure), already
+        # covered by the cron:job:failed event, so it goes through the
+        # store's event-free internal setter when the store has one;
+        # pre-Run-86 store doubles only have toggle_cron_job, which
+        # never emits on its own anyway.
         try:
-            toggle = getattr(self.store, "toggle_cron_job", None)
-            if toggle is not None:
-                toggle(job_id, False)
+            setter = getattr(self.store, "_update_cron_job_enabled", None)
+            if setter is not None:
+                setter(job_id, False)
+            else:
+                toggle = getattr(self.store, "toggle_cron_job", None)
+                if toggle is not None:
+                    toggle(job_id, False)
         except Exception:
             logger.exception(
                 "cron scheduler could not disable failed job (job id=%s)", job_id

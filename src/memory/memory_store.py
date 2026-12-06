@@ -1,6 +1,7 @@
 from contextlib import contextmanager
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -10,7 +11,7 @@ import time
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -20,6 +21,12 @@ from src.memory.active_hours import (
     format_active_hours,
     is_minute_in_window,
     parse_active_hours,
+)
+from src.memory.cron_events import (
+    CRON_JOB_CREATED,
+    CRON_JOB_DELETED,
+    CRON_JOB_UPDATED,
+    job_event_payload,
 )
 from src.memory.cron_timezone import (
     normalize_timezone,
@@ -32,6 +39,8 @@ from src.memory.cron_stagger import (
     resolve_effective_stagger_ms,
     stable_stagger_offset_ms,
 )
+
+logger = logging.getLogger(__name__)
 
 LEGACY_DB_PATH = os.path.join(os.path.expanduser("~"), ".gema_pc", "gema_memory.db")
 LEGACY_ROSE_DB_PATH = os.path.join(os.path.expanduser("~"), ".rose_pc", "rose_memory.db")
@@ -481,15 +490,43 @@ def can_schedule_reach_active_hours(
 
 
 class MemoryVectorStore:
-    def __init__(self, db_path: Optional[str] = None, api_key_getter=None):
+    def __init__(self, db_path: Optional[str] = None, api_key_getter=None,
+                 on_event: Optional[Callable[[str, Dict[str, Any]], None]] = None):
         self.db_path = db_path if db_path is not None else get_workspace_paths()["db_path"]
         self.api_key_getter = api_key_getter or (lambda: "")
         self._lock = threading.RLock()
         self.intelligence_engine: Any = None
+        # Called (best-effort) with (event, payload) for every cron job
+        # CRUD event — created / updated / deleted (Run 86). The app
+        # wires this to the hook registry's fire-and-forget dispatch,
+        # like the scheduler's on_event (Run 85); the store never
+        # imports the registry itself, this stays a plain callback.
+        # None (the default) means the store behaves exactly as before.
+        self.on_event = on_event
         parent = os.path.dirname(os.path.abspath(self.db_path))
         if parent:
             os.makedirs(parent, exist_ok=True)
         self._init_db()
+
+    def _emit_cron_event(self, event: str, payload: Dict[str, Any]) -> None:
+        """Fire one cron CRUD event at ``on_event``; never raises.
+
+        A throwing event sink must not fail a create/toggle/delete
+        that already committed — the event is a side channel, the row
+        in cron_jobs is the record of truth. Emits always happen
+        after the write has committed and outside ``self._lock``, so a
+        slow sink can never hold the store lock.
+        """
+        if self.on_event is None:
+            return
+        try:
+            self.on_event(event, payload)
+        except Exception:
+            logger.exception(
+                "cron CRUD event %r failed (job id=%s); continuing",
+                event,
+                payload.get("jobId"),
+            )
 
     @contextmanager
     def _connect(self):
@@ -1182,6 +1219,22 @@ class MemoryVectorStore:
                         "UPDATE cron_jobs SET next_run_at = ? WHERE id = ?",
                         (next_run, jid),
                     )
+        # Run 86: the job now exists (committed above) — tell the hooks.
+        # The payload carries the stored values (stripped), never the
+        # instruction text. Every creation path goes through here
+        # (dashboard POST /api/cron, the agent tool, the macro
+        # scheduler), so one emit covers them all.
+        self._emit_cron_event(
+            CRON_JOB_CREATED,
+            job_event_payload(
+                {
+                    "id": jid,
+                    "title": title.strip(),
+                    "schedule_type": norm_type,
+                },
+                scheduleValue=schedule_value.strip(),
+            ),
+        )
         return {
             "ok": True,
             "id": jid,
@@ -1208,13 +1261,43 @@ class MemoryVectorStore:
             out.append(d)
         return out
 
-    def toggle_cron_job(self, job_id: int, enabled: bool) -> bool:
+    def _update_cron_job_enabled(self, job_id: int, enabled: bool) -> Optional[Dict[str, Any]]:
+        """Set a job's enabled flag; return its identity row, or None if missing.
+
+        Internal, event-free path (Run 86): the scheduler's
+        disable-on-final-failure is bookkeeping, not an owner mutation,
+        and the ``cron:job:failed`` event already describes it — so the
+        scheduler calls this instead of :meth:`toggle_cron_job`.
+        ``schedule_retry`` and ``poll_due_jobs`` change the flag with
+        their own SQL for the same reason and never come through here.
+        """
         with self._lock, self._connect() as conn:
-            cur = conn.execute(
+            row = conn.execute(
+                "SELECT id, title, schedule_type, schedule_value "
+                "FROM cron_jobs WHERE id = ?",
+                (int(job_id),),
+            ).fetchone()
+            if row is None:
+                return None
+            conn.execute(
                 "UPDATE cron_jobs SET enabled = ? WHERE id = ?",
                 (1 if enabled else 0, int(job_id)),
             )
-            return cur.rowcount > 0
+            return dict(row)
+
+    def toggle_cron_job(self, job_id: int, enabled: bool) -> bool:
+        # Run 86: the owner-facing mutation — enable / disable from the
+        # dashboard toggle or the agent tool. Fires cron:job:updated
+        # (with the new flag) after the write commits; a missing job
+        # returns False and fires nothing.
+        row = self._update_cron_job_enabled(job_id, enabled)
+        if row is None:
+            return False
+        self._emit_cron_event(
+            CRON_JOB_UPDATED,
+            job_event_payload(row, enabled=bool(enabled)),
+        )
+        return True
 
     def record_cron_run(self, job_id: int, outcome: str) -> None:
         with self._lock, self._connect() as conn:
@@ -1272,10 +1355,24 @@ class MemoryVectorStore:
             )
 
     def delete_cron_job(self, job_id: int) -> bool:
+        # Run 86: the owner-facing mutation — fires cron:job:deleted
+        # after the row (and its runs) are gone. The identity row is
+        # read before the DELETE so the event still knows the title and
+        # the schedule shape; a missing job returns False and fires
+        # nothing.
         with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT id, title, schedule_type, schedule_value "
+                "FROM cron_jobs WHERE id = ?",
+                (int(job_id),),
+            ).fetchone()
+            if row is None:
+                return False
             conn.execute("DELETE FROM cron_runs WHERE job_id=?", (job_id,))
-            cur = conn.execute("DELETE FROM cron_jobs WHERE id = ?", (int(job_id),))
-            return cur.rowcount > 0
+            conn.execute("DELETE FROM cron_jobs WHERE id = ?", (int(job_id),))
+            job = dict(row)
+        self._emit_cron_event(CRON_JOB_DELETED, job_event_payload(job))
+        return True
 
     def poll_due_jobs(self, now_ms: Optional[int] = None) -> List[Dict[str, Any]]:
         now = now_ms or int(time.time() * 1000)

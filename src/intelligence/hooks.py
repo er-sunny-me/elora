@@ -140,6 +140,14 @@ KNOWN_EVENTS = frozenset(
         "cron:job:skipped",
         "cron:job:retry",
         "cron:job:failed",
+        # Cron job CRUD (Run 86, same story — OpenClaw's mutations go
+        # through its cron service with a mutation-completion guard and
+        # config revisions, never to a hook; Elora's store fires these
+        # so hooks can observe a job being created, enabled/disabled,
+        # or deleted):
+        "cron:job:created",
+        "cron:job:updated",
+        "cron:job:deleted",
     }
 )
 

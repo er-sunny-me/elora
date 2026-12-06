@@ -7,8 +7,9 @@ events: [cron:*]
 # cron-logger
 
 Elora's own cron lifecycle events (Run 85 — OpenClaw has no cron hook
-events; its cron failures go to failure alerts and webhooks instead):
-every triggered / skipped / retry / failed job becomes one JSON line in
+events; its cron failures go to failure alerts and webhooks instead;
+Run 86 added the CRUD events): every triggered / skipped / retry /
+failed / created / updated / deleted job becomes one JSON line in
 `<log_dir>/hooks.jsonl` (the registry's `log_dir`, passed via the hook
 context), next to the session-logger lines.
 

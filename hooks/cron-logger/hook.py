@@ -1,12 +1,13 @@
-"""Bundled hook: cron-logger (Run 85).
+"""Bundled hook: cron-logger (Run 85, extended Run 86).
 
 Elora's own cron lifecycle events — ``cron:job:triggered`` /
-``cron:job:skipped`` / ``cron:job:retry`` / ``cron:job:failed`` — each
-become one JSON line in ``<log_dir>/hooks.jsonl``. Only the event name,
-the job id, the schedule shape and the outcome fields are recorded —
-the instruction text is never written to the log (the privacy rule
-from the session-logger: a hook log is an audit trail, not a
-transcript).
+``cron:job:skipped`` / ``cron:job:retry`` / ``cron:job:failed`` (Run 85)
+plus the CRUD events ``cron:job:created`` / ``cron:job:updated`` /
+``cron:job:deleted`` (Run 86) — each become one JSON line in
+``<log_dir>/hooks.jsonl``. Only the event name, the job id, the
+schedule shape and the outcome fields are recorded — the instruction
+text is never written to the log (the privacy rule from the
+session-logger: a hook log is an audit trail, not a transcript).
 
 ``handle`` takes the 3-argument form so it receives the registry's
 context (``log_dir``). Without a ``log_dir`` in the context the hook
@@ -33,7 +34,19 @@ def handle(event, payload, context):
     title = payload.get("title")
     if isinstance(title, str):
         entry["titleLength"] = len(title)
-    for key in ("reason", "activeHours", "category", "attempt", "attempts", "delaySec"):
+    for key in (
+        "reason",
+        "activeHours",
+        "category",
+        "attempt",
+        "attempts",
+        "delaySec",
+        # Run 86 — CRUD fields: the schedule a job was created with,
+        # and the flag a toggle set. Both are schedule shape, never
+        # instruction text.
+        "scheduleValue",
+        "enabled",
+    ):
         if payload.get(key) is not None:
             entry[key] = payload[key]
     path = Path(log_dir)

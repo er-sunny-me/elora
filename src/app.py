@@ -469,7 +469,17 @@ class RosePcBackend:
             tools_getter=lambda: self.controller.get_tool_declarations() if getattr(self, "controller", None) else None
         )
         self.inception_client = InceptionPcClient()
-        self.memory_store = MemoryVectorStore(api_key_getter=lambda: self.settings.api_key)
+        self.memory_store = MemoryVectorStore(
+            api_key_getter=lambda: self.settings.api_key,
+            # Run 86: cron CRUD events (created / updated / deleted) go
+            # to hooks fire-and-forget — a slow hook can never delay a
+            # dashboard or agent-tool call, same as the scheduler's
+            # outcome events (Run 85). The lambda only runs on a
+            # mutation, long after boot, so self.hooks exists by then.
+            on_event=lambda event, payload: self._dispatch_hook(
+                event, payload, background=True
+            ),
+        )
         self.audio_engine = PcAudioEngine(
             on_mic_chunk=self._on_engine_mic_chunk,
             on_amplitude=self._on_amplitude,
