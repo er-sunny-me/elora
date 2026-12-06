@@ -1601,6 +1601,300 @@ class TestCompareHandlers(unittest.TestCase):
             "a",
         )
 
+    def test_fact_side_contrasts_with_prepositional_object(self):
+        # Run 52: Run 51 limitation (9) — "The former contrasts with
+        # the latter." stayed shared: "contrasts" is no verb the gate
+        # reads, and the Run 41 shape rule needed the object right
+        # after the verb, with "with" sitting between. The probe
+        # measured it before the change (shared, "unattributed") —
+        # and the trailing-verb variant landed on the WRONG side
+        # (B): the latter misread "wins" as its own subject. The
+        # shape rule now allows one preposition between verb and
+        # object, and the backward read makes a pointer after [word,
+        # preposition] the object — so both variants land on the
+        # true subject, both directions, all four prepositions:
+        for verb, prep in (
+            ("contrasts", "with"),
+            ("differs", "from"),
+            ("clashes", "with"),
+            ("competes", "against"),
+            ("contrasts", "to"),
+            ("varies", "from"),
+            ("deviates", "from"),
+            ("diverges", "from"),
+        ):
+            self.assertEqual(
+                _fact_side(
+                    f"The former {verb} {prep} the latter.", "Gemini 4", "Claude Opus"
+                ),
+                "a",
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"The latter {verb} {prep} the former.", "Gemini 4", "Claude Opus"
+                ),
+                "b",
+            )
+            self.assertEqual(
+                _fact_side_detail(
+                    f"The former {verb} {prep} the latter.", "Gemini 4", "Claude Opus"
+                ),
+                ("a", "pronoun"),
+            )
+            self.assertEqual(
+                _fact_side_detail(
+                    f"The latter {verb} {prep} the former.", "Gemini 4", "Claude Opus"
+                ),
+                ("b", "pronoun"),
+            )
+            # The trailing-verb variant needs the backward half too:
+            # without it the latter reads "wins" as its own subject
+            # and the fact goes shared-"both" instead of the subject.
+            self.assertEqual(
+                _fact_side(
+                    f"The former {verb} {prep} the latter wins.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "a",
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"The latter {verb} {prep} the former wins.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "b",
+            )
+        # The same shape via a parenthetical contrast, and with
+        # other verbs — and with "the other"/"the others" as the
+        # object instead of a pointer:
+        self.assertEqual(
+            _fact_side(
+                "The former, contrasting with the latter, wins.", "Gemini 4", "Claude Opus"
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The latter, differing from the former, is faster.", "Gemini 4", "Claude Opus"
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side("The former contrasts with the others.", "Gemini 4", "Claude Opus"),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side("The former differs from the other.", "Gemini 4", "Claude Opus"),
+            "a",
+        )
+        # Adverbs between verb and preposition still read through
+        # (up to two), and so do adverbs before the verb:
+        self.assertEqual(
+            _fact_side(
+                "The former contrasts clearly with the latter.", "Gemini 4", "Claude Opus"
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former differs greatly from the latter.", "Gemini 4", "Claude Opus"
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former clearly contrasts with the latter.", "Gemini 4", "Claude Opus"
+            ),
+            "a",
+        )
+        # Ordinals, including ones whose only comparative marker is
+        # the verb itself ("runs" is a verb, not a marker, so the
+        # verb has to supply the context — the new marker entries):
+        for verb, prep in (
+            ("contrasts", "with"),
+            ("differs", "from"),
+            ("clashes", "with"),
+            ("competes", "against"),
+            ("varies", "from"),
+            ("deviates", "from"),
+            ("diverges", "from"),
+        ):
+            self.assertEqual(
+                _fact_side(
+                    f"The first {verb} {prep} the second runs.", "Gemini 4", "Claude Opus"
+                ),
+                "a",
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"The second {verb} {prep} the first runs.", "Gemini 4", "Claude Opus"
+                ),
+                "b",
+            )
+        # "in contrast with" — the "with" sibling Run 50 never
+        # added — joins the three-word family: lookback, forward
+        # skip and clause scrub. Both directions, and the ordinal
+        # whose only marker is the phrase itself:
+        self.assertEqual(
+            _fact_side(
+                "The former in contrast with the latter wins.", "Gemini 4", "Claude Opus"
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The latter in contrast with the former wins.", "Gemini 4", "Claude Opus"
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The first in contrast with the second runs.", "Gemini 4", "Claude Opus"
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The second in contrast with the first runs.", "Gemini 4", "Claude Opus"
+            ),
+            "b",
+        )
+        # A fronted phrase does not steal the subject — the latter
+        # really wins here:
+        self.assertEqual(
+            _fact_side(
+                "In contrast with the former, the latter wins.", "Gemini 4", "Claude Opus"
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "In contrast with the latter, the former wins.", "Gemini 4", "Claude Opus"
+            ),
+            "a",
+        )
+        # A fronted dative still reads its verb — the backward rule
+        # needs two words before the pointer:
+        self.assertEqual(
+            _fact_side("To the latter belongs the prize.", "Gemini 4", "Claude Opus"), "b"
+        )
+        # An object pointer on its own still attributes nothing:
+        self.assertEqual(
+            _fact_side(
+                "It is cheap, in contrast with the latter.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side_detail(
+                "It is cheap, in contrast with the latter.", "Gemini 4", "Claude Opus"
+            ),
+            ("shared", "unattributed"),
+        )
+        # The backward read also repairs a pre-existing wrong-side
+        # case: "close" is a listed verb, so "It is cheap, with the
+        # latter close behind." used to land on B (probe-measured);
+        # the object reading wins now and it stays shared.
+        self.assertEqual(
+            _fact_side(
+                "It is cheap, with the latter close behind.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        # The same backward read fixes the parenthetical "with" pair
+        # that used to go shared-"both" (both pointers read "wins"):
+        self.assertEqual(
+            _fact_side(
+                "The former, with the latter, wins.", "Gemini 4", "Claude Opus"
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The latter, with the former, wins.", "Gemini 4", "Claude Opus"
+            ),
+            "b",
+        )
+        # The marker does not leak onto sequence language: "step" is
+        # no pointer follower, so the phrase alone cannot attribute.
+        self.assertEqual(
+            _fact_side(
+                "The first step runs in contrast with the download.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        # The shape only fires when it points at the other side —
+        # "the download" is not a pointer, and neither is a bare
+        # verb with no object at all, so nothing is read through.
+        self.assertEqual(
+            _fact_side(
+                "The former contrasts with the download wins.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former in contrast with the download wins.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side("The former contrasts sharply.", "Gemini 4", "Claude Opus"),
+            "shared",
+        )
+        # "contrast" as a noun is deliberately NOT a verb: a verb
+        # entry here would newly misattribute these to A.
+        self.assertEqual(
+            _fact_side(
+                "The former contrast between the two is stark.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side("The former contrast was stark.", "Gemini 4", "Claude Opus"),
+            "shared",
+        )
+        # The trade-off, pinned: any unknown verb in the shape
+        # counts, so "lives with" / "eats with" / "listens to" read
+        # the same way "hugs the latter" already did through the
+        # direct-object shape (Run 41) — accepted, not a leak.
+        self.assertEqual(
+            _fact_side("The former lives with the latter.", "Gemini 4", "Claude Opus"),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side("The former eats with the latter.", "Gemini 4", "Claude Opus"),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side("The former listens to the latter.", "Gemini 4", "Claude Opus"),
+            "a",
+        )
+        # The leak controls still hold: a role noun / step in the
+        # follower slot never reaches the shape rule.
+        self.assertEqual(
+            _fact_side(
+                "The former CEO praised with the latter.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The first step runs with the latter.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        # "compared" as a genuine verb is not stolen by the new
+        # shape: the Run 41 rule still reads it.
+        self.assertEqual(
+            _fact_side("The former compared the latter.", "Gemini 4", "Claude Opus"),
+            "a",
+        )
+
     def test_fact_side_pointer_unknown_verb_structural_object(self):
         # Run 41: Run 40 limitation (9) — a verb the list does not know
         # ("The latter outshines the other.") failed closed to shared.
@@ -2271,6 +2565,53 @@ class TestCompareHandlers(unittest.TestCase):
         # "compared" as a genuine verb is not stolen: the Run 41 shape
         # rule still reads it ("compared" followed by "the latter").
         self.assertEqual(kind("The former compared the latter.", "former"), "verb")
+        # Run 52: the prepositional object — the Run 41 shape rule
+        # gains one preposition between verb and object, and a
+        # pointer after [word, preposition] is the object. All four
+        # prepositions, both directions, both halves of the kind:
+        for verb, prep in (
+            ("contrasts", "with"),
+            ("differs", "from"),
+            ("clashes", "with"),
+            ("competes", "against"),
+            ("contrasts", "to"),
+            ("varies", "from"),
+            ("deviates", "from"),
+            ("diverges", "from"),
+        ):
+            self.assertEqual(kind(f"The former {verb} {prep} the latter.", "former"), "verb")
+            self.assertEqual(kind(f"The former {verb} {prep} the latter.", "latter"), "preceded")
+            self.assertEqual(kind(f"The latter {verb} {prep} the former.", "latter"), "verb")
+            self.assertEqual(kind(f"The latter {verb} {prep} the former.", "former"), "preceded")
+        # The trailing-verb variant needs the backward half too:
+        # without it the latter reads "wins" as its own subject and
+        # the fact goes shared-"both" instead of the true subject.
+        self.assertEqual(kind("The former contrasts with the latter wins.", "former"), "verb")
+        self.assertEqual(kind("The former contrasts with the latter wins.", "latter"), "preceded")
+        self.assertEqual(kind("The latter differs from the former is faster.", "latter"), "verb")
+        self.assertEqual(kind("The latter differs from the former is faster.", "former"), "preceded")
+        # Adverbs between verb and preposition read through (up to
+        # two), and so do adverbs before the verb.
+        self.assertEqual(kind("The former contrasts clearly with the latter.", "former"), "verb")
+        self.assertEqual(kind("The former differs greatly from the latter.", "former"), "verb")
+        self.assertEqual(kind("The former clearly contrasts with the latter.", "former"), "verb")
+        # "in contrast with" — the "with" sibling: lookback + skip.
+        self.assertEqual(kind("The former in contrast with the latter wins.", "former"), "verb")
+        self.assertEqual(kind("The former in contrast with the latter wins.", "latter"), "preceded")
+        self.assertEqual(kind("In contrast with the former, the latter wins.", "latter"), "verb")
+        self.assertEqual(kind("In contrast with the former, the latter wins.", "former"), "preceded")
+        # A fronted dative still reads its verb — the backward rule
+        # needs two words before the pointer.
+        self.assertEqual(kind("To the latter belongs the prize.", "latter"), "verb")
+        # The noun use of "contrast" never reads as a verb.
+        self.assertEqual(kind("The former contrast between the two is stark.", "former"), "")
+        self.assertEqual(kind("The former contrast was stark.", "former"), "")
+        # The preposition only skips to a pointer or "the other".
+        self.assertEqual(kind("The former contrasts with the download wins.", "former"), "")
+        # The trade-off, pinned: any unknown verb in the shape
+        # counts, so "lives with" reads like "hugs" already did.
+        self.assertEqual(kind("The former lives with the latter.", "former"), "verb")
+        self.assertEqual(kind("The former eats with the latter.", "former"), "verb")
         # The phrase only skips when it points at the other side, and
         # a bare phrase with no verb after it fails closed.
         self.assertEqual(kind("The former in favour of the download wins.", "former"), "")
@@ -3106,6 +3447,33 @@ class TestCompareHandlers(unittest.TestCase):
             _scrub_pointer_clause("In comparison to the latter."),
             "In comparison to the latter.",
         )
+        # Run 52: "in contrast with" clauses scrub the same way —
+        # the "with" sibling Run 50 never added; before this run the
+        # scrub returned these facts unchanged (probe-measured).
+        self.assertEqual(
+            _scrub_pointer_clause("It is cheap, in contrast with the latter."), "It is cheap"
+        )
+        self.assertEqual(
+            _scrub_pointer_clause("In contrast with the latter, it is cheap."), "it is cheap."
+        )
+        self.assertEqual(
+            _scrub_pointer_clause("It is cheap, in contrast with the former."), "It is cheap"
+        )
+        self.assertEqual(
+            _scrub_pointer_clause("In contrast with the former, it is cheap."), "it is cheap."
+        )
+        # A mid-sentence "in contrast with" clause is NOT stripped — fail closed.
+        self.assertEqual(
+            _scrub_pointer_clause("It is cheap, in contrast with the latter, and fast."),
+            "It is cheap, in contrast with the latter, and fast.",
+        )
+        # A bare "in contrast with" clause leaves nothing meaningful:
+        # the original comes back, so the fact degrades to the old
+        # behaviour.
+        self.assertEqual(
+            _scrub_pointer_clause("In contrast with the latter."),
+            "In contrast with the latter.",
+        )
         # A mid-sentence "in place of" clause is NOT stripped — fail closed.
         self.assertEqual(
             _scrub_pointer_clause("It is cheap, in place of the latter, and fast."),
@@ -3175,6 +3543,12 @@ class TestCompareHandlers(unittest.TestCase):
         self.assertEqual(_object_pointer_side("It is cheap, in comparison to the former.", a, b), "a")
         self.assertEqual(_object_pointer_side("It is cheap, in comparison with the latter.", a, b), "b")
         self.assertEqual(_object_pointer_side("It is cheap, in comparison with the former.", a, b), "a")
+        # Run 52: the "in contrast with" object pointer is an
+        # exclusion the same way — the kind already was "preceded"
+        # via "contrast", so this pins the scrub half: before this
+        # run the clause was not written out (probe-measured).
+        self.assertEqual(_object_pointer_side("It is cheap, in contrast with the latter.", a, b), "b")
+        self.assertEqual(_object_pointer_side("It is cheap, in contrast with the former.", a, b), "a")
         # A subject pointer is not an object pointer, even with an
         # object pointer in the same fact — level 2 owns those.
         self.assertEqual(_object_pointer_side("The former is faster than the latter.", a, b), "")
@@ -3579,6 +3953,35 @@ class TestCompareHandlers(unittest.TestCase):
         self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (2, 2, 1))
         self.assertEqual(out["sideAFacts"][1]["fact"], "The former in comparison to the latter wins.")
         self.assertEqual(out["sideBFacts"][1]["fact"], "The latter in comparison with the former wins.")
+        self.assertEqual(out["sharedFacts"][0]["fact"], "It does something.")
+        self.assertEqual(out["confidence"], 0.7)
+
+    def test_compare_items_contrasts_with_pointer_facts(self):
+        # Run 52, end to end: a subject pointer plus a
+        # prepositional-object pointer lands on the subject's side
+        # through level 2 — no embedder needed. Before Run 52 the
+        # "contrasts with" fact stayed shared and the trailing-verb
+        # variant landed on the WRONG side (probe-measured).
+        facts = {
+            "facts": [
+                {"fact": "Gemini 4 is fast and cheap.", "source": "Gemini 4 speed"},
+                {"fact": "Claude Opus writes careful code.", "source": "Claude Opus coding"},
+                {"fact": "The former contrasts with the latter wins.", "source": "AI news roundup"},
+                {"fact": "The latter differs from the former wins.", "source": "AI news roundup"},
+                {"fact": "It does something.", "source": "AI news roundup"},
+            ],
+            "factCount": 5,
+        }
+        out = self.registry.default_handler(
+            "compare_items",
+            _threaded_input(
+                "Compare Gemini 4 with Claude Opus — sort the gathered facts by side",
+                {"extract_facts": facts},
+            ),
+        )
+        self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (2, 2, 1))
+        self.assertEqual(out["sideAFacts"][1]["fact"], "The former contrasts with the latter wins.")
+        self.assertEqual(out["sideBFacts"][1]["fact"], "The latter differs from the former wins.")
         self.assertEqual(out["sharedFacts"][0]["fact"], "It does something.")
         self.assertEqual(out["confidence"], 0.7)
 

@@ -198,7 +198,9 @@ def _side_tokens(side: str) -> List[str]:
 # it is the object of a comparison ("faster than the latter"). A verb
 # the list does not know still counts when the sentence's shape proves
 # the subject: the word after the pointer takes "the other" / "the
-# latter" as its object ("The latter outshines the other." — Run 41).
+# latter" as its object ("The latter outshines the other." — Run 41),
+# or takes it through one preposition ("The former contrasts with the
+# latter." — Run 52).
 # Up to two adverbs may sit between pointer and follower ("The latter
 # clearly outshines the other." — Run 42); they are skipped, never
 # read as the follower.
@@ -315,6 +317,24 @@ _POINTER_PRECEDERS = frozenset({
     "than", "versus", "vs", "unlike", "against", "beside", "compared",
     "contrast", "opposed",
 })
+
+# Prepositions through which a comparison verb takes its object
+# (Run 52): "contrasts with the latter", "differs from the latter",
+# "competes against the latter", "compares to the latter". A pointer
+# immediately after one of these — with any word before it — is the
+# object of the clause before it, not the subject of the clause after
+# it ("The former contrasts with the latter wins." — the latter is
+# the object, "wins" belongs to the former). The word before the
+# preposition is deliberately NOT checked: the verb list cannot know
+# every verb (Run 41), so the shape [word, preposition, pointer] is
+# the signal, the same way [verb, "the", pointer] is for a direct
+# object. "to" is in the set even though it also heads fronted
+# datives ("To the latter belongs the prize."): that reading needs
+# the preposition to be the FIRST word before the pointer, and the
+# rule below requires two words before it, so the fronted dative
+# still reads its verb — "And to the latter belongs the prize." is
+# the one miss (shared, safe direction, pinned by test).
+_POINTER_PREPOSITIONS = frozenset({"with", "from", "against", "to"})
 
 # Words that make up a comparative pointer phrase themselves — used to
 # skip a parenthetical contrast ("The latter, unlike the former, is
@@ -480,7 +500,22 @@ _COMPARATIVE_MARKERS = (
     r"\binstead\b",
     r"\brather\b",
     r"\bunlike\b",
-    r"\bcontrast\b",
+    # Run 52: the prepositional-object compare verbs — the marker is
+    # the verb itself, so an ordinal fact whose only marker is the
+    # verb ("The first contrasts with the second runs.", "The first
+    # clashes with the second runs.") consults its ordinals. "differs"
+    # already had one (``\\bdiffers?\\b`` above); "contrast" widens
+    # from the bare word to its inflections ("contrasts" matched
+    # nothing before — the ordinal "contrasts" case had no context
+    # at all, probe-measured). The patterns are loose on purpose
+    # (cf. ``outperform\\w*``): a marker only enables ordinal
+    # consultation, the kind gate still does the attributing.
+    r"\bcontrast\w*\b",
+    r"\bclash\w*\b",
+    r"\bcompet\w*\b",
+    r"\bvar(?:y|ies|ied)\b",
+    r"\bdeviat\w*\b",
+    r"\bdiverg\w*\b",
     # Run 46: the substitution phrases are comparative vocabulary
     # too ("in place of" / "in lieu of" — the same family as
     # "instead" / "rather"): without them an ordinal fact whose only
@@ -800,6 +835,54 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
     cannot steal a genuine verb: "The former compared the
     latter." still lands on A via the Run 41 shape rule).
 
+    Run 52: the prepositional object — "The former contrasts with
+    the latter." stayed shared (Run 51 limitation (9)): "contrasts"
+    is no verb the gate reads, and the Run 41 shape rule needed
+    the object right after the verb, with "with" sitting between.
+    Both halves are fixed here, and the fix is general, not
+    per-verb — the shape rule is the Run 41 philosophy, extended
+    one word: an unknown verb followed by [preposition, "the",
+    pointer/other] proves the pointer is the subject, whatever the
+    verb is ("differs from", "clashes with", "competes against",
+    "contrasts to"), with up to two adverbs allowed between verb
+    and preposition ("contrasts clearly with", "differs greatly
+    from") — the same adverb discipline as Run 42. The backward
+    half is new too: a pointer immediately after [word,
+    preposition] is the OBJECT ("contrasts with the latter" — the
+    latter is the object even when the clause's verb follows it:
+    "The former contrasts with the latter wins." is side A, not
+    shared-"both" and not B). Without it the trailing-verb variant
+    went shared (two subjects) instead of A, and the bare variant
+    was the only one fixed. The same backward read also repairs a
+    pre-existing wrong-side case the probe caught on the way:
+    "It is cheap, with the latter close behind." landed on B —
+    "close" is a listed verb, so the latter read it as its own
+    subject — and is now shared, the object reading winning.
+    "in contrast with" joins the three-word family too (Run 50's
+    "in contrast to" without its "with" sibling, the way Run 51
+    did both variants of "in comparison"): lookback, forward
+    skip and clause scrub — "The former in contrast with the
+    latter wins." is side A, "It is cheap, in contrast with the
+    latter." scrubs to "It is cheap". The marker for the headline
+    verb widens with it (``\\bcontrast\\b`` -> ``\\bcontrast\\w*\\b``,
+    so "contrasts" supplies ordinal context) plus the same-shaped
+    markers for the other verbs the shape now covers ("clash",
+    "compet", "vary", "deviate", "diverge" — "differs" already had
+    one). "contrast" is deliberately NOT added to
+    ``_POINTER_VERBS``: as a noun it follows a pointer too ("The
+    former contrast between the two is stark."), and a verb entry
+    would newly misattribute that to A — the shape rule reads the
+    verb use without touching the noun use, pinned by test. The
+    trade-off is the Run 41 one, extended by a preposition: any
+    unknown verb in the shape counts, so "The former lives with
+    the latter." and "The former eats with the latter." now land
+    on A too, the same way "The former hugs the latter." already
+    did through the direct-object shape — pinned as the accepted
+    trade-off, not a leak. Prepositions are checked as a set
+    ("with", "from", "against", "to"); "between"/"among" are not
+    in it (they take two objects, not one pointer), and the
+    fronted-dative guard holds (see ``_POINTER_PREPOSITIONS``).
+
     A parenthetical contrast is skipped: in "The latter, unlike the
     former, is faster." the word after "the latter" is "unlike", but the
     pointer's real follower is the verb after the parenthetical closes
@@ -846,6 +929,10 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
     # and the fact lands on the WRONG side (probe-measured:
     # "The former in comparison to the latter wins." -> B, kind of
     # the former "", kind of the latter "verb").
+    # Run 52: "in contrast with" joins them too — the "with"
+    # sibling Run 50 never added (the backward half already worked
+    # via "contrast" in the preceders, so this entry is belt and
+    # braces; the forward skip is the half that was missing).
     if len(words_before) >= 3 and words_before[-3:] in (
         ["in", "place", "of"],
         ["in", "lieu", "of"],
@@ -854,8 +941,25 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
         ["in", "favor", "of"],
         ["as", "opposed", "to"],
         ["in", "contrast", "to"],
+        ["in", "contrast", "with"],
         ["in", "comparison", "to"],
         ["in", "comparison", "with"],
+    ):
+        return "preceded"
+    # Run 52: a pointer immediately after [word, preposition] is
+    # the object of the clause before it — "contrasts with the
+    # latter", "differs from the latter", "competes against the
+    # latter". The word before the preposition is not checked (the
+    # verb list cannot know every verb — Run 41), and the rule
+    # needs two words before the pointer, so a fronted dative
+    # ("To the latter belongs the prize.") still reads its verb.
+    # "the" right before the preposition cannot happen in a real
+    # clause ("... the with the latter"), but the guard keeps the
+    # rule from ever firing on a bare "the" follower.
+    if (
+        len(words_before) >= 2
+        and words_before[-1] in _POINTER_PREPOSITIONS
+        and words_before[-2] != "the"
     ):
         return "preceded"
     words_after = re.findall(r"[a-z0-9]+", text[match.end():])
@@ -906,9 +1010,13 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
     # word), so the skip can never steal a genuine verb: "The
     # former compared the latter." still lands on A via the Run 41
     # shape rule, pinned by test.
+    # Run 52: "in contrast with" is skipped the same way — the
+    # "with" sibling Run 50 never added (the backward half already
+    # worked via "contrast" in the preceders, but the former read
+    # nothing, so the fact stayed shared).
     if (
         len(words_after) >= 5
-        and words_after[0:3] in (["in", "place", "of"], ["in", "lieu", "of"], ["in", "preference", "to"], ["in", "favour", "of"], ["in", "favor", "of"], ["as", "opposed", "to"], ["in", "contrast", "to"], ["in", "comparison", "to"], ["in", "comparison", "with"])
+        and words_after[0:3] in (["in", "place", "of"], ["in", "lieu", "of"], ["in", "preference", "to"], ["in", "favour", "of"], ["in", "favor", "of"], ["as", "opposed", "to"], ["in", "contrast", "to"], ["in", "contrast", "with"], ["in", "comparison", "to"], ["in", "comparison", "with"])
         and words_after[3] == "the"
         and words_after[4] in _POINTER_WORDS
     ):
@@ -937,6 +1045,32 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
             len(words_after) >= 3
             and words_after[1] == "the"
             and (words_after[2] in _POINTER_WORDS or words_after[2] in ("other", "others"))
+        ):
+            return "verb"
+        # Structural rule, prepositional object (Run 52): the same
+        # shape with one preposition between verb and object —
+        # "The former contrasts with the latter.", "The former
+        # differs from the latter.", "The former competes against
+        # the latter." The verb is unknown to the list, but the
+        # object can only refer to the compared-against side, so
+        # the pointer is the subject — the Run 41 argument, one
+        # word further out. Up to two adverbs may sit between verb
+        # and preposition ("contrasts clearly with", "differs
+        # greatly from"), skipped the same way as between pointer
+        # and verb (Run 42 discipline). "between"/"among" are not
+        # in ``_POINTER_PREPOSITIONS``: they take two objects, not
+        # one pointer ("The former contrast between the two is
+        # stark." stays shared — and "contrast" is deliberately
+        # NOT a listed verb, so the noun use never reads as one).
+        # The Run 39 leak controls still hold: a noun in the
+        # follower slot ("CEO", "step") never reaches this branch,
+        # because the verb/noun checks above already returned "".
+        rest = _skip_pointer_adverbs(words_after[1:])
+        if (
+            len(rest) >= 3
+            and rest[0] in _POINTER_PREPOSITIONS
+            and rest[1] == "the"
+            and (rest[2] in _POINTER_WORDS or rest[2] in ("other", "others"))
         ):
             return "verb"
     # No follower proved the pointer a side, and the preceder check at
@@ -1215,9 +1349,13 @@ def _scrub_frame_words(text: str) -> str:
 # before this run "It is cheap, in comparison to the latter." came
 # back unchanged and was no object-pointer exclusion either
 # (probe-measured), so the entry is load-bearing here, not a pin.
+# Run 52: "in contrast with" joins them too — the "with" sibling
+# Run 50 never added ("in contrast to" was already written out, so
+# the scrub returned "It is cheap, in contrast with the latter."
+# unchanged, probe-measured).
 _POINTER_CLAUSE_PRECEDER = (
     r"(?:unlike|than|versus|vs\.?|against|beside|compared\s+(?:with|to)"
-    r"|in\s+contrast\s+to|as\s+opposed\s+to|in\s+place\s+of|in\s+lieu\s+of|in\s+preference\s+to|in\s+favour\s+of|in\s+favor\s+of|in\s+comparison\s+(?:to|with))"
+    r"|in\s+contrast\s+(?:to|with)|as\s+opposed\s+to|in\s+place\s+of|in\s+lieu\s+of|in\s+preference\s+to|in\s+favour\s+of|in\s+favor\s+of|in\s+comparison\s+(?:to|with))"
 )
 _POINTER_CLAUSE_TRAILING = re.compile(
     r",?\s*" + _POINTER_CLAUSE_PRECEDER + r"\s+the\s+(?:former|latter|first|second)\b[^.,;]*[.,;]?\s*$",
