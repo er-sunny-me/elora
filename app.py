@@ -373,6 +373,7 @@ class RosePcBackend:
         # thread; the dashboard polls get_goal_plan for the report.
         self._goal_plans: Dict[str, Dict[str, Any]] = {}
         self._goal_plans_lock = threading.Lock()
+        self._notified_ma_runs: Set[str] = set()
         self._log_seq = 0
         self._logs: Deque[Dict[str, Any]] = deque(maxlen=300)
         self._command_seq = 0
@@ -423,7 +424,7 @@ class RosePcBackend:
             memory_store=self.memory_store,
             controller=None,
             settings_getter=lambda: self.settings,
-            on_update=lambda rec: self._broadcast({"type": "multi_agent_update", "run": rec}),
+            on_update=self._on_multi_agent_update,
         )
         self.vault = BlindPasswordVault(self.memory_store)
         self.controller = PcController(
@@ -1681,6 +1682,27 @@ class RosePcBackend:
                             append_agent_log_file(e["who"], e["text"], e.get("kind", "chat"), e.get("ts"), root=root)
                         break
         self._broadcast({"type": event_type, "entry": target_entry})
+
+    def _on_multi_agent_update(self, rec: Dict[str, Any]) -> None:
+        self._broadcast({"type": "multi_agent_update", "run": rec})
+        status = str(rec.get("status") or "")
+        rid = str(rec.get("runId") or "")
+        if not rid or status not in ("COMPLETED", "PARTIAL", "FAILED", "CANCELLED"):
+            return
+        with self._lock:
+            if rid in self._notified_ma_runs:
+                return
+            self._notified_ma_runs.add(rid)
+        summary = str((rec.get("result") or {}).get("voiceSummary") or f"Status: {status}").strip()
+        self._append_log("Multi-Agent", f"[{status}] {summary}", kind="system")
+        if self.live_client.is_connected:
+            try:
+                self.live_client.send_text_prompt_threadsafe(
+                    f"[Multi-Agent Run Finished ({status}, runId={rid})]: {summary}. "
+                    "Tell the user honestly what succeeded or failed based strictly on these verified facts."
+                )
+            except Exception:
+                pass
 
     def _ensure_commands(self) -> None:
         if not hasattr(self, "_commands"):

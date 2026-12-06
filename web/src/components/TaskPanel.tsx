@@ -180,20 +180,31 @@ export function TaskPanel({ mode, tasks, multiAgent, onToast }: TaskPanelProps) 
                   <div
                     key={nt.taskId}
                     style={{
-                      padding: "5px 8px",
+                      padding: "6px 9px",
                       borderRadius: 8,
                       background: "rgba(15, 23, 42, 0.75)",
                       border: "1px solid rgba(148, 163, 184, 0.16)",
                       fontSize: 11,
                       fontFamily: "var(--font-mono)",
+                      maxWidth: "100%",
                     }}
                   >
-                    <strong>{nt.assignedAgent}</strong> ({nt.assignedModel}) · {nt.status}
-                    {nt.resourceUsage?.latencyMs ? ` · ${nt.resourceUsage.latencyMs}ms` : ""}
-                    {nt.error ? ` — ${nt.error}` : ""}
+                    <div>
+                      <strong>{nt.assignedAgent}</strong> ({nt.assignedModel}) · {nt.status}
+                      {nt.resourceUsage?.latencyMs ? ` · ${nt.resourceUsage.latencyMs}ms` : ""}
+                    </div>
+                    {nt.output?.summary && (
+                      <div style={{ color: "#cbd5e1", marginTop: 2 }}>{nt.output.summary}</div>
+                    )}
+                    {nt.error && <div style={{ color: "#fca5a5", marginTop: 2 }}>{nt.error}</div>}
                   </div>
                 ))}
               </div>
+              {run.result?.voiceSummary && (
+                <div style={{ fontSize: 12, color: "#94a3b8", lineHeight: 1.4 }}>
+                  {run.result.voiceSummary}
+                </div>
+              )}
             </article>
           ))}
         </div>

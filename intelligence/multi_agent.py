@@ -9,6 +9,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 import json
 import logging
+import os
 import threading
 import time
 import uuid
@@ -591,6 +592,7 @@ def enhance_voice_prompt(
     return {
         "rawRequest": clean,
         "enhancedPrompt": "\n\n".join(sections),
+        "workingDir": working_dir,
         "acceptanceCriteria": criteria,
     }
 
@@ -874,28 +876,128 @@ class MultiAgentCoordinator:
 
         prompt_text = task["objective"]
         if dep_outputs:
-            summary_ctx = json.dumps(dep_outputs, ensure_ascii=False, default=str)[:2000]
+            summary_ctx = json.dumps(dep_outputs, ensure_ascii=False, default=str)[:2400]
             prompt_text = f"{prompt_text}\n\nPrior Dependency Outputs:\n{summary_ctx}"
+        feedback = str(task.get("feedback") or "").strip()
+        if feedback:
+            prompt_text = f"{prompt_text}\n\nFix this failure from previous check:\n{feedback}"
+
+        work_dir = str((task.get("input") or {}).get("workingDir") or "").strip()
 
         if role == "research" and self.controller is not None:
-            # Prefer local Hermes if installed, else built-in web_search/research_brief
             res = self.execute_tool_guarded(role, "discover_pc_agents", {"taskType": "research"})
             if res.get("hermesInstalled"):
                 agent_res = self.execute_tool_guarded(
                     role, "call_pc_agent", {"agent": "hermes", "taskType": "research", "prompt": prompt_text}
                 )
-                return {"ok": bool(agent_res.get("ok")), "provider": "hermes", "data": agent_res}
+                return {
+                    "ok": bool(agent_res.get("ok")),
+                    "provider": "hermes",
+                    "summary": str(agent_res.get("output") or agent_res.get("error") or "")[:300],
+                    "data": agent_res,
+                }
             search_res = self.execute_tool_guarded(role, "web_search", {"query": task["objective"][:180]})
             if search_res.get("ok"):
-                return {"ok": True, "provider": "web_search", "data": search_res}
+                results = search_res.get("results") or []
+                urls = [str(r.get("url", "")) for r in results[:3] if isinstance(r, dict) and r.get("url")]
+                return {
+                    "ok": True,
+                    "provider": "web_search",
+                    "sources": urls,
+                    "summary": f"Found {len(results)} web sources" + (f" ({urls[0]})" if urls else ""),
+                    "data": search_res,
+                }
+
+        if role == "coding" and self.controller is not None:
+            listing = self.execute_tool_guarded(role, "list_directory", {"path": work_dir or "."})
+            if work_dir and os.path.isdir(os.path.expanduser(work_dir)):
+                disc = self.execute_tool_guarded(role, "discover_pc_agents", {"taskType": "coding", "intent": task["objective"]})
+                coding_agents = [a.get("id") for a in (disc.get("codingAgents") or []) if isinstance(a, dict) and a.get("headlessCapable")]
+                preferred_cli = next((c for c in ("claude", "opencode") if c in coding_agents), None)
+                if preferred_cli and (task.get("input") or {}).get("useExternalCodingCli"):
+                    cli_res = self.execute_tool_guarded(
+                        role,
+                        "call_pc_agent",
+                        {"agent": preferred_cli, "taskType": "coding", "workingDir": work_dir, "prompt": prompt_text},
+                    )
+                    return {
+                        "ok": bool(cli_res.get("ok")),
+                        "provider": preferred_cli,
+                        "summary": str(cli_res.get("output") or cli_res.get("error") or "")[:300],
+                        "data": cli_res,
+                    }
+            # Model-driven coding analysis/plan over actual directory facts
+            dir_items = [i.get("name") for i in (listing.get("items") or [])[:25] if isinstance(i, dict)]
+            if self.orchestrator is not None and model_key != "local_heuristic":
+                sub = self.orchestrator.run_subtask(
+                    "deep_analysis",
+                    f"{prompt_text}\n\nDirectory items: {', '.join(dir_items)}",
+                    lambda txt: {"summary": f"[coding] inspected {len(dir_items)} workspace items", "confidence": 0.75},
+                    use_llm=(model_key in ("mercury", "gemini_flash", "hermes")),
+                    retries=min(1, self.config.max_retries_per_task),
+                )
+                return {
+                    "ok": bool(sub.get("ok", True)),
+                    "provider": sub.get("provider", model_key),
+                    "workspaceItems": dir_items[:15],
+                    "data": sub.get("result"),
+                    "summary": str((sub.get("result") or {}).get("text") or (sub.get("result") or {}).get("summary") or "Coding analysis ready")[:240],
+                }
+            return {
+                "ok": True,
+                "provider": "local_heuristic",
+                "workspaceItems": dir_items[:15],
+                "summary": f"Inspected {len(dir_items)} items in {work_dir or 'workspace'}.",
+            }
+
+        if role == "testing":
+            if self.controller is not None and work_dir and os.path.isdir(os.path.expanduser(work_dir)):
+                test_cmd = str((task.get("input") or {}).get("testCommand") or "").strip()
+                if not test_cmd and os.path.isdir(os.path.join(os.path.expanduser(work_dir), "tests")):
+                    test_cmd = f'Set-Location "{os.path.expanduser(work_dir)}"; python -m unittest discover -s tests -q'
+                if test_cmd:
+                    ps_res = self.execute_tool_guarded(role, "run_powershell", {"command": test_cmd, "hidden": True})
+                    return {
+                        "ok": bool(ps_res.get("ok")),
+                        "verified": bool(ps_res.get("ok")),
+                        "exitCode": ps_res.get("exitCode"),
+                        "provider": "run_powershell",
+                        "summary": f"Tests {'passed' if ps_res.get('ok') else 'failed'} (exit {ps_res.get('exitCode')})",
+                        "error": str(ps_res.get("failureReason") or ps_res.get("stdout") or "")[:400] if not ps_res.get("ok") else "",
+                        "data": {"stdout": str(ps_res.get("stdout") or "")[:1200]},
+                    }
+            # Fallback: validate dependency outputs structurally
+            failed = [k for k, v in dep_outputs.items() if isinstance(v, dict) and not v.get("ok", True)]
+            return {
+                "ok": len(failed) == 0,
+                "verified": len(failed) == 0,
+                "provider": "local_heuristic",
+                "summary": "Prerequisite artifacts validated." if not failed else f"Failed prerequisites: {', '.join(failed)}",
+            }
+
+        if role == "review":
+            from intelligence.schema import SENSITIVE_TEXT_RE
+            raw_dump = json.dumps(dep_outputs, ensure_ascii=False, default=str)
+            leaked = bool(SENSITIVE_TEXT_RE.search(raw_dump))
+            return {
+                "ok": not leaked,
+                "verified": not leaked,
+                "provider": "local_heuristic",
+                "summary": "Review passed (no credential patterns detected)." if not leaked else "Review blocked: sensitive pattern detected in output.",
+            }
 
         if role == "judge":
             failed_deps = [k for k, v in dep_outputs.items() if isinstance(v, dict) and not v.get("ok", True)]
+            parts = []
+            for k, v in dep_outputs.items():
+                if isinstance(v, dict) and v.get("summary"):
+                    parts.append(f"{k}: {v['summary']}")
+            summary = " | ".join(parts)[:400] if parts else "All prerequisite outputs verified."
             return {
                 "ok": len(failed_deps) == 0,
                 "verified": len(failed_deps) == 0,
                 "failedDependencies": failed_deps,
-                "summary": "All prerequisite outputs verified." if not failed_deps else f"Blocked by failed steps: {', '.join(failed_deps)}",
+                "summary": summary if not failed_deps else f"Blocked by failed steps: {', '.join(failed_deps)}",
             }
 
         if self.orchestrator is not None and model_key != "local_heuristic":
@@ -933,6 +1035,11 @@ class MultiAgentCoordinator:
             free_only=self.config.free_only,
         )
         tasks = [dict(t) for t in custom_tasks] if custom_tasks else self.build_default_dag(objective, decision, rid)
+        work_dir = str((voice_enhanced or {}).get("workingDir") or "").strip()
+        if work_dir:
+            for t in tasks:
+                if isinstance(t.get("input"), dict):
+                    t["input"].setdefault("workingDir", work_dir)
         validate_dag(tasks)
 
         now_ms = int(time.time() * 1000)
@@ -1093,6 +1200,8 @@ class MultiAgentCoordinator:
                     except Exception as exc:
                         t["status"] = "FAILED"
                         t["error"] = str(exc)
+                    if t["status"] == "FAILED" and t["assignedAgent"] == "testing":
+                        self._maybe_self_repair(rec, tasks_by_id, t)
                     self._checkpoint(rec)
 
         statuses = {t["status"] for t in rec["tasks"]}
@@ -1105,14 +1214,53 @@ class MultiAgentCoordinator:
         else:
             rec["status"] = "FAILED"
 
+        voice_lines = []
+        for t in rec["tasks"]:
+            out = t.get("output")
+            summ = out.get("summary") if isinstance(out, dict) else ""
+            if t["status"] == "COMPLETED" and summ:
+                voice_lines.append(f"{t['assignedAgent']}: {summ}")
+            elif t["status"] == "FAILED" and t.get("error"):
+                voice_lines.append(f"{t['assignedAgent']} failed: {t['error']}")
+
         rec["result"] = {
             "completedCount": sum(1 for t in rec["tasks"] if t["status"] == "COMPLETED"),
             "failedCount": sum(1 for t in rec["tasks"] if t["status"] == "FAILED"),
             "totalTasks": len(rec["tasks"]),
             "modelCalls": model_calls[0],
+            "voiceSummary": " | ".join(voice_lines)[:500] or f"Run finished with status {rec['status']}.",
             "outputs": {t["taskId"]: t.get("output") for t in rec["tasks"] if t.get("output") is not None},
         }
         self._checkpoint(rec)
+
+    def _maybe_self_repair(self, rec: Dict[str, Any], tasks_by_id: Dict[str, Dict[str, Any]], failed_test: Dict[str, Any]) -> bool:
+        """If a testing node fails, re-queue its direct coding dependency once (bounded) with failure context."""
+        repair_used = int(failed_test.get("repairCount", 0))
+        if repair_used >= max(1, int(self.config.max_retries_per_task)):
+            return False
+        coding_dep = next(
+            (tasks_by_id[d] for d in (failed_test.get("dependencies") or [])
+             if d in tasks_by_id and tasks_by_id[d]["assignedAgent"] == "coding" and tasks_by_id[d]["status"] == "COMPLETED"),
+            None,
+        )
+        if coding_dep is None:
+            return False
+        # Do not repair if an unrelated branch already started downstream of coding_dep
+        for other in rec["tasks"]:
+            if other is not failed_test and coding_dep["taskId"] in (other.get("dependencies") or []):
+                if failed_test["taskId"] not in (other.get("dependencies") or []) and other["status"] != "WAITING_FOR_DEPENDENCY":
+                    return False
+        err_text = str(failed_test.get("error") or "Testing check failed")[:600]
+        failed_test["repairCount"] = repair_used + 1
+        failed_test["status"] = "WAITING_FOR_DEPENDENCY"
+        failed_test["error"] = None
+        coding_dep["status"] = "QUEUED"
+        coding_dep["feedback"] = err_text
+        coding_dep["output"] = None
+        self.event_bus.publish(
+            AgentMessage("testing", coding_dep["assignedAgent"], coding_dep["taskId"], "REVIEW_REQUEST", {"feedback": coding_dep["feedback"]})
+        )
+        return True
 
     def _run_node_with_retry(
         self,

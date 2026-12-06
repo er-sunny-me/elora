@@ -5,7 +5,9 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+from app import RosePcBackend
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -238,6 +240,48 @@ class TestMultiAgentEngine(unittest.TestCase):
         status_res = ctrl.execute("get_multi_agent_status", {"runId": res["runId"]})
         self.assertTrue(status_res["ok"])
         self.assertEqual(status_res["status"], "COMPLETED")
+
+    def test_self_repair_loop_and_live_supervisor_notification(self):
+        coord = MultiAgentCoordinator(config=MultiAgentConfig(max_retries_per_task=1, task_verification=True))
+        coding_runs = []
+        test_runs = []
+
+        def coding_fn(task, deps):
+            coding_runs.append(task.get("feedback", ""))
+            return {"ok": True, "summary": f"patched ({len(coding_runs)})"}
+
+        def testing_fn(task, deps):
+            test_runs.append(len(coding_runs))
+            if len(coding_runs) < 2:
+                return {"ok": False, "error": "AssertionError in test_x"}
+            return {"ok": True, "verified": True, "summary": "All tests pass"}
+
+        coord.register_executor("coding", coding_fn)
+        coord.register_executor("testing", testing_fn)
+
+        tasks = [
+            coord._make_task("c1", "rep", "Code fix", "coding", "local_heuristic", [], 1, 0),
+            coord._make_task("t1", "rep", "Run tests", "testing", "local_heuristic", ["c1"], 2, 0),
+        ]
+        res = coord.run("Fix and test", custom_tasks=tasks)
+        self.assertEqual(res["status"], "COMPLETED")
+        self.assertEqual(len(coding_runs), 2)
+        self.assertIn("AssertionError", coding_runs[1])
+        self.assertGreaterEqual(len(test_runs), 2)
+        self.assertIn("voiceSummary", res["result"])
+
+        # Background terminal notification feeds connected Gemini Live once
+        backend = RosePcBackend.__new__(RosePcBackend)
+        backend._lock = threading.RLock()
+        backend._notified_ma_runs = set()
+        backend._ws_loop = None
+        backend._ws_clients = set()
+        backend._append_log = Mock()
+        backend.live_client = Mock(is_connected=True)
+        backend._on_multi_agent_update(res)
+        backend._on_multi_agent_update(res)  # duplicate terminal update must not notify twice
+        backend.live_client.send_text_prompt_threadsafe.assert_called_once()
+        backend._append_log.assert_called_once()
 
 
 if __name__ == "__main__":

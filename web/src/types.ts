@@ -38,6 +38,7 @@ export interface MultiAgentTask {
   status: string;
   progress: number;
   error?: string | null;
+  output?: { ok?: boolean; summary?: string; provider?: string } | null;
   resourceUsage?: { modelCalls?: number; latencyMs?: number };
 }
 
@@ -48,7 +49,7 @@ export interface MultiAgentRun {
   freeOnly?: boolean;
   status: string;
   tasks: MultiAgentTask[];
-  result?: { completedCount?: number; failedCount?: number; totalTasks?: number; modelCalls?: number };
+  result?: { completedCount?: number; failedCount?: number; totalTasks?: number; modelCalls?: number; voiceSummary?: string };
   createdAt?: number;
   updatedAt?: number;
 }
