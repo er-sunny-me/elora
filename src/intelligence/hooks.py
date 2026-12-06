@@ -148,6 +148,13 @@ KNOWN_EVENTS = frozenset(
         "cron:job:created",
         "cron:job:updated",
         "cron:job:deleted",
+        # Cron job outcome (Run 87, same story — OpenClaw routes run
+        # outcomes to failure alerts and finished notifications, never
+        # to a hook; Elora's app record point fires this so hooks can
+        # observe what a fired job REALLY did — ``triggered`` only
+        # says it fired, ``completed`` says whether the handoff
+        # succeeded, with the outcome label):
+        "cron:job:completed",
     }
 )
 

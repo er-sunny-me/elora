@@ -8,13 +8,16 @@ events: [cron:*]
 
 Elora's own cron lifecycle events (Run 85 — OpenClaw has no cron hook
 events; its cron failures go to failure alerts and webhooks instead;
-Run 86 added the CRUD events): every triggered / skipped / retry /
-failed / created / updated / deleted job becomes one JSON line in
-`<log_dir>/hooks.jsonl` (the registry's `log_dir`, passed via the hook
-context), next to the session-logger lines.
+Run 86 added the CRUD events, Run 87 the outcome event): every
+triggered / skipped / retry / failed / created / updated / deleted /
+completed job becomes one JSON line in `<log_dir>/hooks.jsonl` (the
+registry's `log_dir`, passed via the hook context), next to the
+session-logger lines. A `completed` line carries `ok` (did the
+handoff succeed) and the recorded outcome label — `triggered` only
+says the job fired.
 
 **Privacy rule (the session-logger's, kept):** a job's instruction text
 is never logged — only the event name, the job id, the schedule shape,
-and the outcome fields (reason, category, attempt, delay). The log is
-an audit trail of what happened to a job, not a transcript of what it
-was told to do.
+and the outcome fields (reason, category, attempt, delay, ok,
+outcome). The log is an audit trail of what happened to a job, not a
+transcript of what it was told to do.

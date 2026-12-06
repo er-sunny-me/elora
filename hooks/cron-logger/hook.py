@@ -1,9 +1,10 @@
-"""Bundled hook: cron-logger (Run 85, extended Run 86).
+"""Bundled hook: cron-logger (Run 85, extended Run 86, Run 87).
 
 Elora's own cron lifecycle events — ``cron:job:triggered`` /
 ``cron:job:skipped`` / ``cron:job:retry`` / ``cron:job:failed`` (Run 85)
 plus the CRUD events ``cron:job:created`` / ``cron:job:updated`` /
-``cron:job:deleted`` (Run 86) — each become one JSON line in
+``cron:job:deleted`` (Run 86) plus the outcome event
+``cron:job:completed`` (Run 87) — each become one JSON line in
 ``<log_dir>/hooks.jsonl``. Only the event name, the job id, the
 schedule shape and the outcome fields are recorded — the instruction
 text is never written to the log (the privacy rule from the
@@ -46,6 +47,11 @@ def handle(event, payload, context):
         # instruction text.
         "scheduleValue",
         "enabled",
+        # Run 87 — outcome fields: whether the handoff succeeded and
+        # the recorded outcome label. The label is a fixed status
+        # string (e.g. "Macro executed"), never instruction text.
+        "ok",
+        "outcome",
     ):
         if payload.get(key) is not None:
             entry[key] = payload[key]

@@ -29,6 +29,11 @@ import src.automation.agent_caller as agent_caller
 from src.core.approval import needs_approval, sanitize_args
 from src.voice.audio_engine import PcAudioEngine, list_audio_devices
 from src.automation.browser_provider import BrowserProvider
+from src.memory.cron_events import (
+    CRON_JOB_COMPLETED,
+    classify_trigger_outcome,
+    job_event_payload,
+)
 from src.memory.cron_scheduler import PcCronScheduler
 from src.intelligence import MultiAgentCoordinator, UserIntelligenceEngine
 from src.voice.gemini_live import (
@@ -2997,6 +3002,25 @@ class RosePcBackend:
             result = self._run_inception_task(f"[Scheduled task] {title}: {instr}")
             outcome = "Submitted to Mercury" if result.get("ok") else "Submission failed"
         self.memory_store.record_cron_run(job["id"], outcome)
+        # Run 87: outcome event (Run 85 limitation (46) fixed) — the
+        # record point is the only place the REAL outcome is known:
+        # ``triggered`` fired when on_trigger returned, so a macro
+        # that errored or a Mercury submission that was refused still
+        # looked like a success. ``completed`` carries the outcome
+        # just recorded in cron_runs (``ok`` + label, never the
+        # instruction text — same sanitized payload discipline as
+        # Runs 85/86). Fire-and-forget, after the record, so a slow
+        # hook can never delay the scheduler thread; _dispatch_hook
+        # already swallows a failing registry.
+        self._dispatch_hook(
+            CRON_JOB_COMPLETED,
+            job_event_payload(
+                job,
+                ok=classify_trigger_outcome(outcome),
+                outcome=outcome,
+            ),
+            background=True,
+        )
         ws_info = getattr(self, "workspace_info", None)
         ws_root = ws_info.get("root") if isinstance(ws_info, dict) else None
         append_cron_history_file(
