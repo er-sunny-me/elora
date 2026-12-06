@@ -30,26 +30,26 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-# Files the gate covers: repo-root modules + the intelligence package.
+# Files the gate covers: root launcher + src packages.
 # tests/ are excluded (test helpers may legitimately hold unused names),
 # web/ is TypeScript, __pycache__ is not source.
 SOURCE_FILES = sorted(
     [p for p in REPO_ROOT.glob("*.py")]
-    + [p for p in (REPO_ROOT / "intelligence").glob("*.py")]
+    + [p for p in (REPO_ROOT / "src").rglob("*.py")]
 )
 
 # (name, file, kind) deleted in the Run 13 sweep — verified zero callers
 # repo-wide (source + tests + web UI) before removal.
 REMOVED_NAMES = [
-    ("local_iso_timestamp", "intelligence/schema.py", "func"),
-    ("assess_claim", "intelligence/reasoning_uncertainty.py", "method"),
-    ("embed_text", "intelligence/orchestrator.py", "method"),
+    ("local_iso_timestamp", "src/intelligence/schema.py", "func"),
+    ("assess_claim", "src/intelligence/reasoning_uncertainty.py", "method"),
+    ("embed_text", "src/intelligence/orchestrator.py", "method"),
 ]
 
 # Names deliberately kept (see module docstring) — must still exist.
 KEPT_NAMES = [
-    ("play_audio_chunk", "audio_engine.py", "method"),
-    ("stop_dashboard", "browser_provider.py", "method"),
+    ("play_audio_chunk", "src/voice/audio_engine.py", "method"),
+    ("stop_dashboard", "src/automation/browser_provider.py", "method"),
 ]
 
 

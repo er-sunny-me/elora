@@ -7,9 +7,9 @@ from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from cron_scheduler import PcCronScheduler
-from macro_recorder import MacroRecorder, coalesce_events
-from memory_store import MemoryVectorStore
+from src.memory.cron_scheduler import PcCronScheduler
+from src.automation.macro_recorder import MacroRecorder, coalesce_events
+from src.memory.memory_store import MemoryVectorStore
 
 
 class TestMacroRecorder(unittest.TestCase):

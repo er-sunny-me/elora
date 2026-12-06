@@ -21,11 +21,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from intelligence import UserIntelligenceEngine
-from intelligence.goal_decomposer import GoalDecomposer
-from intelligence.orchestrator import IntelligenceModelOrchestrator
-from intelligence.planner import TaskPlanner
-from memory_store import MemoryVectorStore
+from src.intelligence import UserIntelligenceEngine
+from src.intelligence.goal_decomposer import GoalDecomposer
+from src.intelligence.orchestrator import IntelligenceModelOrchestrator
+from src.intelligence.planner import TaskPlanner
+from src.memory.memory_store import MemoryVectorStore
 
 
 class _StubOrchestrator:

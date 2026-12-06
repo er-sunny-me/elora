@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from pc_controller import PcController
+from src.automation.pc_controller import PcController
 
 
 def _ctrl(**kwargs):
@@ -70,7 +70,7 @@ class UiRetryHelperTests(unittest.TestCase):
 class UiActionRetryTests(unittest.TestCase):
     def test_click_coordinates_retries_then_succeeds(self):
         ctrl = _ctrl()
-        with patch("pc_controller.pyautogui.click",
+        with patch("src.automation.pc_controller.pyautogui.click",
                    side_effect=[OSError("busy"), None]) as clk:
             res = ctrl.execute("click_coordinates", {"x": 100, "y": 200})
         self.assertTrue(res["ok"], res)
@@ -79,7 +79,7 @@ class UiActionRetryTests(unittest.TestCase):
 
     def test_click_coordinates_exhausted_returns_attempts(self):
         ctrl = _ctrl()
-        with patch("pc_controller.pyautogui.click", side_effect=OSError("gone")):
+        with patch("src.automation.pc_controller.pyautogui.click", side_effect=OSError("gone")):
             res = ctrl.execute("click_coordinates", {"x": 100, "y": 200})
         self.assertFalse(res["ok"])
         self.assertEqual((res["attempts"], res["retried"]), (3, True))
@@ -90,9 +90,9 @@ class UiActionRetryTests(unittest.TestCase):
         target = {"id": "e1", "name": "Save", "center": [100, 200]}
         ctrl._last_elements = {"e1": target}
         ctrl._observed_hwnd = 123
-        with patch("pc_controller.user32") as mock_user32, \
+        with patch("src.automation.pc_controller.user32") as mock_user32, \
                 patch.object(ctrl, "_collect_ui_elements", return_value=[target]), \
-                patch("pc_controller.pyautogui.click",
+                patch("src.automation.pc_controller.pyautogui.click",
                       side_effect=[OSError("busy"), None]) as clk:
             mock_user32.GetForegroundWindow.return_value = 123
             res = ctrl.execute("click_element", {"elementId": "e1"})
@@ -102,7 +102,7 @@ class UiActionRetryTests(unittest.TestCase):
 
     def test_type_text_retries_write(self):
         ctrl = _ctrl()
-        with patch("pc_controller.pyautogui.write",
+        with patch("src.automation.pc_controller.pyautogui.write",
                    side_effect=[OSError("busy"), None]) as wr:
             res = ctrl.execute("type_text", {"text": "hello"})
         self.assertTrue(res["ok"], res)
@@ -111,28 +111,28 @@ class UiActionRetryTests(unittest.TestCase):
 
     def test_press_hotkey_exhausted(self):
         ctrl = _ctrl()
-        with patch("pc_controller.pyautogui.hotkey", side_effect=OSError("gone")):
+        with patch("src.automation.pc_controller.pyautogui.hotkey", side_effect=OSError("gone")):
             res = ctrl.execute("press_hotkey", {"keys": ["ctrl", "c"]})
         self.assertFalse(res["ok"])
         self.assertEqual(res["attempts"], 3)
 
     def test_move_drag_scroll_retry(self):
         ctrl = _ctrl()
-        with patch("pc_controller.pyautogui.moveTo",
+        with patch("src.automation.pc_controller.pyautogui.moveTo",
                    side_effect=[OSError("busy"), None]):
             res = ctrl.execute("move_mouse", {"x": 10, "y": 20})
         self.assertTrue(res["ok"], res)
         self.assertEqual(res["attempts"], 2)
 
-        with patch("pc_controller.pyautogui.moveTo"), \
-                patch("pc_controller.pyautogui.dragTo",
+        with patch("src.automation.pc_controller.pyautogui.moveTo"), \
+                patch("src.automation.pc_controller.pyautogui.dragTo",
                       side_effect=[OSError("busy"), None]):
             res = ctrl.execute("drag_mouse",
                                {"startX": 0, "startY": 0, "endX": 50, "endY": 50})
         self.assertTrue(res["ok"], res)
         self.assertEqual(res["attempts"], 2)
 
-        with patch("pc_controller.pyautogui.scroll",
+        with patch("src.automation.pc_controller.pyautogui.scroll",
                    side_effect=[OSError("busy"), None]):
             res = ctrl.execute("scroll_screen", {"direction": "down", "amount": 3})
         self.assertTrue(res["ok"], res)
@@ -140,7 +140,7 @@ class UiActionRetryTests(unittest.TestCase):
 
     def test_first_try_success_keeps_old_response_shape(self):
         ctrl = _ctrl()
-        with patch("pc_controller.pyautogui.click") as clk:
+        with patch("src.automation.pc_controller.pyautogui.click") as clk:
             res = ctrl.execute("click_coordinates", {"x": 5, "y": 6})
         self.assertTrue(res["ok"], res)
         self.assertNotIn("attempts", res)  # no retry happened: nothing new
@@ -160,7 +160,7 @@ class ClickScreenTextRescanTests(unittest.TestCase):
         after = self._fake_ocr([{"text": "Voice connected", "cx": 210, "cy": 460}])
         with patch.object(ctrl, "_ocr_screen_lines",
                           side_effect=[first, second, after]) as ocr_mock, \
-                patch("pc_controller.pyautogui.click") as clk:
+                patch("src.automation.pc_controller.pyautogui.click") as clk:
             res = ctrl.execute("click_screen_text", {"query": "Join Voice"})
         self.assertTrue(res["ok"], res)
         # 2 pre-click scans (find text) + 1 post-click verification scan.
@@ -174,7 +174,7 @@ class ClickScreenTextRescanTests(unittest.TestCase):
         no_match = self._fake_ocr([{"text": "Nothing here", "cx": 10, "cy": 10}])
         with patch.object(ctrl, "_ocr_screen_lines",
                           return_value=no_match) as ocr_mock, \
-                patch("pc_controller.pyautogui.click") as clk:
+                patch("src.automation.pc_controller.pyautogui.click") as clk:
             res = ctrl.execute("click_screen_text", {"query": "Join Voice"})
         self.assertFalse(res["ok"])
         self.assertEqual(ocr_mock.call_count, 2)  # first scan + one re-scan
@@ -184,7 +184,7 @@ class ClickScreenTextRescanTests(unittest.TestCase):
         ctrl = _ctrl()
         ocr = self._fake_ocr([{"text": "Join Voice", "cx": 210, "cy": 460}])
         with patch.object(ctrl, "_ocr_screen_lines", return_value=ocr), \
-                patch("pc_controller.pyautogui.click",
+                patch("src.automation.pc_controller.pyautogui.click",
                       side_effect=[OSError("busy"), None]) as clk:
             res = ctrl.execute("click_screen_text", {"query": "Join Voice"})
         self.assertTrue(res["ok"], res)
@@ -199,7 +199,7 @@ class OpenAppVerifyTests(unittest.TestCase):
         ctrl._start_apps_ts = 1e12
         windows = [[], [{"hwnd": 7, "title": "Claude"}]]
         with patch.object(ctrl, "_collect_shortcut_apps", return_value=[]), \
-                patch("pc_controller.subprocess.Popen"), \
+                patch("src.automation.pc_controller.subprocess.Popen"), \
                 patch.object(ctrl, "list_open_windows",
                              side_effect=lambda: windows.pop(0) if windows else [{"hwnd": 7, "title": "Claude"}]):
             res = ctrl.execute("open_app", {"app": "Cloud Code"})
@@ -213,7 +213,7 @@ class OpenAppVerifyTests(unittest.TestCase):
         ctrl._start_apps_ts = 1e12
         already = [{"hwnd": 7, "title": "Claude"}]
         with patch.object(ctrl, "_collect_shortcut_apps", return_value=[]), \
-                patch("pc_controller.subprocess.Popen"), \
+                patch("src.automation.pc_controller.subprocess.Popen"), \
                 patch.object(ctrl, "list_open_windows", return_value=already):
             res = ctrl.execute("open_app", {"app": "Cloud Code"})
         self.assertTrue(res["ok"], res)
@@ -225,7 +225,7 @@ class OpenAppVerifyTests(unittest.TestCase):
         ctrl._start_apps_cache = [("Claude", "AnthropicPBC.Claude_fnn82j28hfe8t!Claude")]
         ctrl._start_apps_ts = 1e12
         with patch.object(ctrl, "_collect_shortcut_apps", return_value=[]), \
-                patch("pc_controller.subprocess.Popen"), \
+                patch("src.automation.pc_controller.subprocess.Popen"), \
                 patch.object(ctrl, "list_open_windows", return_value=[]):
             res = ctrl.execute("open_app", {"app": "Cloud Code"})
         # Launch command ran; the window just never appeared — honest
@@ -239,7 +239,7 @@ class OpenAppVerifyTests(unittest.TestCase):
         ctrl._start_apps_cache = [("Claude", "AnthropicPBC.Claude_fnn82j28hfe8t!Claude")]
         ctrl._start_apps_ts = 1e12
         with patch.object(ctrl, "_collect_shortcut_apps", return_value=[]), \
-                patch("pc_controller.subprocess.Popen"), \
+                patch("src.automation.pc_controller.subprocess.Popen"), \
                 patch.object(ctrl, "list_open_windows",
                              side_effect=AttributeError("no windll here")):
             res = ctrl.execute("open_app", {"app": "Cloud Code"})
@@ -251,8 +251,8 @@ class OpenAppVerifyTests(unittest.TestCase):
 class SetClipboardVerifyTests(unittest.TestCase):
     def test_set_clipboard_verified_by_readback(self):
         ctrl = _ctrl()
-        with patch("pc_controller.pyperclip.copy") as copy_mock, \
-                patch("pc_controller.pyperclip.paste", return_value="hello"):
+        with patch("src.automation.pc_controller.pyperclip.copy") as copy_mock, \
+                patch("src.automation.pc_controller.pyperclip.paste", return_value="hello"):
             res = ctrl.execute("set_clipboard", {"text": "hello"})
         self.assertTrue(res["ok"], res)
         self.assertTrue(res["verified"], res)
@@ -260,8 +260,8 @@ class SetClipboardVerifyTests(unittest.TestCase):
 
     def test_set_clipboard_retries_once_on_mismatch(self):
         ctrl = _ctrl()
-        with patch("pc_controller.pyperclip.copy") as copy_mock, \
-                patch("pc_controller.pyperclip.paste",
+        with patch("src.automation.pc_controller.pyperclip.copy") as copy_mock, \
+                patch("src.automation.pc_controller.pyperclip.paste",
                       side_effect=["stale", "hello"]):
             res = ctrl.execute("set_clipboard", {"text": "hello"})
         self.assertTrue(res["ok"], res)
@@ -270,8 +270,8 @@ class SetClipboardVerifyTests(unittest.TestCase):
 
     def test_set_clipboard_persistent_mismatch_is_a_failure(self):
         ctrl = _ctrl()
-        with patch("pc_controller.pyperclip.copy"), \
-                patch("pc_controller.pyperclip.paste", return_value="stale"):
+        with patch("src.automation.pc_controller.pyperclip.copy"), \
+                patch("src.automation.pc_controller.pyperclip.paste", return_value="stale"):
             res = ctrl.execute("set_clipboard", {"text": "hello"})
         self.assertFalse(res["ok"])
         self.assertFalse(res["verified"])

@@ -9,8 +9,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from cron_scheduler import PcCronScheduler  # noqa: E402
-from memory_store import MemoryVectorStore  # noqa: E402
+from src.memory.cron_scheduler import PcCronScheduler  # noqa: E402
+from src.memory.memory_store import MemoryVectorStore  # noqa: E402
 
 # A "once" job in the distant past is due on the very first poll.
 PAST_ONCE = "2020-01-01 00:00"
@@ -94,7 +94,7 @@ class TestCronScheduler(unittest.TestCase):
             def emit(self, record):
                 records.append(record.getMessage())
 
-        logger = logging.getLogger("cron_scheduler")
+        logger = logging.getLogger("src.memory.cron_scheduler")
         sink = _Sink()
         logger.addHandler(sink)
         logger.setLevel(logging.DEBUG)
@@ -134,7 +134,7 @@ class TestCronScheduler(unittest.TestCase):
             def emit(self, record):
                 records.append(record.getMessage())
 
-        logger = logging.getLogger("cron_scheduler")
+        logger = logging.getLogger("src.memory.cron_scheduler")
         sink = _Sink()
         logger.addHandler(sink)
         logger.setLevel(logging.DEBUG)

@@ -11,14 +11,14 @@ import unittest
 import urllib.request
 from unittest.mock import patch
 
-from intelligence.multi_agent import (
+from src.intelligence.multi_agent import (
     DEFAULT_MODEL_REGISTRY,
     ModelManager,
     MultiAgentConfig,
     MultiAgentCoordinator,
     PolicyEngine,
 )
-from intelligence.orchestrator import IntelligenceModelOrchestrator
+from src.intelligence.orchestrator import IntelligenceModelOrchestrator
 
 
 def _settings(**kw):
@@ -203,9 +203,10 @@ class TestProviderModelSyncAndCliFlags(unittest.TestCase):
             )
         )
         coord = MultiAgentCoordinator(orchestrator=orch)
+        import src.automation.agent_caller as _agent_caller
         with patch.dict(os.environ, _clean_env()):
             with patch.object(
-                agent_caller := __import__("agent_caller"),
+                _agent_caller,
                 "discover_pc_agents",
                 return_value={
                     "hermesInstalled": False,
@@ -225,7 +226,7 @@ class TestProviderModelSyncAndCliFlags(unittest.TestCase):
 
     def test_opencode_and_codex_receive_model_flag_and_devnull_stdin(self):
         import subprocess
-        import agent_caller
+        import src.automation.agent_caller as agent_caller
 
         calls = []
 
@@ -286,9 +287,10 @@ class TestProviderModelSyncAndCliFlags(unittest.TestCase):
             )
         )
         coord = MultiAgentCoordinator(orchestrator=orch)
+        import src.automation.agent_caller as _agent_caller
         with patch.dict(os.environ, _clean_env()):
             with patch.object(
-                __import__("agent_caller"),
+                _agent_caller,
                 "discover_pc_agents",
                 return_value={
                     "hermesInstalled": False,

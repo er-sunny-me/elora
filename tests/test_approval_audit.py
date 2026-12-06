@@ -7,8 +7,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from approval import ApprovalAudit, is_destructive, needs_approval
-from pc_controller import PcController
+from src.core.approval import ApprovalAudit, is_destructive, needs_approval
+from src.automation.pc_controller import PcController
 
 
 class ApprovalAuditTests(unittest.TestCase):

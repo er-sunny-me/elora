@@ -5,7 +5,7 @@ from unittest.mock import MagicMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from telegram_bridge import TelegramRemoteBridge, parse_chat_ids
+from src.integrations.telegram_bridge import TelegramRemoteBridge, parse_chat_ids
 
 
 class _FakeResponse:

@@ -5,10 +5,10 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from gemini_live import DEFAULT_PC_MODELS, PcSettings  # noqa: E402
-from inception_client import convert_pc_tools_to_openai  # noqa: E402
-from memory_store import MemoryVectorStore  # noqa: E402
-from pc_controller import PC_TOOL_DECLARATIONS, PcController  # noqa: E402
+from src.voice.gemini_live import DEFAULT_PC_MODELS, PcSettings  # noqa: E402
+from src.voice.inception_client import convert_pc_tools_to_openai  # noqa: E402
+from src.memory.memory_store import MemoryVectorStore  # noqa: E402
+from src.automation.pc_controller import PC_TOOL_DECLARATIONS, PcController  # noqa: E402
 
 
 class TestPcAgent(unittest.TestCase):
@@ -111,7 +111,7 @@ class TestPcAgent(unittest.TestCase):
         self.assertTrue(ps["ok"])
         self.assertIn("rose-ps-ok", ps["stdout"])
 
-        import research_helper
+        import src.automation.research_helper as research_helper
         self.assertIsNotNone(research_helper.TavilyClient)
         bad_search = ctrl.execute("web_search", {"query": ""})
         self.assertFalse(bad_search["ok"])
@@ -147,7 +147,7 @@ class TestPcAgent(unittest.TestCase):
 
     def test_audio_resampling_and_device_catalog(self):
         import numpy as np
-        from audio_engine import _resample_int16, list_audio_devices
+        from src.voice.audio_engine import _resample_int16, list_audio_devices
 
         # 48kHz (480 samples = 10ms) -> 16kHz (160 samples = 10ms)
         src = (np.sin(np.linspace(0, 6.28, 480)) * 10000).astype(np.int16)
@@ -168,7 +168,7 @@ class TestPcAgent(unittest.TestCase):
         ctrl = PcController(lambda: False, lambda _: None)
         ctrl._start_apps_cache = [("Claude", "AnthropicPBC.Claude_fnn82j28hfe8t!Claude")]
         ctrl._start_apps_ts = 1e12
-        with patch.object(ctrl, "_collect_shortcut_apps", return_value=[]), patch("pc_controller.subprocess.Popen") as popen_mock:
+        with patch.object(ctrl, "_collect_shortcut_apps", return_value=[]), patch("src.automation.pc_controller.subprocess.Popen") as popen_mock:
             res = ctrl.execute("open_app", {"app": "Cloud Code"})
             self.assertTrue(res["ok"], res)
             self.assertEqual(res["launched"], "Claude")
@@ -179,8 +179,8 @@ class TestPcAgent(unittest.TestCase):
 
     def test_continuous_resampler_and_stream_log_merge(self):
         import numpy as np
-        from audio_engine import ContinuousResampler
-        from app import RosePcBackend
+        from src.voice.audio_engine import ContinuousResampler
+        from src.app import RosePcBackend
 
         # Continuous 24kHz -> 48kHz across two chunks
         r = ContinuousResampler()
@@ -207,7 +207,7 @@ class TestPcAgent(unittest.TestCase):
         self.assertEqual(len(b._logs), initial_count + 2)
 
     def test_browser_provider_headed_real_chrome_flags(self):
-        from browser_provider import BrowserProvider, _normalize_ref
+        from src.automation.browser_provider import BrowserProvider, _normalize_ref
         self.assertEqual(_normalize_ref("e2"), "@e2")
         self.assertEqual(_normalize_ref("@e5"), "@e5")
         bp = BrowserProvider(profile_getter=lambda: "Default", headed_getter=lambda: True)
@@ -229,7 +229,7 @@ class TestPcAgent(unittest.TestCase):
                 {"text": "Join Voice", "cx": 210, "cy": 460},
             ],
         }
-        with patch.object(ctrl, "_ocr_screen_lines", return_value=fake_ocr), patch("pc_controller.pyautogui.click") as clk:
+        with patch.object(ctrl, "_ocr_screen_lines", return_value=fake_ocr), patch("src.automation.pc_controller.pyautogui.click") as clk:
             res = ctrl.execute("click_screen_text", {"query": "Join Voice"})
             self.assertTrue(res["ok"], res)
             self.assertEqual(res["provider"], "windows-ocr")
@@ -243,7 +243,7 @@ class TestPcAgent(unittest.TestCase):
 
     def test_jarvis_wake_word_detector_pipeline(self):
         import numpy as np
-        from wake_word import WakeWordDetector
+        from src.voice.wake_word import WakeWordDetector
 
         det = WakeWordDetector(threshold=0.5, mode="both")
         self.assertTrue(det.is_available())
@@ -257,8 +257,8 @@ class TestPcAgent(unittest.TestCase):
     def test_chrome_profile_resolution_and_switching(self):
         import json
         from unittest.mock import patch
-        import browser_provider as bp_mod
-        from browser_provider import BrowserProvider, read_chrome_local_state
+        import src.automation.browser_provider as bp_mod
+        from src.automation.browser_provider import BrowserProvider, read_chrome_local_state
 
         with tempfile.TemporaryDirectory() as td:
             local_state = {
@@ -324,7 +324,7 @@ class TestPcAgent(unittest.TestCase):
 
     def test_agent_discovery_hermes_priority_and_calling(self):
         from unittest.mock import patch
-        import agent_caller
+        import src.automation.agent_caller as agent_caller
 
         fake_apps = [
             ("Antigravity IDE", "agy.app"),
@@ -419,7 +419,7 @@ class TestPcAgent(unittest.TestCase):
 
     def test_same_chrome_window_no_duplicate_clone(self):
         from unittest.mock import patch
-        from browser_provider import BrowserProvider
+        from src.automation.browser_provider import BrowserProvider
 
         bp = BrowserProvider(profile_getter=lambda: "Profile 1", headed_getter=lambda: True)
         bp.chrome_exe = r"C:\Program Files\Google\Chrome\Application\chrome.exe"

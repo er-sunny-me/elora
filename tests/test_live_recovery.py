@@ -10,7 +10,7 @@ from websockets.exceptions import ConnectionClosedError
 from websockets.frames import Close
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from gemini_live import GeminiLivePcClient, PcSettings
+from src.voice.gemini_live import GeminiLivePcClient, PcSettings
 
 
 class LiveRecovery(unittest.IsolatedAsyncioTestCase):
@@ -37,7 +37,7 @@ class LiveRecovery(unittest.IsolatedAsyncioTestCase):
         client.on_disconnected = Mock()
         async with websockets.serve(server, "127.0.0.1", 0) as srv:
             port = srv.sockets[0].getsockname()[1]
-            with patch("gemini_live.WS_BASE", f"ws://127.0.0.1:{port}"), patch("gemini_live.RECONNECT_DELAYS", (0,)):
+            with patch("src.voice.gemini_live.WS_BASE", f"ws://127.0.0.1:{port}"), patch("src.voice.gemini_live.RECONNECT_DELAYS", (0,)):
                 await asyncio.wait_for(client.run_session(PcSettings(api_key="test")), 5)
         self.assertEqual(len(setups), 2)
         self.assertTrue(all("setup" in msg for msg in setups))
@@ -52,7 +52,7 @@ class LiveRecovery(unittest.IsolatedAsyncioTestCase):
         timeout = ConnectionClosedError(None, Close(1011, "keepalive ping timeout"))
         client._run_connection = AsyncMock(side_effect=timeout)
         client.on_error = Mock()
-        with patch("gemini_live.RECONNECT_DELAYS", (0, 0, 0)):
+        with patch("src.voice.gemini_live.RECONNECT_DELAYS", (0, 0, 0)):
             await client.run_session(PcSettings(api_key="test"))
         self.assertEqual(client._run_connection.await_count, 4)
         client.on_error.assert_called_once()
@@ -63,7 +63,7 @@ class LiveRecovery(unittest.IsolatedAsyncioTestCase):
         client._run_connection = AsyncMock(side_effect=ConnectionResetError())
         client.on_reconnecting = lambda *_: client.stop()
         client.on_error = Mock()
-        with patch("gemini_live.RECONNECT_DELAYS", (60,)):
+        with patch("src.voice.gemini_live.RECONNECT_DELAYS", (60,)):
             await asyncio.wait_for(client.run_session(PcSettings(api_key="test")), 1)
         client._run_connection.assert_awaited_once()
         client.on_error.assert_not_called()
@@ -93,7 +93,7 @@ class LiveRecovery(unittest.IsolatedAsyncioTestCase):
         client.on_error = Mock()
         async with websockets.serve(server, "127.0.0.1", 0) as srv:
             port = srv.sockets[0].getsockname()[1]
-            with patch("gemini_live.WS_BASE", f"ws://127.0.0.1:{port}"), patch("gemini_live.RECONNECT_DELAYS", (0,)):
+            with patch("src.voice.gemini_live.WS_BASE", f"ws://127.0.0.1:{port}"), patch("src.voice.gemini_live.RECONNECT_DELAYS", (0,)):
                 await asyncio.wait_for(client.run_session(PcSettings(api_key="test")), 5)
         client.on_output_transcript.assert_called_once_with("still alive", True)
         client.on_audio_out.assert_not_called()
@@ -114,7 +114,7 @@ class LiveRecovery(unittest.IsolatedAsyncioTestCase):
         client.on_error = Mock()
         async with websockets.serve(server, "127.0.0.1", 0) as srv:
             port = srv.sockets[0].getsockname()[1]
-            with patch("gemini_live.WS_BASE", f"ws://127.0.0.1:{port}"), patch("gemini_live.RECONNECT_DELAYS", (0,)):
+            with patch("src.voice.gemini_live.WS_BASE", f"ws://127.0.0.1:{port}"), patch("src.voice.gemini_live.RECONNECT_DELAYS", (0,)):
                 await asyncio.wait_for(client.run_session(PcSettings(api_key="test")), 5)
         client.on_audio_out.assert_called_once()
         client.on_output_transcript.assert_called_once_with("after crash", True)
@@ -135,7 +135,7 @@ class LiveRecovery(unittest.IsolatedAsyncioTestCase):
         client.on_reconnecting = Mock()
         async with websockets.serve(server, "127.0.0.1", 0) as srv:
             port = srv.sockets[0].getsockname()[1]
-            with patch("gemini_live.WS_BASE", f"ws://127.0.0.1:{port}"), patch("gemini_live.RECONNECT_DELAYS", (0, 0)):
+            with patch("src.voice.gemini_live.WS_BASE", f"ws://127.0.0.1:{port}"), patch("src.voice.gemini_live.RECONNECT_DELAYS", (0, 0)):
                 await asyncio.wait_for(client.run_session(PcSettings(api_key="test")), 5)
         self.assertEqual(connections, 1)
         client.on_reconnecting.assert_not_called()
@@ -161,7 +161,7 @@ class LiveRecovery(unittest.IsolatedAsyncioTestCase):
         client.on_error = Mock()
         async with websockets.serve(server, "127.0.0.1", 0) as srv:
             port = srv.sockets[0].getsockname()[1]
-            with patch("gemini_live.WS_BASE", f"ws://127.0.0.1:{port}"), patch("gemini_live.RECONNECT_DELAYS", (0,)):
+            with patch("src.voice.gemini_live.WS_BASE", f"ws://127.0.0.1:{port}"), patch("src.voice.gemini_live.RECONNECT_DELAYS", (0,)):
                 await asyncio.wait_for(client.run_session(PcSettings(api_key="test")), 5)
         self.assertEqual(connections, 2)
         client.on_reconnecting.assert_called_once_with(1, 1)

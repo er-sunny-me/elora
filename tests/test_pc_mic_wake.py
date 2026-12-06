@@ -59,7 +59,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from gemini_live import PcSettings
+from src.voice.gemini_live import PcSettings
 
 
 # ---------------------------------------------------------------- fake sd
@@ -164,18 +164,18 @@ def _install_fake_sounddevice():
 
 
 def setUpModule():
-    for name in ("app", "audio_engine"):
+    for name in ("src.app", "src.voice.audio_engine", "app", "audio_engine"):
         sys.modules.pop(name, None)
     _install_fake_sounddevice()
     # Imported here (not at module top) so audio_engine binds to the fake.
     global PcAudioEngine
-    from audio_engine import PcAudioEngine as _Eng
+    from src.voice.audio_engine import PcAudioEngine as _Eng
 
     PcAudioEngine = _Eng
 
 
 def tearDownModule():
-    for name in ("app", "audio_engine", "sounddevice"):
+    for name in ("src.app", "src.voice.audio_engine", "app", "audio_engine", "sounddevice"):
         sys.modules.pop(name, None)
 
 
@@ -304,11 +304,11 @@ class TestPcMicWakeListening(unittest.TestCase):
         _FAKE["output_start_raises"] = False
         # Never touch the real Gemini API or the real .env key (see
         # tests/test_local_mic_input.py for the full diagnosis).
-        self._env_patch = patch("gemini_live.get_env_overrides", return_value={})
+        self._env_patch = patch("src.voice.gemini_live.get_env_overrides", return_value={})
         self._env_patch.start()
-        self._app_env_patch = patch("app.get_env_overrides", return_value={})
+        self._app_env_patch = patch("src.app.get_env_overrides", return_value={})
         self._app_env_patch.start()
-        from app import RosePcBackend
+        from src.app import RosePcBackend
 
         self.backend = RosePcBackend(http_port=18777, ws_port=18778)
         self.b = self.backend
@@ -592,7 +592,7 @@ class TestPcMicWakeListening(unittest.TestCase):
             captured["args"] = kwargs.get("args", ())
             return real_thread(target=lambda: None, daemon=True)
 
-        with patch("app.threading.Thread", side_effect=_capture):
+        with patch("src.app.threading.Thread", side_effect=_capture):
             self.b.audio_engine._in_stream.drive_mic(_loud_mic_block())
         self.assertIn("target", captured)
         self.b.set_wake_armed(False)
@@ -627,7 +627,7 @@ class TestPcMicWakeListening(unittest.TestCase):
     def test_save_settings_idle_toggle_arms_and_disarms_wake(self):
         tmp = tempfile.mkdtemp()
         paths = {"root": tmp, "settings_path": os.path.join(tmp, "settings.json")}
-        with patch("app.get_workspace_paths", return_value=paths):
+        with patch("src.app.get_workspace_paths", return_value=paths):
             on = PcSettings.from_dict(
                 {**self.b.settings.to_dict(), "local_mic_input": True}
             )
@@ -773,7 +773,7 @@ class TestPcMicWakeListening(unittest.TestCase):
     def test_save_settings_wake_reenable_rearms_toggle(self):
         tmp = tempfile.mkdtemp()
         paths = {"root": tmp, "settings_path": os.path.join(tmp, "settings.json")}
-        with patch("app.get_workspace_paths", return_value=paths):
+        with patch("src.app.get_workspace_paths", return_value=paths):
             self._mic_mode()
             self.b._start_wake_listening()
             self.b.set_wake_armed(False)

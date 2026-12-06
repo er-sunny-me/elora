@@ -10,15 +10,15 @@ from http.server import HTTPServer
 os.environ.setdefault("ROSE_DISABLE_CLICK_OVERLAY", "1")
 os.environ.setdefault("ROSE_DISABLE_DESKTOP_HUD", "1")
 
-from app import make_http_handler
-from memory_consolidator import (
+from src.app import make_http_handler
+from src.memory.memory_consolidator import (
     IDENTITY_MAX_CHARS,
     MAX_DIGESTS,
     MEMORY_MAX_CHARS,
     MemoryConsolidatorAgent,
     extract_preferences_and_reasons,
 )
-from memory_store import MemoryVectorStore
+from src.memory.memory_store import MemoryVectorStore
 
 
 class _FakeOrchestrator:

@@ -6,8 +6,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from pc_controller import PcController
-from workspace_rag import WorkspaceRagIndex
+from src.automation.pc_controller import PcController
+from src.memory.workspace_rag import WorkspaceRagIndex
 
 
 class TestWorkspaceRag(unittest.TestCase):

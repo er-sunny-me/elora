@@ -7,8 +7,8 @@ to the prompt-enhanced multi-agent DAG. Explicit modes always win.
 """
 import unittest
 
-from gemini_live import GeminiLivePcClient, PcSettings
-from intelligence.multi_agent import (
+from src.voice.gemini_live import GeminiLivePcClient, PcSettings
+from src.intelligence.multi_agent import (
     DecisionEngine,
     classify_task_speed,
     enhance_voice_prompt,

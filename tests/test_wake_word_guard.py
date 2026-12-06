@@ -16,7 +16,7 @@ import wave
 
 import numpy as np
 
-from wake_word import CHUNK_SAMPLES, EMB_DIM, MEL_BINS, WakeWordDetector
+from src.voice.wake_word import CHUNK_SAMPLES, EMB_DIM, MEL_BINS, WakeWordDetector
 
 FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures")
 

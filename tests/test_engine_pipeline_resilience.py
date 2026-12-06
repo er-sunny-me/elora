@@ -18,8 +18,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from intelligence import UserIntelligenceEngine
-from memory_store import MemoryVectorStore
+from src.intelligence import UserIntelligenceEngine
+from src.memory.memory_store import MemoryVectorStore
 
 
 def _event_row(db_path, batch_id):

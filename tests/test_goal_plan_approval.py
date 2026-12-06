@@ -40,9 +40,9 @@ import time
 import types
 import unittest
 
-from approval import ApprovalAudit
-from intelligence.step_handlers import StepHandlerRegistry
-from memory_store import MemoryVectorStore
+from src.core.approval import ApprovalAudit
+from src.intelligence.step_handlers import StepHandlerRegistry
+from src.memory.memory_store import MemoryVectorStore
 
 
 def setUpModule():
@@ -56,7 +56,7 @@ def setUpModule():
         stub.OutputStream = type("OutputStream", (), {})
         sys.modules["sounddevice"] = stub
     global RosePcBackend
-    from app import RosePcBackend as _Backend
+    from src.app import RosePcBackend as _Backend
 
     RosePcBackend = _Backend
 
@@ -67,7 +67,7 @@ def tearDownModule():
     # install their own working fake sounddevice — a cached app bound to
     # this bare stub would leave their engine unable to start. Same
     # eviction pattern as test_local_mic_input.py.
-    for name in ("app", "audio_engine", "sounddevice"):
+    for name in ("src.app", "src.voice.audio_engine", "app", "audio_engine", "sounddevice"):
         sys.modules.pop(name, None)
 
 
@@ -210,7 +210,7 @@ class TestEngineApplyWiring(unittest.TestCase):
     def test_apply_organise_moves_delegates(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = MemoryVectorStore(db_path=os.path.join(tmp, "mem.db"))
-            from intelligence.engine import UserIntelligenceEngine
+            from src.intelligence.engine import UserIntelligenceEngine
 
             eng = UserIntelligenceEngine(store, start_worker=False, workspace_root=tmp)
             inbox = os.path.join(tmp, "inbox")
@@ -239,7 +239,7 @@ class _GoalPlanBackendHarness(unittest.TestCase):
         }.items():
             _write(os.path.join(self.inbox, name), data)
         self.store = MemoryVectorStore(db_path=os.path.join(self.tmp.name, "mem.db"))
-        from intelligence.engine import UserIntelligenceEngine
+        from src.intelligence.engine import UserIntelligenceEngine
 
         self.engine = UserIntelligenceEngine(self.store, start_worker=False, workspace_root=self.tmp.name)
         self.engine.step_handlers.search_fn = _canned_search(_CANNED_QC)

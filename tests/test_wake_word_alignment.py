@@ -23,7 +23,7 @@ import wave
 
 import numpy as np
 
-from wake_word import (
+from src.voice.wake_word import (
     CHUNK_SAMPLES,
     EMB_DIM,
     FEAT_FRAMES,

@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from desktop_hud import DesktopHudController, EloraPuppetRenderer, build_desktop_hud_html
+from src.integrations.desktop_hud import DesktopHudController, EloraPuppetRenderer, build_desktop_hud_html
 
 
 class TestDesktopHud(unittest.TestCase):
@@ -20,7 +20,7 @@ class TestDesktopHud(unittest.TestCase):
         self.assertIn("/api/chat", html)
 
     def test_native_puppet_renderer_produces_transparent_colorkey_frame(self):
-        inp = Path(__file__).resolve().parents[1] / "avatar-2d" / "Elora.inp"
+        inp = Path(__file__).resolve().parents[1] / "assets" / "avatar-2d" / "Elora.inp"
         renderer = EloraPuppetRenderer(str(inp), width=160, height=150)
         rgb = renderer.render_colorkey_rgb()
         self.assertEqual(rgb.size, (160, 150))
@@ -58,7 +58,7 @@ class TestDesktopHud(unittest.TestCase):
 
     def test_toggle_voice_from_hud_enables_pc_audio_when_headless(self):
         from unittest.mock import AsyncMock
-        from app import RosePcBackend
+        from src.app import RosePcBackend
         import tempfile
 
         with patch.dict(os.environ, {"ROSE_DISABLE_DESKTOP_HUD": "1", "ROSE_DISABLE_CLICK_OVERLAY": "1"}):
@@ -90,7 +90,7 @@ class TestDesktopHud(unittest.TestCase):
         from unittest.mock import AsyncMock
         import requests
         from websockets.sync.client import connect
-        from app import RosePcBackend, _run_ws_server, make_http_handler
+        from src.app import RosePcBackend, _run_ws_server, make_http_handler
 
         with patch.dict(os.environ, {"ROSE_DISABLE_DESKTOP_HUD": "1", "ROSE_DISABLE_CLICK_OVERLAY": "1"}):
             with tempfile.TemporaryDirectory() as tmp:
@@ -146,7 +146,7 @@ class TestDesktopHud(unittest.TestCase):
                         httpd.server_close()
 
     def test_avatar_2d_files_present(self):
-        root = Path(__file__).resolve().parents[1] / "avatar-2d"
+        root = Path(__file__).resolve().parents[1] / "assets" / "avatar-2d"
         self.assertTrue((root / "Elora.html").is_file())
         self.assertTrue((root / "Elora-preview.webp").is_file())
         self.assertTrue((root / "Elora.inp").is_file())

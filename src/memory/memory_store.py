@@ -1,0 +1,935 @@
+from contextlib import contextmanager
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import threading
+import time
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+
+from src.intelligence.schema import backup_database_before_migration, ensure_intelligence_schema
+from src.core.workspace_manager import get_workspace_paths
+
+LEGACY_DB_PATH = os.path.join(os.path.expanduser("~"), ".gema_pc", "gema_memory.db")
+LEGACY_ROSE_DB_PATH = os.path.join(os.path.expanduser("~"), ".rose_pc", "rose_memory.db")
+DEFAULT_DB_PATH = get_workspace_paths()["db_path"]
+LOCAL_VECTOR_DIM = 256
+
+
+def compute_local_vector(text: str, dim: int = LOCAL_VECTOR_DIM) -> List[float]:
+    """Deterministic semantic-ish n-gram + word hash vector (works 100% offline)."""
+    vec = np.zeros(dim, dtype=np.float32)
+    cleaned = re.sub(r"[^\w\s]", " ", text.lower()).strip()
+    if not cleaned:
+        return vec.tolist()
+
+    tokens = cleaned.split()
+    for tok in tokens:
+        idx = int.from_bytes(hashlib.blake2b(tok.encode("utf-8"), digest_size=4).digest(), "little") % dim
+        vec[idx] += 2.0
+        if len(tok) >= 3:
+            for i in range(len(tok) - 2):
+                tri = tok[i : i + 3]
+                tidx = int.from_bytes(hashlib.blake2b(tri.encode("utf-8"), digest_size=4).digest(), "little") % dim
+                vec[tidx] += 0.7
+
+    norm = float(np.linalg.norm(vec))
+    if norm > 0:
+        vec /= norm
+    return vec.tolist()
+
+
+def compute_gemini_embedding(text: str, api_key: str) -> Optional[List[float]]:
+    key = api_key.strip()
+    if not key or not text.strip():
+        return None
+    try:
+        url = (
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"gemini-embedding-001:embedContent?key={urllib.parse.quote(key)}"
+        )
+        body = json.dumps(
+            {
+                "model": "models/gemini-embedding-001",
+                "content": {"parts": [{"text": text[:4000]}]},
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        vals = data.get("embedding", {}).get("values")
+        if isinstance(vals, list) and vals:
+            arr = np.array(vals, dtype=np.float32)
+            norm = float(np.linalg.norm(arr))
+            if norm > 0:
+                arr /= norm
+            return arr.tolist()
+    except Exception:
+        return None
+    return None
+
+
+def cosine_similarity(a: List[float], b: List[float]) -> float:
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    va = np.array(a, dtype=np.float32)
+    vb = np.array(b, dtype=np.float32)
+    denom = float(np.linalg.norm(va) * np.linalg.norm(vb))
+    if denom <= 1e-9:
+        return 0.0
+    return float(np.dot(va, vb) / denom)
+
+
+def _normalize_memory_text(text: str) -> str:
+    """Canonical form for dedup: lowercase, punctuation/whitespace collapsed."""
+    return re.sub(r"\s+", " ", re.sub(r"[^\w\s]", " ", text.lower())).strip()
+
+
+def _recency_bonus(created_at_ms: int, now_ms: int, half_life_days: float = 90.0) -> float:
+    """Small freshness bonus (max +0.08) decaying with a 90-day half-life.
+
+    Recall should prefer recent memories when relevance is otherwise tied,
+    without letting age override semantic match or importance.
+    """
+    age_days = max(0.0, (now_ms - created_at_ms) / 86400000.0)
+    return 0.08 / (1.0 + age_days / half_life_days)
+
+
+def _effective_importance(importance: int, last_touch_ms: int, now_ms: int,
+                          half_life_days: float = 180.0) -> float:
+    """A memory's ranking importance, decayed by time since its last touch.
+
+    The stored importance is the fact's peak: the effective value halves
+    every ``half_life_days`` without a touch (a recall, or a re-save of the
+    same fact). Fresh memories keep their full importance; importance 1
+    stays 1; an old untouched importance-5 fact decays to the level of a
+    fresh importance-3 one after one half-life. Use it or lose it — the
+    fact itself is never deleted by this, only its ranking weight fades.
+    """
+    age_days = max(0.0, (now_ms - last_touch_ms) / 86400000.0)
+    return 1 + (max(1, min(5, int(importance))) - 1) * (0.5 ** (age_days / half_life_days))
+
+
+# Near-duplicate threshold on the local (offline) vector. 0.93 is high on
+# purpose: same fact reworded slightly should merge, distinct facts must not.
+DEDUP_SIMILARITY = 0.93
+
+
+def _match_cron_field(field: str, value: int) -> bool:
+    field = field.strip()
+    if field == "*":
+        return True
+    for part in field.split(","):
+        part = part.strip()
+        if part.startswith("*/"):
+            step = max(1, int(part[2:]))
+            if value % step == 0:
+                return True
+        elif "-" in part:
+            lo, hi = part.split("-", 1)
+            if int(lo) <= value <= int(hi):
+                return True
+        elif part.isdigit() and int(part) == value:
+            return True
+    return False
+
+
+def _normalize_schedule_type(schedule_type: str) -> str:
+    st = schedule_type.strip().lower()
+    if st in ("relative", "delay", "timer", "after", "one_time", "onetime"):
+        return "once"
+    if st == "every":
+        return "interval"
+    return st
+
+
+def compute_next_run_ms(schedule_type: str, schedule_value: str, now_ms: Optional[int] = None) -> int:
+    now_s = (now_ms or int(time.time() * 1000)) / 1000.0
+    now_dt = datetime.fromtimestamp(now_s)
+    st = _normalize_schedule_type(schedule_type)
+    sv = schedule_value.strip()
+    dur_re = re.compile(
+        r"^(?:(?:in|after|every)\s+)?(\d+)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)?$",
+        re.IGNORECASE,
+    )
+
+    if st == "interval":
+        m = dur_re.match(sv)
+        if not m:
+            raise ValueError(f"Invalid interval: {sv}")
+        n = int(m.group(1))
+        unit = (m.group(2) or "m")[0].lower()
+        mult = {"s": 1, "m": 60, "h": 3600, "d": 86400}[unit]
+        return int((now_s + max(5, n * mult)) * 1000)
+
+    if st == "daily":
+        # e.g. "08:30" or "21:15"
+        m = re.match(r"^(\d{1,2}):(\d{2})$", sv)
+        if not m:
+            raise ValueError(f"Invalid daily time (expected HH:MM): {sv}")
+        hh, mm = int(m.group(1)), int(m.group(2))
+        candidate = now_dt.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        if candidate <= now_dt:
+            candidate += timedelta(days=1)
+        return int(candidate.timestamp() * 1000)
+
+    if st == "once":
+        # Supports relative ("10m", "2 minutes", "in 15m") or ISO/datetime ("2026-12-03 19:30") or "HH:MM"
+        rel = dur_re.match(sv)
+        if rel and rel.group(2):
+            n = int(rel.group(1))
+            u = rel.group(2)[0].lower()
+            mult = {"s": 1, "m": 60, "h": 3600, "d": 86400}[u]
+            return int((now_s + max(2, n * mult)) * 1000)
+        hm = re.match(r"^(\d{1,2}):(\d{2})$", sv)
+        if hm:
+            candidate = now_dt.replace(hour=int(hm.group(1)), minute=int(hm.group(2)), second=0, microsecond=0)
+            if candidate <= now_dt:
+                candidate += timedelta(days=1)
+            return int(candidate.timestamp() * 1000)
+        for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M:%S"):
+            try:
+                dt = datetime.strptime(sv, fmt)
+                return int(dt.timestamp() * 1000)
+            except ValueError:
+                pass
+        raise ValueError(f"Invalid one-time schedule: {sv}")
+
+    if st == "cron":
+        parts = sv.split()
+        if len(parts) != 5:
+            raise ValueError(f"Cron must have 5 fields (min hour dom mon dow): {sv}")
+        m_f, h_f, dom_f, mon_f, dow_f = parts
+        candidate = now_dt.replace(second=0, microsecond=0) + timedelta(minutes=1)
+        for _ in range(60 * 24 * 35):  # search up to 35 days ahead
+            py_dow = (candidate.weekday() + 1) % 7  # 0=Sunday..6=Saturday
+            if (
+                _match_cron_field(m_f, candidate.minute)
+                and _match_cron_field(h_f, candidate.hour)
+                and _match_cron_field(dom_f, candidate.day)
+                and _match_cron_field(mon_f, candidate.month)
+                and _match_cron_field(dow_f, py_dow)
+            ):
+                return int(candidate.timestamp() * 1000)
+            candidate += timedelta(minutes=1)
+        raise ValueError(f"No cron match within 35 days: {sv}")
+
+    raise ValueError(f"Unknown schedule_type: {schedule_type}")
+
+
+class MemoryVectorStore:
+    def __init__(self, db_path: Optional[str] = None, api_key_getter=None):
+        self.db_path = db_path if db_path is not None else get_workspace_paths()["db_path"]
+        self.api_key_getter = api_key_getter or (lambda: "")
+        self._lock = threading.RLock()
+        self.intelligence_engine: Any = None
+        parent = os.path.dirname(os.path.abspath(self.db_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        self._init_db()
+
+    @contextmanager
+    def _connect(self):
+        conn = sqlite3.connect(self.db_path, timeout=15.0, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA busy_timeout = 5000")
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def _init_db(self) -> None:
+        with self._lock, self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS memories (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    category TEXT NOT NULL DEFAULT 'fact',
+                    content TEXT NOT NULL,
+                    tags TEXT NOT NULL DEFAULT '',
+                    importance INTEGER NOT NULL DEFAULT 3,
+                    local_vec TEXT NOT NULL,
+                    api_vec TEXT,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    last_accessed_at INTEGER
+                );
+                CREATE TABLE IF NOT EXISTS user_profile (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS cron_jobs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT NOT NULL,
+                    instruction TEXT NOT NULL,
+                    schedule_type TEXT NOT NULL,
+                    schedule_value TEXT NOT NULL,
+                    next_run_at INTEGER NOT NULL,
+                    last_run_at INTEGER,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    auto_execute INTEGER NOT NULL DEFAULT 0,
+                    action_type TEXT NOT NULL DEFAULT 'agent',
+                    action_target TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS cron_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_id INTEGER NOT NULL,
+                    started_at INTEGER NOT NULL,
+                    outcome TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS cron_runs_job ON cron_runs(job_id, id);
+                CREATE TABLE IF NOT EXISTS task_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,
+                    state TEXT NOT NULL, started_at INTEGER NOT NULL, summary TEXT NOT NULL DEFAULT '',
+                    steps TEXT NOT NULL DEFAULT '[]'
+                );
+                CREATE TABLE IF NOT EXISTS multi_agent_runs (
+                    run_id TEXT PRIMARY KEY,
+                    objective TEXT NOT NULL,
+                    mode TEXT NOT NULL DEFAULT 'auto',
+                    status TEXT NOT NULL DEFAULT 'queued',
+                    decision_json TEXT NOT NULL DEFAULT '{}',
+                    tasks_json TEXT NOT NULL DEFAULT '[]',
+                    result_json TEXT NOT NULL DEFAULT '{}',
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                """
+            )
+            for col, default in (("action_type", "'agent'"), ("action_target", "''")):
+                try:
+                    conn.execute(f"ALTER TABLE cron_jobs ADD COLUMN {col} TEXT NOT NULL DEFAULT {default}")
+                except sqlite3.OperationalError:
+                    pass
+            # Last-touch tracking (recall decay): pre-existing DBs gain the
+            # column with no data loss; backfill from updated_at so old rows
+            # decay from their last save, not from epoch.
+            try:
+                conn.execute("ALTER TABLE memories ADD COLUMN last_accessed_at INTEGER")
+            except sqlite3.OperationalError:
+                pass
+            conn.execute(
+                "UPDATE memories SET last_accessed_at = updated_at "
+                "WHERE last_accessed_at IS NULL"
+            )
+            # Safe additive upgrade: backup existing DB once before first intelligence migration
+            try:
+                has_mig = conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
+                ).fetchone()
+                if not has_mig:
+                    backup_database_before_migration(self.db_path)
+            except Exception:
+                pass
+            ensure_intelligence_schema(conn)
+
+    def create_task(self, title: str) -> int:
+        with self._lock, self._connect() as conn:
+            task_id = conn.execute(
+                "INSERT INTO task_runs(title,state,started_at) VALUES (?, 'queued', ?)",
+                (title[:160], int(time.time() * 1000)),
+            ).lastrowid
+            conn.execute("""DELETE FROM task_runs WHERE state NOT IN ('queued','running')
+                            AND id NOT IN (SELECT id FROM task_runs ORDER BY id DESC LIMIT 50)""")
+            return int(task_id)
+
+    def update_task(self, task_id: int, state: str, summary: str = "") -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute("UPDATE task_runs SET state=?, summary=? WHERE id=?",
+                         (state, summary[:1200], task_id))
+
+    def add_task_step(
+        self,
+        task_id: int,
+        name: str,
+        outcome: str,
+        command: Optional[str] = None,
+        output: Optional[str] = None,
+        exit_code: Optional[int] = None,
+        duration_ms: Optional[int] = None,
+    ) -> None:
+        step: Dict[str, Any] = {"tool": name, "outcome": outcome}
+        if command:
+            step["command"] = str(command)[:500]
+        if output:
+            step["output"] = str(output)[:1500]
+        if exit_code is not None:
+            step["exitCode"] = int(exit_code)
+        if duration_ms is not None:
+            step["durationMs"] = int(duration_ms)
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT steps FROM task_runs WHERE id=?", (task_id,)).fetchone()
+            if row is None:
+                return
+            steps = json.loads(row["steps"])
+            steps.append(step)
+            conn.execute("UPDATE task_runs SET steps=? WHERE id=?", (json.dumps(steps[-60:]), task_id))
+
+    def list_tasks(self):
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("SELECT * FROM task_runs ORDER BY id DESC LIMIT 50").fetchall()
+        return [{**dict(row), "steps": json.loads(row["steps"])} for row in rows]
+
+    def interrupt_unfinished_tasks(self):
+        with self._lock, self._connect() as conn:
+            conn.execute("""UPDATE task_runs SET state='interrupted',
+                         summary='Backend restarted before the task finished.'
+                         WHERE state IN ('queued','running')""")
+
+    def clear_finished_tasks(self):
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM task_runs WHERE state NOT IN ('queued','running')")
+
+    def save_multi_agent_run(self, record: Dict[str, Any]) -> None:
+        now_ms = int(time.time() * 1000)
+        run_id = str(record.get("runId") or "")
+        if not run_id:
+            return
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO multi_agent_runs(
+                    run_id, objective, mode, status, decision_json, tasks_json, result_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(run_id) DO UPDATE SET
+                    status=excluded.status,
+                    decision_json=excluded.decision_json,
+                    tasks_json=excluded.tasks_json,
+                    result_json=excluded.result_json,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    run_id,
+                    str(record.get("objective") or "")[:400],
+                    str(record.get("mode") or "auto"),
+                    str(record.get("status") or "queued"),
+                    json.dumps(record.get("decision") or {}, ensure_ascii=False, default=str),
+                    json.dumps(record.get("tasks") or [], ensure_ascii=False, default=str),
+                    json.dumps(record.get("result") or {}, ensure_ascii=False, default=str),
+                    int(record.get("createdAt") or now_ms),
+                    now_ms,
+                ),
+            )
+            conn.execute(
+                """DELETE FROM multi_agent_runs WHERE status NOT IN ('queued','running','planning')
+                   AND run_id NOT IN (SELECT run_id FROM multi_agent_runs ORDER BY updated_at DESC LIMIT 40)"""
+            )
+
+    def get_multi_agent_run(self, run_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM multi_agent_runs WHERE run_id=?", (run_id,)).fetchone()
+        if row is None:
+            return None
+        return self._decode_multi_agent_row(row)
+
+    def list_multi_agent_runs(self, limit: int = 20) -> List[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM multi_agent_runs ORDER BY updated_at DESC LIMIT ?", (max(1, min(100, int(limit))),)
+            ).fetchall()
+        return [self._decode_multi_agent_row(r) for r in rows]
+
+    @staticmethod
+    def _decode_multi_agent_row(row: sqlite3.Row) -> Dict[str, Any]:
+        def _loads(s: str, default: Any) -> Any:
+            try:
+                return json.loads(s)
+            except Exception:
+                return default
+        return {
+            "runId": row["run_id"],
+            "objective": row["objective"],
+            "mode": row["mode"],
+            "status": row["status"],
+            "decision": _loads(row["decision_json"], {}),
+            "tasks": _loads(row["tasks_json"], []),
+            "result": _loads(row["result_json"], {}),
+            "createdAt": row["created_at"],
+            "updatedAt": row["updated_at"],
+        }
+
+    def _find_duplicate(self, conn, category: str, clean: str, local_vec: List[float]) -> Optional[Dict[str, Any]]:
+        """Return an existing memory that is the same fact, or None.
+
+        Exact match on normalized text first (cheap), then near-duplicate on
+        the local vector within the same category. Cross-category matches do
+        not count: the same words can mean different things as a fact vs a
+        preference.
+        """
+        norm = _normalize_memory_text(clean)
+        rows = conn.execute(
+            "SELECT id, content, importance, local_vec FROM memories WHERE lower(category) = lower(?)",
+            (category,),
+        ).fetchall()
+        for r in rows:
+            if _normalize_memory_text(r["content"]) == norm:
+                return {"id": r["id"], "importance": r["importance"], "reason": "exact"}
+        for r in rows:
+            try:
+                other_vec = json.loads(r["local_vec"])
+            except Exception:
+                continue
+            if cosine_similarity(local_vec, other_vec) >= DEDUP_SIMILARITY:
+                return {"id": r["id"], "importance": r["importance"], "reason": "near-duplicate"}
+        return None
+
+    # ---- Vector Memories ----
+    def save_memory(
+        self,
+        content: str,
+        category: str = "fact",
+        importance: int = 3,
+        tags: str = "",
+        use_api_embedding: bool = True,
+    ) -> Dict[str, Any]:
+        now_ms = int(time.time() * 1000)
+        clean = content.strip()
+        if not clean:
+            return {"ok": False, "error": "Empty memory content"}
+
+        local_vec = compute_local_vector(clean + " " + tags)
+        api_vec = None
+        if use_api_embedding:
+            key = self.api_key_getter() or ""
+            if key:
+                api_vec = compute_gemini_embedding(clean, key)
+
+        category = category.strip() or "fact"
+        importance = max(1, min(5, int(importance)))
+        with self._lock, self._connect() as conn:
+            dup = self._find_duplicate(conn, category, clean, local_vec)
+            if dup is not None:
+                # Same fact again: refresh it instead of storing a second copy.
+                # Re-saving is a touch: the fact was just re-confirmed, so its
+                # decay clock restarts alongside updated_at.
+                conn.execute(
+                    "UPDATE memories SET updated_at = ?, last_accessed_at = ?, importance = MAX(importance, ?) WHERE id = ?",
+                    (now_ms, now_ms, importance, dup["id"]),
+                )
+                return {
+                    "ok": True,
+                    "id": int(dup["id"]),
+                    "category": category,
+                    "deduped": True,
+                    "dedupReason": dup["reason"],
+                    "hasCloudVector": False,
+                }
+            cur = conn.execute(
+                """
+                INSERT INTO memories (category, content, tags, importance, local_vec, api_vec, created_at, updated_at, last_accessed_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    category,
+                    clean,
+                    tags.strip(),
+                    importance,
+                    json.dumps(local_vec),
+                    json.dumps(api_vec) if api_vec else None,
+                    now_ms,
+                    now_ms,
+                    now_ms,
+                ),
+            )
+            mem_id = cur.lastrowid
+        if self.intelligence_engine is not None:
+            try:
+                self.intelligence_engine.observe(
+                    source="save_memory",
+                    content=clean,
+                    domain=category.strip() or "general",
+                    memory_id=int(mem_id),
+                    metadata={"tags": tags.strip(), "importance": importance},
+                )
+            except Exception:
+                pass
+        return {
+            "ok": True,
+            "id": mem_id,
+            "category": category,
+            "hasCloudVector": api_vec is not None,
+        }
+
+    def search_memories(
+        self,
+        query: str,
+        category: Optional[str] = None,
+        limit: int = 8,
+        use_api_embedding: bool = True,
+    ) -> List[Dict[str, Any]]:
+        q = query.strip()
+        q_local = compute_local_vector(q)
+        q_api = None
+        if use_api_embedding and q:
+            key = self.api_key_getter() or ""
+            if key:
+                q_api = compute_gemini_embedding(q, key)
+
+        sql = "SELECT * FROM memories"
+        params: Tuple[Any, ...] = ()
+        if category and category.strip():
+            sql += " WHERE lower(category) = lower(?)"
+            params = (category.strip(),)
+
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+
+        q_words = {w for w in re.findall(r"\w+", q.lower()) if len(w) >= 2}
+        scored: List[Tuple[float, Dict[str, Any]]] = []
+        for r in rows:
+            content = r["content"]
+            # Only parse the (long) API embedding when it will actually be
+            # used: this loop runs over the whole table per recall, and
+            # json.loads-ing both vectors for every row dominated it.
+            api_vec = json.loads(r["api_vec"]) if (q_api is not None and r["api_vec"]) else None
+            if q_api is not None and api_vec is not None:
+                vec_sim = cosine_similarity(q_api, api_vec)
+                has_api_vec = True
+            else:
+                vec_sim = cosine_similarity(q_local, json.loads(r["local_vec"]))
+                has_api_vec = False
+
+            c_words = set(re.findall(r"\w+", (content + " " + r["tags"]).lower()))
+            overlap = (len(q_words & c_words) / len(q_words)) if q_words else 0.0
+            if q and overlap == 0 and vec_sim < (0.65 if has_api_vec else 0.42):
+                continue
+            # Last touch: last_accessed_at when known, else the last save
+            # (updated_at), else creation. Rows written before this column
+            # existed carry NULL and fall back the same way.
+            now_ms = int(time.time() * 1000)
+            last_touch = r["last_accessed_at"] or r["updated_at"] or r["created_at"]
+            eff_imp = _effective_importance(r["importance"], last_touch, now_ms)
+            imp_boost = (eff_imp - 1) * 0.03
+            recency = _recency_bonus(last_touch, now_ms)
+            score = (vec_sim * 0.72) + (overlap * 0.28) + imp_boost + recency
+
+            scored.append(
+                (
+                    score,
+                    {
+                        "id": r["id"],
+                        "category": r["category"],
+                        "content": content,
+                        "tags": r["tags"],
+                        "importance": r["importance"],
+                        # Decayed ranking weight, for visibility: the stored
+                        # importance never changes, this is what recall used.
+                        "effectiveImportance": round(eff_imp, 2),
+                        "score": round(score, 4),
+                        "createdAt": r["created_at"],
+                    },
+                )
+            )
+
+        scored.sort(key=lambda x: x[0], reverse=True)
+        top = [item for _, item in scored[: max(1, min(limit, 30))]]
+        if top:
+            # Recalling a memory is a touch: its decay clock restarts, so
+            # facts the agent actually uses stay fresh. One UPDATE for the
+            # returned rows only — scanned-but-skipped rows are untouched.
+            # Never raises: a failed touch must not fail a recall.
+            try:
+                touch_ms = int(time.time() * 1000)
+                with self._lock, self._connect() as conn:
+                    conn.execute(
+                        f"UPDATE memories SET last_accessed_at = ? WHERE id IN ({','.join('?' * len(top))})",
+                        (touch_ms, *[item["id"] for item in top]),
+                    )
+            except Exception:
+                pass
+        return top
+
+    def list_recent_memories(self, limit: int = 30) -> List[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, category, content, tags, importance, created_at FROM memories ORDER BY updated_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def delete_memory(self, mem_id: int) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM memories WHERE id = ?", (int(mem_id),))
+            return cur.rowcount > 0
+
+    def prune_memories(
+        self,
+        max_age_days: int = 180,
+        keep_importance: int = 4,
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """Delete stale low-importance memories (decay/compression).
+
+        A memory is stale when it has not been touched for ``max_age_days``
+        — touched means recalled (``last_accessed_at``), re-saved
+        (``updated_at``), or, for rows written before the touch clock
+        existed, created (``created_at``). This is the same last-touch
+        definition recall uses, so a fact the agent actually uses is never
+        pruned just for being old: use it or lose it applies to deletion
+        too. Importance is judged on the *effective* (decayed) value, not
+        the stored peak — the same ``_effective_importance`` recall ranks
+        by — so a fact whose ranking weight has decayed below
+        ``keep_importance`` no longer earns its forever-keep, even if it
+        was once importance 5. Prune and recall finally agree on what
+        "important" means.
+        ``dry_run=True`` reports what would be deleted without deleting.
+        Returns {"deleted": n, "kept": m, "dryRun": bool}.
+        """
+        now_ms = int(time.time() * 1000)
+        cutoff = now_ms - int(max_age_days) * 86400000
+        # Last touch, same COALESCE as recall: rows written before the
+        # column existed carry NULL and fall back to their last save.
+        touch = "COALESCE(last_accessed_at, updated_at, created_at)"
+        with self._lock, self._connect() as conn:
+            stale = conn.execute(
+                f"SELECT id, importance, {touch} AS touch "
+                f"FROM memories WHERE {touch} < ?",
+                (cutoff,),
+            ).fetchall()
+            total = conn.execute("SELECT COUNT(*) AS n FROM memories").fetchone()["n"]
+            # Effective importance, not the stored peak: a stale fact is
+            # kept only while its decayed weight is still at the bar.
+            # Evaluated in Python on purpose — the exact same function
+            # recall uses, so the two can never drift apart.
+            to_delete = [
+                r["id"] for r in stale
+                if _effective_importance(r["importance"], r["touch"], now_ms)
+                < int(keep_importance)
+            ]
+            if to_delete and not dry_run:
+                conn.execute(
+                    f"DELETE FROM memories WHERE id IN "
+                    f"({','.join('?' * len(to_delete))})",
+                    tuple(to_delete),
+                )
+            return {
+                "deleted": len(to_delete) if not dry_run else 0,
+                "wouldDelete": len(to_delete),
+                "kept": int(total) - len(to_delete),
+                "dryRun": bool(dry_run),
+            }
+
+    def merge_duplicate_memories(
+        self,
+        similarity: float = DEDUP_SIMILARITY,
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """Collapse duplicates already in the DB (e.g. saved before dedup).
+
+        Groups by normalized text, then by local-vector similarity within a
+        category. Keeps the highest-importance (then newest) copy, deletes
+        the rest. Returns {"merged": n, "groups": g, "dryRun": bool}.
+        """
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, category, content, importance, local_vec, created_at, updated_at "
+                "FROM memories ORDER BY importance DESC, updated_at DESC"
+            ).fetchall()
+        seen_norm: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        seen_vec: List[Dict[str, Any]] = []
+        to_delete: List[int] = []
+        groups = 0
+        for r in rows:
+            key = (r["category"].lower(), _normalize_memory_text(r["content"]))
+            if key in seen_norm:
+                to_delete.append(int(r["id"]))
+                groups += 1
+                continue
+            vec = None
+            try:
+                vec = json.loads(r["local_vec"])
+            except Exception:
+                vec = None
+            dup_of = None
+            if vec is not None:
+                for kept in seen_vec:
+                    if kept["category"].lower() == r["category"].lower() and cosine_similarity(vec, kept["vec"]) >= similarity:
+                        dup_of = kept
+                        break
+            if dup_of is not None:
+                to_delete.append(int(r["id"]))
+                groups += 1
+                continue
+            seen_norm[key] = dict(r)
+            if vec is not None:
+                seen_vec.append({"category": r["category"], "vec": vec})
+        if to_delete and not dry_run:
+            with self._lock, self._connect() as conn:
+                conn.execute(
+                    f"DELETE FROM memories WHERE id IN ({','.join('?' * len(to_delete))})",
+                    tuple(to_delete),
+                )
+        return {"merged": len(to_delete) if not dry_run else 0,
+                "wouldMerge": len(to_delete), "groups": groups, "dryRun": bool(dry_run)}
+
+    # ---- Core Profile ----
+    def set_profile(self, key: str, value: str) -> Dict[str, Any]:
+        now_ms = int(time.time() * 1000)
+        k = key.strip().lower()
+        v = value.strip()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO user_profile (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                """,
+                (k, v, now_ms),
+            )
+        return {"ok": True, "key": k, "value": v}
+
+    def get_profile(self) -> Dict[str, str]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("SELECT key, value FROM user_profile ORDER BY key").fetchall()
+        return {r["key"]: r["value"] for r in rows}
+
+    # ---- Cron Jobs & Reminders ----
+    def create_cron_job(
+        self,
+        title: str,
+        instruction: str,
+        schedule_type: str,
+        schedule_value: str,
+        auto_execute: bool = False,
+        action_type: str = "agent",
+        action_target: str = "",
+    ) -> Dict[str, Any]:
+        now_ms = int(time.time() * 1000)
+        norm_type = _normalize_schedule_type(schedule_type)
+        next_run = compute_next_run_ms(norm_type, schedule_value, now_ms)
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO cron_jobs (title, instruction, schedule_type, schedule_value, next_run_at, enabled, auto_execute, action_type, action_target, created_at)
+                VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+                """,
+                (
+                    title.strip(),
+                    instruction.strip(),
+                    norm_type,
+                    schedule_value.strip(),
+                    next_run,
+                    1 if auto_execute else 0,
+                    (action_type or "agent").strip(),
+                    (action_target or "").strip(),
+                    now_ms,
+                ),
+            )
+            jid = cur.lastrowid
+        return {
+            "ok": True,
+            "id": jid,
+            "title": title,
+            "nextRunAt": next_run,
+            "nextRunFormatted": datetime.fromtimestamp(next_run / 1000.0).strftime("%Y-%m-%d %H:%M:%S"),
+        }
+
+    def list_cron_jobs(self, include_disabled: bool = True) -> List[Dict[str, Any]]:
+        sql = """SELECT cron_jobs.*, (SELECT outcome FROM cron_runs WHERE job_id=cron_jobs.id
+                 ORDER BY id DESC LIMIT 1) AS lastOutcome FROM cron_jobs"""
+        if not include_disabled:
+            sql += " WHERE enabled = 1"
+        sql += " ORDER BY next_run_at ASC"
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(sql).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["nextRunFormatted"] = datetime.fromtimestamp(r["next_run_at"] / 1000.0).strftime("%Y-%m-%d %H:%M:%S")
+            out.append(d)
+        return out
+
+    def toggle_cron_job(self, job_id: int, enabled: bool) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE cron_jobs SET enabled = ? WHERE id = ?",
+                (1 if enabled else 0, int(job_id)),
+            )
+            return cur.rowcount > 0
+
+    def record_cron_run(self, job_id: int, outcome: str) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute("INSERT INTO cron_runs(job_id, started_at, outcome) VALUES (?, ?, ?)",
+                         (job_id, int(time.time() * 1000), outcome))
+            conn.execute("""DELETE FROM cron_runs WHERE job_id=? AND id NOT IN
+                         (SELECT id FROM cron_runs WHERE job_id=? ORDER BY id DESC LIMIT 50)""",
+                         (job_id, job_id))
+
+    def delete_cron_job(self, job_id: int) -> bool:
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM cron_runs WHERE job_id=?", (job_id,))
+            cur = conn.execute("DELETE FROM cron_jobs WHERE id = ?", (int(job_id),))
+            return cur.rowcount > 0
+
+    def poll_due_jobs(self, now_ms: Optional[int] = None) -> List[Dict[str, Any]]:
+        now = now_ms or int(time.time() * 1000)
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM cron_jobs WHERE enabled = 1 AND next_run_at <= ? ORDER BY next_run_at ASC",
+                (now,),
+            ).fetchall()
+            due: List[Dict[str, Any]] = []
+            for r in rows:
+                due.append(dict(r))
+                stype = r["schedule_type"]
+                if stype == "once":
+                    conn.execute(
+                        "UPDATE cron_jobs SET enabled = 0, last_run_at = ? WHERE id = ?",
+                        (now, r["id"]),
+                    )
+                else:
+                    try:
+                        nxt = compute_next_run_ms(stype, r["schedule_value"], now)
+                        conn.execute(
+                            "UPDATE cron_jobs SET next_run_at = ?, last_run_at = ? WHERE id = ?",
+                            (nxt, now, r["id"]),
+                        )
+                    except Exception:
+                        conn.execute(
+                            "UPDATE cron_jobs SET enabled = 0, last_run_at = ? WHERE id = ?",
+                            (now, r["id"]),
+                        )
+        return due
+
+    def build_context_snapshot(self, query: str = "") -> str:
+        profile = self.get_profile()
+        recent = (self.search_memories(query, limit=6, use_api_embedding=False)
+                  if query.strip() else self.list_recent_memories(limit=12))
+        jobs = self.list_cron_jobs(include_disabled=False)[:6]
+        lines = []
+        if profile:
+            lines.append("User Profile Facts: " + "; ".join(f"{k}={v}" for k, v in profile.items()))
+        if recent:
+            lines.append("Relevant Memories:" if query.strip() else "Recent/Important Memories:")
+            for m in recent:
+                lines.append(f"- [{m['category']}] {m['content']}")
+        if jobs:
+            lines.append("Upcoming Reminders / Cron Jobs:")
+            for j in jobs:
+                lines.append(f"- #{j['id']} {j['title']} ({j['schedule_type']} @ {j['nextRunFormatted']})")
+        if self.intelligence_engine is not None:
+            try:
+                intel_ctx = self.intelligence_engine.build_agent_context(query=query)
+                if intel_ctx:
+                    lines.append(intel_ctx)
+            except Exception:
+                pass
+        return "\n".join(lines)

@@ -7,8 +7,8 @@ from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from intelligence.multi_agent import MultiAgentConfig, MultiAgentCoordinator
-from pc_controller import PC_TOOL_DECLARATIONS
+from src.intelligence.multi_agent import MultiAgentConfig, MultiAgentCoordinator
+from src.automation.pc_controller import PC_TOOL_DECLARATIONS
 
 
 class TestProviderBattle(unittest.TestCase):

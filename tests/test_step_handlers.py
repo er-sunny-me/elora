@@ -78,9 +78,9 @@ import time
 import types
 import unittest
 
-from intelligence.orchestrator import IntelligenceModelOrchestrator
-from intelligence.planner import TaskPlanner
-from intelligence.step_handlers import (
+from src.intelligence.orchestrator import IntelligenceModelOrchestrator
+from src.intelligence.planner import TaskPlanner
+from src.intelligence.step_handlers import (
     CONTEXT_MARKER,
     StepHandlerRegistry,
     _API_SEMANTIC_MARGIN,
@@ -121,7 +121,7 @@ from intelligence.step_handlers import (
     _topic_of,
     _word_stems,
 )
-from memory_store import MemoryVectorStore
+from src.memory.memory_store import MemoryVectorStore
 
 
 def setUpModule():
@@ -137,7 +137,7 @@ def setUpModule():
         stub.OutputStream = type("OutputStream", (), {})
         sys.modules["sounddevice"] = stub
     global RosePcBackend
-    from app import RosePcBackend as _Backend
+    from src.app import RosePcBackend as _Backend
 
     RosePcBackend = _Backend
 
@@ -10967,7 +10967,7 @@ class TestCompareHandlers(unittest.TestCase):
         self.assertIn("It writes careful code, unlike the former.", summary)
 
     def test_default_embed_fn_uses_settings_key(self):
-        import intelligence.step_handlers as sh
+        import src.intelligence.step_handlers as sh
 
         calls = []
 
@@ -11251,7 +11251,7 @@ class TestEngineWiring(unittest.TestCase):
     def test_execute_goal_and_quality_report(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = MemoryVectorStore(db_path=os.path.join(tmp, "mem.db"))
-            from intelligence.engine import UserIntelligenceEngine
+            from src.intelligence.engine import UserIntelligenceEngine
 
             eng = UserIntelligenceEngine(store, start_worker=False, workspace_root=tmp)
             eng.step_handlers.search_fn = _canned_search(_CANNED_QC)
@@ -11269,7 +11269,7 @@ class TestBackendGoalPlan(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.store = MemoryVectorStore(db_path=os.path.join(self.tmp.name, "mem.db"))
-        from intelligence.engine import UserIntelligenceEngine
+        from src.intelligence.engine import UserIntelligenceEngine
 
         self.engine = UserIntelligenceEngine(self.store, start_worker=False, workspace_root=self.tmp.name)
         self.engine.step_handlers.search_fn = _canned_search(_CANNED_QC)

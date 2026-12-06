@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import research_helper as rh  # noqa: E402
+import src.automation.research_helper as rh  # noqa: E402
 
 
 DDG_HTML = """<html><body>

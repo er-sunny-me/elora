@@ -16,10 +16,10 @@ from uuid import uuid4
 
 import httpx
 
-from execution.engine import Engine
-from execution.models import ExecutionError, Limits, Model, Models
-from execution.planning import task
-from execution.workspace import WorkspaceTools
+from src.execution.engine import Engine
+from src.execution.models import ExecutionError, Limits, Model, Models
+from src.execution.planning import task
+from src.execution.workspace import WorkspaceTools
 
 
 def completion(text, tokens=8):
@@ -283,12 +283,12 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("invalid", r["decision"]["routing_reason"])
 
     async def test_free_local_memory_retrieval_via_existing_controller(self):
-        from pc_controller import PcController
-        from memory_store import MemoryVectorStore
+        from src.automation.pc_controller import PcController
+        from src.memory.memory_store import MemoryVectorStore
         store = MemoryVectorStore(str(self.root / "memory.db"), api_key_getter=lambda: "unused")
         store.save_memory("Favourite drink is tea", use_api_embedding=False)
         self.tools.controller = PcController(lambda: False, lambda _: None, memory_store=store)
-        with patch("memory_store.compute_gemini_embedding", side_effect=AssertionError("External embedding")):
+        with patch("src.memory.memory_store.compute_gemini_embedding", side_effect=AssertionError("External embedding")):
             r = await self.done(self.submit(tasks=[task("recall", "Find preference", "research", tool="search_memory",
                                                         input={"query": "favourite drink"})]))
         self.assertEqual(r["status"], "COMPLETED", r)
@@ -298,8 +298,8 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
 
 class DashboardExecutionHttpTests(unittest.TestCase):
     def test_submit_approve_and_readback_over_real_dashboard_routes(self):
-        from app import make_http_handler
-        from execution.service import Service
+        from src.app import make_http_handler
+        from src.execution.service import Service
 
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -307,7 +307,7 @@ class DashboardExecutionHttpTests(unittest.TestCase):
                                       settings=SimpleNamespace(api_key="", inception_api_key=""),
                                       memory_store=SimpleNamespace(db_path=str(root / "memory.db")),
                                       _broadcast=lambda e: None)
-            with patch("gemini_live.parse_env_file", return_value={}), patch.dict("os.environ", {}, clear=True):
+            with patch("src.voice.gemini_live.parse_env_file", return_value={}), patch.dict("os.environ", {}, clear=True):
                 backend.execution = Service(backend)
             server = ThreadingHTTPServer(("127.0.0.1", 0), make_http_handler(backend))
             backend.http_port = server.server_port

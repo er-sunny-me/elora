@@ -22,8 +22,8 @@ from unittest.mock import patch
 
 import numpy as np
 
-from gemini_live import PcSettings
-from wake_word import (
+from src.voice.gemini_live import PcSettings
+from src.voice.wake_word import (
     CHUNK_SAMPLES,
     EMB_DIM,
     FEAT_FRAMES,
@@ -259,12 +259,12 @@ class TestSaveSettingsAppliesWakeTuning(unittest.TestCase):
             stub.InputStream = object
             stub.OutputStream = object
             sys.modules["sounddevice"] = stub
-        from app import RosePcBackend
+        from src.app import RosePcBackend
 
         b = RosePcBackend(http_port=18771, ws_port=18772)
         tmp = tempfile.mkdtemp()
         paths = {"root": tmp, "settings_path": os.path.join(tmp, "settings.json")}
-        with patch("app.get_workspace_paths", return_value=paths), \
+        with patch("src.app.get_workspace_paths", return_value=paths), \
                 patch.object(b, "_broadcast", lambda *a, **k: None), \
                 patch.object(b, "_broadcast_state", lambda *a, **k: None):
             updated = PcSettings.from_dict({

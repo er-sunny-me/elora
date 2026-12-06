@@ -41,7 +41,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from gemini_live import PcSettings
+from src.voice.gemini_live import PcSettings
 
 
 # ---------------------------------------------------------------- fake sd
@@ -119,20 +119,20 @@ def _install_fake_sounddevice():
 
 
 def setUpModule():
-    for name in ("app", "audio_engine"):
+    for name in ("src.app", "src.voice.audio_engine", "app", "audio_engine"):
         sys.modules.pop(name, None)
     _install_fake_sounddevice()
     # Imported here (not at module top) so audio_engine binds to the fake.
     global PcAudioEngine, list_audio_devices
-    from audio_engine import PcAudioEngine as _Eng
-    from audio_engine import list_audio_devices as _lad
+    from src.voice.audio_engine import PcAudioEngine as _Eng
+    from src.voice.audio_engine import list_audio_devices as _lad
 
     PcAudioEngine = _Eng
     list_audio_devices = _lad
 
 
 def tearDownModule():
-    for name in ("app", "audio_engine", "sounddevice"):
+    for name in ("src.app", "src.voice.audio_engine", "app", "audio_engine", "sounddevice"):
         sys.modules.pop(name, None)
 
 
@@ -296,11 +296,11 @@ class TestAppLocalSpeakerWiring(unittest.TestCase):
         # Google for real (Run 15 diagnosis: that thread's on_setup
         # screenshot imports mss -> ldconfig Popen, which a later
         # test's global Popen mock records and its assert trips on).
-        self._env_patch = patch("gemini_live.get_env_overrides", return_value={})
+        self._env_patch = patch("src.voice.gemini_live.get_env_overrides", return_value={})
         self._env_patch.start()
-        self._app_env_patch = patch("app.get_env_overrides", return_value={})
+        self._app_env_patch = patch("src.app.get_env_overrides", return_value={})
         self._app_env_patch.start()
-        from app import RosePcBackend
+        from src.app import RosePcBackend
 
         self.backend = RosePcBackend(http_port=18773, ws_port=18774)
         self.b = self.backend
@@ -428,7 +428,7 @@ class TestAppLocalSpeakerWiring(unittest.TestCase):
         self._start()
         tmp = tempfile.mkdtemp()
         paths = {"root": tmp, "settings_path": os.path.join(tmp, "settings.json")}
-        with patch("app.get_workspace_paths", return_value=paths):
+        with patch("src.app.get_workspace_paths", return_value=paths):
             off = PcSettings.from_dict(
                 {**self.b.settings.to_dict(), "local_speaker_playback": False}
             )

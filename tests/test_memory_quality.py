@@ -9,7 +9,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from memory_store import MemoryVectorStore, _effective_importance  # noqa: E402
+from src.memory.memory_store import MemoryVectorStore, _effective_importance  # noqa: E402
 
 
 def _backdate(db_path, mem_id, days):
@@ -33,7 +33,7 @@ def _row(db_path, mem_id):
 
 
 def _insert_raw(db_path, content, category="fact", importance=3):
-    from memory_store import compute_local_vector
+    from src.memory.memory_store import compute_local_vector
     import json
 
     vec = compute_local_vector(content)
@@ -230,7 +230,7 @@ class TestMemoryQuality(unittest.TestCase):
     def test_migration_adds_column_and_backfills_old_db(self):
         old_db = os.path.join(self.tmp.name, "old.db")
         old_ms = int(time.time() * 1000) - 50 * 86400000
-        from memory_store import compute_local_vector
+        from src.memory.memory_store import compute_local_vector
 
         with closing(sqlite3.connect(old_db)) as conn, conn:
             conn.execute(

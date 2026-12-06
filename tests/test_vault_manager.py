@@ -9,9 +9,9 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from memory_store import MemoryVectorStore
-from pc_controller import PcController
-from vault_manager import BlindPasswordVault, normalize_domain
+from src.memory.memory_store import MemoryVectorStore
+from src.automation.pc_controller import PcController
+from src.core.vault_manager import BlindPasswordVault, normalize_domain
 
 
 class TestBlindPasswordVault(unittest.TestCase):
@@ -64,9 +64,9 @@ class TestBlindPasswordVault(unittest.TestCase):
 
             # 3. Copy-Paste blind autofill pastes via Ctrl+V and wipes clipboard cleanly
             clipboard_history = []
-            with patch("vault_manager.pyperclip.copy", side_effect=lambda s: clipboard_history.append(s)), patch(
-                "vault_manager.pyautogui.hotkey"
-            ) as mock_hotkey, patch("vault_manager.pyautogui.press") as mock_press:
+            with patch("src.core.vault_manager.pyperclip.copy", side_effect=lambda s: clipboard_history.append(s)), patch(
+                "src.core.vault_manager.pyautogui.hotkey"
+            ) as mock_hotkey, patch("src.core.vault_manager.pyautogui.press") as mock_press:
                 fill_res = ctrl.execute(
                     "vault_blind_autofill",
                     {"siteOrUrl": "github.com", "field": "both", "method": "copy_paste", "autoSubmit": True},
@@ -96,7 +96,7 @@ class TestBlindPasswordVault(unittest.TestCase):
             }
             fake_bp._run.return_value = {"ok": True}
             ctrl.browser = fake_bp
-            with patch("vault_manager.pyperclip.copy"):
+            with patch("src.core.vault_manager.pyperclip.copy"):
                 b_res = ctrl.execute(
                     "vault_blind_autofill",
                     {"siteOrUrl": "https://github.com/login", "field": "both", "method": "browser", "autoSubmit": True},

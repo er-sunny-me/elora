@@ -8,10 +8,10 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from approval import ApprovalDialog, LEVELS, needs_approval
-from app import RosePcBackend
-from gemini_live import PcSettings
-from pc_controller import PcController
+from src.core.approval import ApprovalDialog, LEVELS, needs_approval
+from src.app import RosePcBackend
+from src.voice.gemini_live import PcSettings
+from src.automation.pc_controller import PcController
 
 
 class ApprovalLevels(unittest.TestCase):
@@ -48,7 +48,7 @@ class ApprovalLevels(unittest.TestCase):
                 started.set()
                 return child
             results = []
-            with patch("approval.subprocess.Popen", side_effect=helper):
+            with patch("src.core.approval.subprocess.Popen", side_effect=helper):
                 worker = threading.Thread(target=lambda: results.append(gate.ask("fixture", {}, lambda _: None, timeout=5 if cancel else 0.1)))
                 worker.start()
                 self.assertTrue(started.wait(2))
@@ -77,7 +77,7 @@ class ApprovalLevels(unittest.TestCase):
         self.assertEqual(backend.controller.execute.call_count, 3)
 
     def test_full_access_no_popups_and_agent_logs_on_disk(self):
-        import workspace_manager as wm
+        import src.core.workspace_manager as wm
 
         self.assertEqual(PcSettings.from_dict({"approval_level": "full_access"}).approval_level, "full_access")
         for tool in ("run_powershell", "write_file", "open_app", "call_pc_agent", "vault_blind_autofill", "browser_click"):

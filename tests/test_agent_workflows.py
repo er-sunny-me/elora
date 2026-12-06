@@ -9,12 +9,12 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app import RosePcBackend, _annotate_tool_result, _extract_command_output, _format_command_preview, public_settings
-from desktop_provider import DesktopProvider
-from pc_controller import PcController, _check_unsafe_powershell
-from gemini_live import GeminiLivePcClient, PcSettings
-from memory_store import MemoryVectorStore
-from research_helper import research_brief
+from src.app import RosePcBackend, _annotate_tool_result, _extract_command_output, _format_command_preview, public_settings
+from src.automation.desktop_provider import DesktopProvider
+from src.automation.pc_controller import PcController, _check_unsafe_powershell
+from src.voice.gemini_live import GeminiLivePcClient, PcSettings
+from src.memory.memory_store import MemoryVectorStore
+from src.automation.research_helper import research_brief
 
 
 class AgentWorkflows(unittest.TestCase):
@@ -34,7 +34,7 @@ class AgentWorkflows(unittest.TestCase):
             self.assertTrue(store.delete_cron_job(job["id"]))
 
     def test_mercury_stop_discards_queued_work(self):
-        with tempfile.TemporaryDirectory() as tmp, patch("app.MemoryVectorStore", return_value=MemoryVectorStore(os.path.join(tmp, "db"))), patch.object(RosePcBackend, "_load_settings", return_value=PcSettings(inception_api_key="test")), patch.object(RosePcBackend, "_refresh_env_settings"):
+        with tempfile.TemporaryDirectory() as tmp, patch("src.app.MemoryVectorStore", return_value=MemoryVectorStore(os.path.join(tmp, "db"))), patch.object(RosePcBackend, "_load_settings", return_value=PcSettings(inception_api_key="test")), patch.object(RosePcBackend, "_refresh_env_settings"):
             backend = RosePcBackend()
             entered, release = threading.Event(), threading.Event()
             def task(**kwargs):
@@ -78,7 +78,7 @@ class AgentWorkflows(unittest.TestCase):
     def test_brief_deduplicates_sources_and_reports_missing_evidence(self):
         def search(q, **kwargs):
             return {"results": [] if q == "missing" else [{"url": "https://example.com/a#" + q}]}
-        with patch("research_helper.web_search", side_effect=search):
+        with patch("src.automation.research_helper.web_search", side_effect=search):
             result = research_brief(["a", "b", "missing"])
         self.assertTrue(result["partial"])
         self.assertEqual([x["sourceIds"] for x in result["findings"]], [[1], [1], []])
@@ -114,7 +114,7 @@ $form.Add_Shown({ [Console]::WriteLine($form.Handle.ToInt64()); [Console]::Out.F
             try:
                 hwnd = int(proc.stdout.readline())
                 ctrl = PcController(lambda: False, lambda _: None)
-                with patch("pc_controller.user32.GetForegroundWindow", return_value=hwnd), patch.object(ctrl, "list_open_windows", return_value=[]):
+                with patch("src.automation.pc_controller.user32.GetForegroundWindow", return_value=hwnd), patch.object(ctrl, "list_open_windows", return_value=[]):
                     state = ctrl.execute("get_screen_state", {"includeScreenshot": False})
                     self.assertEqual(state["provider"], "agent-desktop")
                     ref = next(item["id"] for item in state["elements"] if item["name"] == "Before")
@@ -124,7 +124,7 @@ $form.Add_Shown({ [Console]::WriteLine($form.Handle.ToInt64()); [Console]::Out.F
                 proc.terminate()
 
     def test_cron_toggle_and_hotkey_owner_selection(self):
-        with tempfile.TemporaryDirectory() as tmp, patch("app.MemoryVectorStore", return_value=MemoryVectorStore(os.path.join(tmp, "db"))), patch.object(RosePcBackend, "_load_settings", return_value=PcSettings(api_key="test-key")), patch.object(RosePcBackend, "_refresh_env_settings"):
+        with tempfile.TemporaryDirectory() as tmp, patch("src.app.MemoryVectorStore", return_value=MemoryVectorStore(os.path.join(tmp, "db"))), patch.object(RosePcBackend, "_load_settings", return_value=PcSettings(api_key="test-key")), patch.object(RosePcBackend, "_refresh_env_settings"):
             backend = RosePcBackend()
             job = backend.memory_store.create_cron_job("Mute", "Mute", "once", "5m", True, "control_volume", "mute")
             self.assertTrue(backend.memory_store.toggle_cron_job(job["id"], False))
@@ -138,7 +138,7 @@ $form.Add_Shown({ [Console]::WriteLine($form.Handle.ToInt64()); [Console]::Out.F
 
             ws1, ws2 = Mock(id="tab-1"), Mock(id="tab-2")
             backend._ws_clients.update([ws1, ws2])
-            with patch.object(backend.live_client, "run_session", return_value=None), patch("app.asyncio.run"):
+            with patch.object(backend.live_client, "run_session", return_value=None), patch("src.app.asyncio.run"):
                 res = backend.start_session(None)
                 self.assertTrue(res["ok"])
                 self.assertIn(backend._audio_owner, (ws1, ws2))

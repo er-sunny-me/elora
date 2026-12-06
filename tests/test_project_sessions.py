@@ -7,10 +7,10 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import agent_caller
-from intelligence import UserIntelligenceEngine
-from memory_store import MemoryVectorStore
-from pc_controller import PcController
+import src.automation.agent_caller as agent_caller
+from src.intelligence import UserIntelligenceEngine
+from src.memory.memory_store import MemoryVectorStore
+from src.automation.pc_controller import PcController
 
 
 class TestProjectAndSessionResume(unittest.TestCase):

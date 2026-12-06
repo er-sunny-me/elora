@@ -10,10 +10,10 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from intelligence import UserIntelligenceEngine
-from intelligence.schema import sanitize_intelligence_text
-from memory_store import MemoryVectorStore
-from pc_controller import PcController
+from src.intelligence import UserIntelligenceEngine
+from src.intelligence.schema import sanitize_intelligence_text
+from src.memory.memory_store import MemoryVectorStore
+from src.automation.pc_controller import PcController
 
 
 class TestNextGenUserIntelligence(unittest.TestCase):

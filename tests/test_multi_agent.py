@@ -7,11 +7,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from app import RosePcBackend
+from src.app import RosePcBackend
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from intelligence.multi_agent import (
+from src.intelligence.multi_agent import (
     DecisionEngine,
     ModelManager,
     MultiAgentConfig,
@@ -19,9 +19,9 @@ from intelligence.multi_agent import (
     enhance_voice_prompt,
     validate_dag,
 )
-from intelligence.orchestrator import IntelligenceModelOrchestrator, ProviderCircuitBreaker, _ProviderFailure
-from memory_store import MemoryVectorStore
-from pc_controller import PcController
+from src.intelligence.orchestrator import IntelligenceModelOrchestrator, ProviderCircuitBreaker, _ProviderFailure
+from src.memory.memory_store import MemoryVectorStore
+from src.automation.pc_controller import PcController
 
 
 class TestMultiAgentEngine(unittest.TestCase):

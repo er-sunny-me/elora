@@ -10,11 +10,11 @@ import os
 import unittest
 from unittest.mock import Mock, patch
 
-import agent_caller
-from app import _annotate_tool_result
-from intelligence.multi_agent import DEFAULT_MODEL_REGISTRY, ModelManager
-from intelligence.orchestrator import IntelligenceModelOrchestrator
-from pc_controller import PcController, _loads_json_lenient
+import src.automation.agent_caller as agent_caller
+from src.app import _annotate_tool_result
+from src.intelligence.multi_agent import DEFAULT_MODEL_REGISTRY, ModelManager
+from src.intelligence.orchestrator import IntelligenceModelOrchestrator
+from src.automation.pc_controller import PcController, _loads_json_lenient
 
 
 def _ctrl():
@@ -42,7 +42,7 @@ class TestMsSettingsUri(unittest.TestCase):
         with patch.object(ctrl, "_safe_list_windows", return_value=[]), \
                 patch.object(ctrl, "_verify_app_window", return_value={"verified": True}), \
                 patch.object(ctrl, "_push_screen_frame"), \
-                patch("pc_controller.os.startfile") as startfile:
+                patch("src.automation.pc_controller.os.startfile") as startfile:
             res = ctrl._open_app("ms-settings:system")
         self.assertTrue(res["ok"], res)
         startfile.assert_called_once_with("ms-settings:system")
@@ -52,7 +52,7 @@ class TestMsSettingsUri(unittest.TestCase):
         with patch.object(ctrl, "_safe_list_windows", return_value=[]), \
                 patch.object(ctrl, "_verify_app_window", return_value={"verified": True}), \
                 patch.object(ctrl, "_push_screen_frame"), \
-                patch("pc_controller.os.startfile") as startfile:
+                patch("src.automation.pc_controller.os.startfile") as startfile:
             res = ctrl._open_app("display settings")
         self.assertTrue(res["ok"], res)
         startfile.assert_called_once_with("ms-settings:display")
@@ -63,7 +63,7 @@ class TestClickVerification(unittest.TestCase):
         ctrl = _ctrl()
         with patch.object(ctrl, "get_active_window_title", return_value="Settings"), \
                 patch.object(ctrl, "list_open_windows", return_value=[{"hwnd": 1, "title": "Settings"}]), \
-                patch("pc_controller.pyautogui.click"):
+                patch("src.automation.pc_controller.pyautogui.click"):
             res = ctrl.execute("click_coordinates", {"x": 340, "y": 200})
         self.assertTrue(res["ok"], res)
         self.assertFalse(res["verified"], res)
@@ -79,7 +79,7 @@ class TestClickVerification(unittest.TestCase):
         ctrl = _ctrl()
         ocr = {"ok": True, "lines": [{"text": "Join Voice", "cx": 210, "cy": 460}]}
         with patch.object(ctrl, "_ocr_screen_lines", return_value=ocr), \
-                patch("pc_controller.pyautogui.click"):
+                patch("src.automation.pc_controller.pyautogui.click"):
             res = ctrl.execute("click_screen_text", {"query": "Join Voice"})
         self.assertTrue(res["ok"], res)
         self.assertFalse(res["verified"], res)
@@ -123,7 +123,7 @@ class TestCliProviders(unittest.TestCase):
             ],
         }
         orch = IntelligenceModelOrchestrator()
-        with patch("intelligence.orchestrator.agent_caller.discover_pc_agents", return_value=disc):
+        with patch("src.intelligence.orchestrator.agent_caller.discover_pc_agents", return_value=disc):
             avail = orch.get_routing_matrix()["availableProviders"]
         self.assertTrue(avail["codex_cli"])
         self.assertFalse(avail["opencode_cli"])

@@ -7,9 +7,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from approval import needs_approval
-from mcp_client import McpClientManager
-from pc_controller import PC_TOOL_DECLARATIONS, PcController
+from src.core.approval import needs_approval
+from src.automation.mcp_client import McpClientManager
+from src.automation.pc_controller import PC_TOOL_DECLARATIONS, PcController
 
 
 _MOCK_STDIO_MCP_SCRIPT = r"""

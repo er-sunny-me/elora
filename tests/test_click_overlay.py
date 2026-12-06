@@ -6,9 +6,9 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from click_overlay import ClickHighlightOverlay
-from gemini_live import PcSettings
-from pc_controller import PcController
+from src.core.click_overlay import ClickHighlightOverlay
+from src.voice.gemini_live import PcSettings
+from src.automation.pc_controller import PcController
 
 
 class TestClickOverlay(unittest.TestCase):
@@ -43,7 +43,7 @@ class TestClickOverlay(unittest.TestCase):
             click_overlay=mock_ov,
             approval_level=lambda: "full_access",
         )
-        with patch("pc_controller.pyautogui") as mock_pag:
+        with patch("src.automation.pc_controller.pyautogui") as mock_pag:
             res = ctrl.execute("click_coordinates", {"x": 250, "y": 400, "button": "left"})
         self.assertTrue(res.get("ok"), res)
         mock_pag.click.assert_called_once_with(x=250, y=400, clicks=1, button="left")
