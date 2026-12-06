@@ -36,6 +36,13 @@ Covered here, all offline (stub search/fetch, temp workspace):
   praised the tool." stay shared), and a profile needs at least two
   content words to be evidence (a one-word profile misattributes on the
   API path, measured against the real embeddings).
+  Run 40: object-pointer facts get a semantic rescue — the
+  comparison-object clause is scrubbed before scoring ("It is cheap,
+  unlike the latter." is scored as "It is cheap."), and the object
+  pointer's side is an exclusion: the fact is not about that side, so
+  the other side wins on the similarity floor alone. Without the
+  exclusion the "cheap" content would misattribute "It is cheap,
+  unlike the former." onto side A.
 - Unknown steps fail honestly, naming the step, with earlier results kept.
 - Write shape: a real file lands under the workspace notes folder, and
   the draft is flagged low-confidence (skeleton, escalates to LLM).
@@ -69,10 +76,12 @@ from intelligence.step_handlers import (
     _fact_side,
     _fact_side_detail,
     _has_subject,
+    _object_pointer_side,
     _pointer_use_kind,
     _prior_results,
     _profile_tokens,
     _scrub_frame_words,
+    _scrub_pointer_clause,
     _semantic_side,
     _side_profile,
     _topic_of,
@@ -228,6 +237,44 @@ _CANNED_COMPARE_API = [
 ]
 
 
+# Run 40: the last three sources name neither side in their title, so
+# levels 1–3 stay silent — all three carry an object pointer
+# ("unlike the latter"/"unlike the former"), which only the semantic
+# pass can rescue: the clause is scrubbed before scoring, and the
+# object pointer's side is an exclusion. "It is cheap, unlike the
+# former." is the discriminating one — its "cheap" content points at
+# side A, but the pointer says "not A", so it belongs on side B.
+# Five sources on purpose: ``_extract_facts`` takes the first sentence
+# of at most five sources, so a sixth would silently drop out.
+_CANNED_COMPARE_OBJECT_POINTER = [
+    {
+        "title": "Gemini 4 speed",
+        "url": "https://example.com/g1",
+        "content": "Gemini 4 is fast and cheap.",
+    },
+    {
+        "title": "Claude Opus coding",
+        "url": "https://example.com/c1",
+        "content": "Claude Opus writes careful code.",
+    },
+    {
+        "title": "AI benchmark notes",
+        "url": "https://example.com/n1",
+        "content": "It is cheap, unlike the latter.",
+    },
+    {
+        "title": "AI benchmark notes",
+        "url": "https://example.com/n2",
+        "content": "It writes careful code, unlike the former.",
+    },
+    {
+        "title": "AI benchmark notes",
+        "url": "https://example.com/n3",
+        "content": "It is cheap, unlike the former.",
+    },
+]
+
+
 # Run 37: deterministic fake API embedder — 3-dim unit vectors whose
 # geometry mirrors the real gemini-embedding-001 probe (high baseline
 # sim ~0.58, margin separates): side A facts point at [1,0,0], side B
@@ -237,11 +284,23 @@ _CANNED_COMPARE_API = [
 # both sides, zero margin — honestly shared).
 _FAKE_EMBED_VECTORS = {
     "Gemini 4 is fast and cheap.": [1.0, 0.0, 0.0],
+    "Gemini 4 answers in milliseconds.": [1.0, 0.0, 0.0],
     "Claude Opus writes careful code.": [0.0, 1.0, 0.0],
+    "Claude Opus reviews its own output.": [0.0, 1.0, 0.0],
     "It is inexpensive.": [0.9, 0.4358898943540673, 0.0],
     "It reviews its own output carefully.": [0.4358898943540673, 0.9, 0.0],
     "It is somewhat fast.": [0.72, 0.694, 0.0],
     "It mentions the sky.": [0.4, 0.3, 0.8660254037844386],
+    "It mentions the sky": [0.4, 0.3, 0.8660254037844386],
+    # Run 40: the scrubbed queries the object-pointer facts are scored
+    # as — "It is cheap" leans A but stays within the real API's
+    # high-baseline range of B (0.66), so only the exclusion can place
+    # its "unlike the former" twin on B.
+    "It is cheap": [0.75, 0.6614378277661477, 0.0],
+    "it is cheap.": [0.75, 0.6614378277661477, 0.0],
+    "It writes careful code": [0.4358898943540673, 0.9, 0.0],
+    "It is fast": [0.9, 0.4358898943540673, 0.0],
+    "It costs less": [0.4358898943540673, 0.9, 0.0],
 }
 _FAKE_EMBED_NEUTRAL = [0.5773502691896258, 0.5773502691896258, 0.5773502691896258]
 
@@ -1316,6 +1375,212 @@ class TestCompareHandlers(unittest.TestCase):
         summary = report["results"]["present_comparison"]["summary"]
         self.assertIn("It is inexpensive.", summary)
         self.assertIn("It reviews its own output carefully.", summary)
+
+    # ---- Run 40: object-pointer semantic rescue ----
+
+    def test_scrub_pointer_clause_units(self):
+        # Trailing clause, with and without a comma, with and without
+        # a final period; the preceder goes with the pointer.
+        self.assertEqual(_scrub_pointer_clause("It is cheap, unlike the latter."), "It is cheap")
+        self.assertEqual(_scrub_pointer_clause("It costs less than the former."), "It costs less")
+        self.assertEqual(_scrub_pointer_clause("It is cheap unlike the latter"), "It is cheap")
+        self.assertEqual(
+            _scrub_pointer_clause("It is cheap, unlike the latter model."), "It is cheap"
+        )
+        # Leading clause.
+        self.assertEqual(_scrub_pointer_clause("Unlike the latter, it is cheap."), "it is cheap.")
+        self.assertEqual(
+            _scrub_pointer_clause("Compared with the former, it is fast."), "it is fast."
+        )
+        # The other preceder shapes.
+        self.assertEqual(
+            _scrub_pointer_clause("It is fast, in contrast to the latter."), "It is fast"
+        )
+        self.assertEqual(
+            _scrub_pointer_clause("It is fast, as opposed to the former."), "It is fast"
+        )
+        self.assertEqual(_scrub_pointer_clause("It is fast, versus the latter."), "It is fast")
+        # A mid-sentence clause is NOT stripped — fail closed.
+        self.assertEqual(
+            _scrub_pointer_clause("It is cheap, unlike the latter, and fast."),
+            "It is cheap, unlike the latter, and fast.",
+        )
+        # A bare pointer clause leaves nothing meaningful: the original
+        # comes back, so the fact degrades to the old behaviour.
+        self.assertEqual(_scrub_pointer_clause("Unlike the latter."), "Unlike the latter.")
+        self.assertEqual(_scrub_pointer_clause("Than the former."), "Than the former.")
+        # No pointer clause: untouched — including the gated-out
+        # ordinal fact, whose frame words must stay (Run 38 leak).
+        self.assertEqual(
+            _scrub_pointer_clause("The first step needs more time."),
+            "The first step needs more time.",
+        )
+        self.assertEqual(_scrub_pointer_clause("It is fast and cheap."), "It is fast and cheap.")
+
+    def test_object_pointer_side_units(self):
+        a, b = "Gemini 4", "Claude Opus"
+        self.assertEqual(_object_pointer_side("It is cheap, unlike the latter.", a, b), "b")
+        self.assertEqual(_object_pointer_side("It costs less than the former.", a, b), "a")
+        self.assertEqual(_object_pointer_side("It is fast, unlike the first.", a, b), "a")
+        # A subject pointer is not an object pointer, even with an
+        # object pointer in the same fact — level 2 owns those.
+        self.assertEqual(_object_pointer_side("The former is faster than the latter.", a, b), "")
+        self.assertEqual(_object_pointer_side("The former is faster.", a, b), "")
+        # Two object pointers: ambiguous, no exclusion.
+        self.assertEqual(
+            _object_pointer_side("It is cheap, unlike the former, unlike the latter.", a, b),
+            "",
+        )
+        # A role noun after the pointer is not a pointer at a side.
+        self.assertEqual(_object_pointer_side("The former CEO praised the tool.", a, b), "")
+        # An ordinal object needs comparative context.
+        self.assertEqual(_object_pointer_side("It costs less than the first.", a, b), "a")
+        self.assertEqual(_object_pointer_side("The first step is to install it.", a, b), "")
+        # No pointer at all.
+        self.assertEqual(_object_pointer_side("It is fast and cheap.", a, b), "")
+
+    def test_semantic_side_object_pointer_exclusion(self):
+        prof_a, prof_b, tok_a, tok_b = self._api_profiles()
+        api = dict(
+            embed_fn=_fake_embed,
+            min_sim=_API_SEMANTIC_MIN_SIM,
+            margin=_API_SEMANTIC_MARGIN,
+        )
+        # The headline case (Run 39 limitation (9)): "It is cheap,
+        # unlike the latter." stayed shared on the API path (margin
+        # 0.024) because the pointer phrase pulled the vector toward
+        # side B. Clause-scrubbed it is "It is cheap." and lands on A.
+        self.assertEqual(
+            _semantic_side(
+                "It is cheap, unlike the latter.", prof_a, prof_b, tok_a, tok_b, exclude="b", **api
+            ),
+            "a",
+        )
+        # The exclusion is what flips the ambiguous twin: without it
+        # the "cheap" content wins for side A; with "not A" from the
+        # pointer it lands on B, which is what the sentence means.
+        self.assertEqual(
+            _semantic_side("It is cheap, unlike the former.", prof_a, prof_b, tok_a, tok_b, **api),
+            "a",
+        )
+        self.assertEqual(
+            _semantic_side(
+                "It is cheap, unlike the former.", prof_a, prof_b, tok_a, tok_b, exclude="a", **api
+            ),
+            "b",
+        )
+        # Leading-clause form.
+        self.assertEqual(
+            _semantic_side(
+                "Unlike the latter, it is cheap.", prof_a, prof_b, tok_a, tok_b, exclude="b", **api
+            ),
+            "a",
+        )
+        # An excluded winner with a runner-up below the floor stays
+        # shared — the pointer alone is not evidence without content.
+        self.assertEqual(
+            _semantic_side(
+                "It mentions the sky, unlike the former.",
+                prof_a,
+                prof_b,
+                tok_a,
+                tok_b,
+                exclude="a",
+                **api,
+            ),
+            "shared",
+        )
+        # Local path: the exclusion still needs the token guard, so a
+        # runner-up with no shared word stays shared (fail closed,
+        # like the synonym cases on the local path).
+        prof_a2, prof_b2, tok_a2, tok_b2 = self._semantic_profiles()
+        self.assertEqual(
+            _semantic_side(
+                "It is cheap, unlike the former.", prof_a2, prof_b2, tok_a2, tok_b2, exclude="a"
+            ),
+            "shared",
+        )
+        # ...but a local runner-up WITH shared vocabulary does land.
+        self.assertEqual(
+            _semantic_side(
+                "It is cheap, unlike the latter.", prof_a2, prof_b2, tok_a2, tok_b2, exclude="b"
+            ),
+            "a",
+        )
+
+    def test_compare_items_object_pointer_facts(self):
+        facts = {
+            "facts": [
+                {"fact": "Gemini 4 is fast and cheap.", "source": "Gemini 4 speed"},
+                {"fact": "Gemini 4 answers in milliseconds.", "source": "Gemini 4 speed"},
+                {"fact": "Claude Opus writes careful code.", "source": "Claude Opus coding"},
+                {"fact": "Claude Opus reviews its own output.", "source": "Claude Opus coding"},
+                {"fact": "It is cheap, unlike the latter.", "source": "AI benchmark notes"},
+                {"fact": "It writes careful code, unlike the former.", "source": "AI benchmark notes"},
+                {"fact": "It is cheap, unlike the former.", "source": "AI benchmark notes"},
+                {"fact": "It does something.", "source": "AI benchmark notes"},
+            ],
+            "factCount": 8,
+        }
+
+        def run(registry):
+            return registry.default_handler(
+                "compare_items",
+                _threaded_input(
+                    "Compare Gemini 4 with Claude Opus — sort the gathered facts by side",
+                    {"extract_facts": facts},
+                ),
+            )
+
+        # Fake API embeddings: the ambiguous "unlike the former" fact
+        # lands on B only through the exclusion; without it the "cheap"
+        # content would put it on A.
+        api_registry = _make_registry(
+            self.tmp.name, search_fn=_canned_search(_CANNED_COMPARE), embed_fn=_fake_embed
+        )
+        out = run(api_registry)
+        self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (3, 4, 1))
+        self.assertEqual(out["sideAFacts"][2]["fact"], "It is cheap, unlike the latter.")
+        self.assertEqual(
+            out["sideBFacts"][2]["fact"], "It writes careful code, unlike the former."
+        )
+        self.assertEqual(out["sideBFacts"][3]["fact"], "It is cheap, unlike the former.")
+        self.assertEqual(out["sharedFacts"][0]["fact"], "It does something.")
+        # Local path: the first two object-pointer facts still land
+        # (their content shares words with the right side), but the
+        # ambiguous twin stays shared — its runner-up has no shared
+        # word with side B, so the exclusion cannot rescue it there.
+        out_local = run(self.registry)
+        self.assertEqual(
+            (out_local["sideACount"], out_local["sideBCount"], out_local["sharedCount"]),
+            (3, 3, 2),
+        )
+        self.assertEqual(out_local["sideAFacts"][2]["fact"], "It is cheap, unlike the latter.")
+        self.assertEqual(
+            out_local["sideBFacts"][2]["fact"], "It writes careful code, unlike the former."
+        )
+        self.assertEqual(out_local["sharedFacts"][0]["fact"], "It is cheap, unlike the former.")
+        self.assertEqual(out_local["sharedFacts"][1]["fact"], "It does something.")
+
+    def test_compare_goal_object_pointer_end_to_end(self):
+        api_registry = _make_registry(
+            self.tmp.name,
+            search_fn=_canned_search(_CANNED_COMPARE_OBJECT_POINTER),
+            embed_fn=_fake_embed,
+        )
+        planner = _make_planner()
+        report = planner.plan_goal(
+            "compare Gemini 4 with Claude Opus", default_handler=api_registry.default_handler
+        )
+        self.assertEqual(report["status"], "completed")
+        compared = report["results"]["compare_items"]
+        self.assertEqual(
+            (compared["sideACount"], compared["sideBCount"], compared["sharedCount"]), (2, 3, 0)
+        )
+        summary = report["results"]["present_comparison"]["summary"]
+        self.assertIn("It is cheap, unlike the latter.", summary)
+        self.assertIn("It is cheap, unlike the former.", summary)
+        self.assertIn("It writes careful code, unlike the former.", summary)
 
     def test_default_embed_fn_uses_settings_key(self):
         import intelligence.step_handlers as sh

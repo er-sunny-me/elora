@@ -474,6 +474,55 @@ def _pointer_role(text: str, match: "re.Match[str]", context_ok: bool) -> str:
     return ""
 
 
+def _pointer_sides(text: str, a: str, b: str) -> "tuple[set, set]":
+    """(subject_sides, object_sides) named by comparative pointers in a
+    (lowercased) fact: a subject pointer names its side ("The former is
+    faster."), an object pointer names the side compared against
+    ("faster than the latter"). Ordinals are only consulted inside a
+    comparison (Run 38). Shared by ``_fact_side_detail`` (level 2) and
+    ``_object_pointer_side`` (the semantic pass's exclusion, Run 40) so
+    the two can never disagree about what a pointer says."""
+    context = _has_comparative_context(text)
+    subject_sides: set = set()
+    object_sides: set = set()
+    for pattern, side in _COMPARE_PRONOUNS:
+        m = re.search(pattern, text)
+        if not m:
+            continue
+        role = _pointer_role(text, m, context)
+        if role == "subject":
+            subject_sides.add(side)
+        elif role == "object":
+            object_sides.add(side)
+    if context:
+        for pattern, side in _COMPARE_ORDINALS:
+            m = re.search(pattern, text)
+            if not m:
+                continue
+            role = _pointer_role(text, m, True)
+            if role == "subject":
+                subject_sides.add(side)
+            elif role == "object":
+                object_sides.add(side)
+    return subject_sides, object_sides
+
+
+def _object_pointer_side(fact: str, a: str, b: str) -> str:
+    """The one side a fact names as the thing compared against — "a",
+    "b", or "" when there is none. "It is cheap, unlike the latter."
+    names side B as the object: the fact is NOT about B, so the
+    semantic pass may use that as an exclusion (Run 40). "" also when
+    the fact carries two object pointers, or a subject pointer as well
+    (then level 2 already attributed it, or marked it "both" — the
+    semantic pass never sees it, and an exclusion there would be a
+    guess, not a deduction)."""
+    text = (fact or "").lower()
+    subject_sides, object_sides = _pointer_sides(text, a, b)
+    if subject_sides or len(object_sides) != 1:
+        return ""
+    return object_sides.pop()
+
+
 def _fact_side_detail(fact: str, a: str, b: str, source: str = "") -> "tuple[str, str]":
     """Which side a fact belongs to, and *why*: ("a"/"b"/"shared", reason).
 
@@ -500,9 +549,11 @@ def _fact_side_detail(fact: str, a: str, b: str, source: str = "") -> "tuple[str
        first"/"the second" additionally need a comparative marker
        ("than", "faster", "wins", ... — Run 38). A gated-out pointer
        falls through to the source level, and then to "unattributed" so
-       the semantic pass may still rescue it. Only consulted when the
-       fact names neither side; both pronouns in one fact mean the fact
-       is about both sides, so it stays shared.
+       the semantic pass may still rescue it — and an object pointer
+       is not lost there: the semantic pass uses its side as an
+       exclusion (Run 40). Only consulted when the fact names neither
+       side; both pronouns in one fact mean the fact is about both
+       sides, so it stays shared.
     3. The fact's source — the title/URL it was extracted from (Run 35):
        a source that names one side only attributes the fact to that
        side, so "It is fast and cheap." from "Gemini 4 speed" lands on
@@ -540,32 +591,10 @@ def _fact_side_detail(fact: str, a: str, b: str, source: str = "") -> "tuple[str
     # Subject pointers name their side; an object pointer only says the
     # other side is involved too — it can make a fact shared, never
     # attribute it alone ("It is cheap, unlike the latter." is about
-    # "it", not about side B).
-    subject_sides = set()
-    object_sides = set()
-    context = _has_comparative_context(text)
-    for pattern, side in _COMPARE_PRONOUNS:
-        m = re.search(pattern, text)
-        if not m:
-            continue
-        role = _pointer_role(text, m, context)
-        if role == "subject":
-            subject_sides.add(side)
-        elif role == "object":
-            object_sides.add(side)
-    if context:
-        # Ordinals only count inside a comparison — "The first step is
-        # to install it." has no marker, so "the first" there is a step
-        # in a sequence and must not claim side A (Run 38).
-        for pattern, side in _COMPARE_ORDINALS:
-            m = re.search(pattern, text)
-            if not m:
-                continue
-            role = _pointer_role(text, m, True)
-            if role == "subject":
-                subject_sides.add(side)
-            elif role == "object":
-                object_sides.add(side)
+    # "it", not about side B). The object side is not lost, though: the
+    # semantic pass uses it as an exclusion (see
+    # ``_object_pointer_side`` / ``_semantic_side``, Run 40).
+    subject_sides, object_sides = _pointer_sides(text, a, b)
     pronoun_sides = subject_sides | (object_sides if subject_sides else set())
     if len(pronoun_sides) == 1:
         return pronoun_sides.pop(), "pronoun"
@@ -665,6 +694,53 @@ def _scrub_frame_words(text: str) -> str:
     return re.sub(
         r"\bthe\s+(?:first|second|former|latter)\b", " ", text or "", flags=re.IGNORECASE
     ).strip()
+
+
+# A comparison-object clause: the preceder plus the pointer it points
+# at — ", unlike the latter", "than the former", "compared with the
+# latter". Same words as ``_POINTER_PRECEDERS`` (the two-word lookback
+# in ``_pointer_use_kind`` catches the multi-word forms "compared
+# with"/"in contrast to"/"as opposed to" via their head word), written
+# out here because the clause also has to be *removed*, not just
+# recognised.
+_POINTER_CLAUSE_PRECEDER = (
+    r"(?:unlike|than|versus|vs\.?|against|beside|compared\s+(?:with|to)"
+    r"|in\s+contrast\s+to|as\s+opposed\s+to)"
+)
+_POINTER_CLAUSE_TRAILING = re.compile(
+    r",?\s*" + _POINTER_CLAUSE_PRECEDER + r"\s+the\s+(?:former|latter|first|second)\b[^.,;]*[.,;]?\s*$",
+    re.IGNORECASE,
+)
+_POINTER_CLAUSE_LEADING = re.compile(
+    r"^\s*" + _POINTER_CLAUSE_PRECEDER + r"\s+the\s+(?:former|latter|first|second)\b[^.,;]*,?\s*",
+    re.IGNORECASE,
+)
+
+
+def _scrub_pointer_clause(text: str) -> str:
+    """Drop a comparison-object clause from a fact, so only the claim
+    about its subject is vectorised: "It is cheap, unlike the latter."
+    -> "It is cheap.", "Unlike the latter, it is cheap." -> "it is
+    cheap.". The pointer phrase is frame, not content — leaving it in
+    pulls the fact's vector toward the compared-against side (measured
+    on the real API, Run 40: "It is cheap, unlike the latter." scores
+    0.724/0.748, margin 0.024, and stays shared; scrubbed it scores
+    like "It is cheap." and lands on side A). Only a clause at the
+    start or the end of the fact is stripped — a mid-sentence clause
+    ("It is cheap, unlike the latter, and fast.") stays, failing
+    closed. The original text comes back when nothing meaningful would
+    remain ("Unlike the latter." on its own), so a degenerate fact
+    degrades to the old behaviour instead of an empty query. Frame
+    words elsewhere in the fact are deliberately NOT scrubbed here:
+    stripping "the first" from "The first step needs more time."
+    re-opens the Run 38 leak on named profiles (measured: margin
+    0.034 -> 0.053, over the 0.04 bar), so the fact keeps its own
+    words and only the object clause goes."""
+    out = _POINTER_CLAUSE_LEADING.sub("", text or "")
+    out = _POINTER_CLAUSE_TRAILING.sub("", out).strip().rstrip(",").strip()
+    if not re.search(r"[a-z0-9]", out or ""):
+        return text or ""
+    return out
 
 
 def _mean_vector(vecs: List[List[float]]) -> Optional[List[float]]:
@@ -777,6 +853,7 @@ def _semantic_side(
     embed_fn: Optional[Callable[[str], Optional[List[float]]]] = None,
     min_sim: float = _SEMANTIC_MIN_SIM,
     margin: float = _SEMANTIC_MARGIN,
+    exclude: str = "",
 ) -> str:
     """Semantic attribution for an unattributed fact: "a", "b", or
     "shared". Assigns to the nearer profile only when the winner's
@@ -788,18 +865,43 @@ def _semantic_side(
     against, and the guard would block the synonym/stem wins the API
     level exists for). A missing profile scores 0.0, so a side with no
     attributed facts can never win; a fact the embedder cannot embed
-    stays shared."""
-    vec = embed_fn(fact) if embed_fn is not None else compute_local_vector(fact)
+    stays shared.
+
+    The fact is vectorised with its comparison-object clause scrubbed
+    (``_scrub_pointer_clause``): "It is cheap, unlike the latter." is
+    scored as "It is cheap.", so the pointer phrase cannot pull the
+    vector toward the compared-against side.
+
+    ``exclude`` is the side an object pointer names ("a"/"b", from
+    ``_object_pointer_side``): the fact is NOT about that side, so
+    that side is out by pointer logic, not by similarity — the other
+    side then wins on the similarity floor alone (plus the token guard
+    on the local path), with no margin needed, because there is only
+    one candidate left. That is what rescues "It is cheap, unlike the
+    former." onto side B: the pointer says "not A", so the
+    "cheap"-looks-like-A content cannot misattribute it there. With no
+    exclusion the margin rule above applies unchanged."""
+    query = _scrub_pointer_clause(fact)
+    vec = embed_fn(query) if embed_fn is not None else compute_local_vector(query)
     if vec is None:
         return "shared"
     sim_a = cosine_similarity(vec, profile_a) if profile_a else 0.0
     sim_b = cosine_similarity(vec, profile_b) if profile_b else 0.0
+    if embed_fn is None:
+        query_tokens = {t for t in re.split(r"[^a-z0-9]+", (query or "").lower()) if len(t) >= 4}
+    if exclude in ("a", "b"):
+        candidate = "b" if exclude == "a" else "a"
+        cand_sim = sim_b if candidate == "b" else sim_a
+        if cand_sim < min_sim:
+            return "shared"
+        if embed_fn is None and not query_tokens & (tokens_a if candidate == "a" else tokens_b):
+            return "shared"
+        return candidate
     winner, winner_sim, loser_sim = ("a", sim_a, sim_b) if sim_a >= sim_b else ("b", sim_b, sim_a)
     if winner_sim < min_sim or winner_sim - loser_sim < margin:
         return "shared"
     if embed_fn is None:
-        fact_tokens = {t for t in re.split(r"[^a-z0-9]+", (fact or "").lower()) if len(t) >= 4}
-        if not fact_tokens & (tokens_a if winner == "a" else tokens_b):
+        if not query_tokens & (tokens_a if winner == "a" else tokens_b):
             return "shared"
     return winner
 
@@ -1185,6 +1287,9 @@ class StepHandlerRegistry:
             tokens_a = _profile_tokens([f["fact"] for f in side_a])
             tokens_b = _profile_tokens([f["fact"] for f in side_b])
             for record in unattributed:
+                # An object pointer ("unlike the latter") excludes one
+                # side: the fact is not about that side, so the other
+                # side wins on the similarity floor alone (Run 40).
                 side = _semantic_side(
                     record["fact"],
                     profile_a,
@@ -1194,6 +1299,7 @@ class StepHandlerRegistry:
                     embed_fn=embed_fn,
                     min_sim=_API_SEMANTIC_MIN_SIM if embed_fn is not None else _SEMANTIC_MIN_SIM,
                     margin=_API_SEMANTIC_MARGIN if embed_fn is not None else _SEMANTIC_MARGIN,
+                    exclude=_object_pointer_side(record["fact"], a, b),
                 )
                 {"a": side_a, "b": side_b, "shared": shared}[side].append(record)
         return {
