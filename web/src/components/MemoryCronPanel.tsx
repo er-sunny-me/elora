@@ -212,25 +212,56 @@ export function MemoryCronPanel({
     }
   };
 
-  // Run 89 — manual run (OpenClaw cron.run): fire a job now, outside
-  // its schedule. The button is busy while the run is in flight so a
-  // double-click cannot fire the job twice; a paused job cannot be
-  // run (the backend would refuse it as disabled).
+  // Run 91 — queued manual run (OpenClaw enqueueRun +
+  // waitForManualRun): POST only admits the run and returns a runId
+  // at once, so the button polls GET /api/cron/runs/<runId> once a
+  // second (up to 120s) for the outcome. The button stays busy while
+  // polling so a double-click cannot enqueue the job twice. A 404
+  // while polling means the run is no longer tracked (the app
+  // restarted, or the finished-records cap dropped it) — the job may
+  // still have fired, so the toast says so instead of claiming it
+  // did not run.
   const handleRunCron = async (id: number, title: string) => {
     if (cronRunning !== 0) return;
     setCronRunning(id);
-    try {
-      const res = await api.runCronJob(id);
-      await onRefresh(memInput);
-      if (res.ran) {
+    const toastRunResult = (result: { ran?: boolean; reason?: string }) => {
+      if (result.ran) {
         onToast("info", `Ran now: ${title}`);
-      } else if (res.reason === "disabled") {
+      } else if (result.reason === "disabled") {
         onToast("warn", `"${title}" is paused — enable it to run it now.`);
-      } else if (res.reason === "already-running") {
+      } else if (result.reason === "already-running") {
         onToast("warn", `"${title}" is already running.`);
       } else {
-        onToast("warn", `"${title}" did not run (${res.reason || "unknown reason"}).`);
+        onToast("warn", `"${title}" did not run (${result.reason || "unknown reason"}).`);
       }
+    };
+    try {
+      const res = await api.runCronJob(id);
+      if (!res.enqueued || !res.runId) {
+        // Refused at admission (disabled / already-running) — the
+        // old Run 89 result shape, no run to follow.
+        await onRefresh(memInput);
+        toastRunResult(res);
+        return;
+      }
+      for (let attempt = 0; attempt < 120; attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        let run;
+        try {
+          run = await api.getCronRun(res.runId);
+        } catch (e) {
+          await onRefresh(memInput);
+          onToast("error", `"${title}" run is no longer tracked — it may still have run. Check the job list.`);
+          return;
+        }
+        if (run.run.status === "done" && run.run.result) {
+          await onRefresh(memInput);
+          toastRunResult(run.run.result);
+          return;
+        }
+      }
+      await onRefresh(memInput);
+      onToast("warn", `"${title}" is still running after 2 minutes — check the job list for its outcome.`);
     } catch (e) {
       onToast("error", e instanceof Error ? e.message : String(e));
     } finally {

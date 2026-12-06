@@ -1,6 +1,8 @@
 import logging
+import queue
 import threading
 import time
+import uuid
 from datetime import datetime
 from typing import Any, Callable, Dict, Optional
 
@@ -57,6 +59,14 @@ SKIP_REASON_ALREADY_RUNNING = "already_running"
 #: vanish without a trace.
 SKIPPED_ALREADY_RUNNING = "skipped_already_running"
 
+#: How many finished manual-run records the scheduler keeps (Run 91).
+#: The run queue is in-memory, like the poll loop's in-flight set — a
+#: restart drops queued/running history, which the dashboard reports
+#: as "run no longer tracked". Queued/running records are never
+#: pruned, only finished ones, so a burst of enqueues can never lose
+#: a run that has not fired yet.
+MAX_MANUAL_RUN_RECORDS = 50
+
 
 class PcCronScheduler:
     def __init__(
@@ -67,6 +77,7 @@ class PcCronScheduler:
         now_fn: Optional[Callable[[], datetime]] = None,
         on_permanent_failure: Optional[Callable[[Dict[str, Any], Optional[str], int], None]] = None,
         on_event: Optional[Callable[[str, Dict[str, Any]], None]] = None,
+        on_manual_run_finished: Optional[Callable[[Dict[str, Any]], None]] = None,
     ):
         self.store = store
         self.on_trigger = on_trigger
@@ -85,6 +96,12 @@ class PcCronScheduler:
         # scheduler never imports the registry itself: this stays a plain
         # callback, like on_trigger and on_permanent_failure.
         self.on_event = on_event
+        # Called (best-effort) with a copy of the finished run record
+        # when a queued manual run settles (Run 91). The app wires this
+        # to a data_changed broadcast so every dashboard tab refreshes
+        # last-run / enabled state — the same refresh the synchronous
+        # POST handler used to send when the run returned.
+        self.on_manual_run_finished = on_manual_run_finished
         self._running = False
         self._thread: threading.Thread | None = None
         self._lifecycle_lock = threading.Lock()
@@ -95,6 +112,25 @@ class PcCronScheduler:
         # the slot before firing.
         self._in_flight_jobs: set = set()
         self._in_flight_lock = threading.Lock()
+        # Queued manual runs (Run 91, OpenClaw enqueueRun / run-queue):
+        # enqueue_job_run only admits the run and returns its run id —
+        # the actual fire happens on this worker thread, never on the
+        # caller's thread, so a long macro no longer blocks the HTTP
+        # handler that asked for the run. The worker is a daemon
+        # started lazily on the first enqueue; it lives as long as the
+        # scheduler object (stop() only stops polling — a queued run
+        # must still fire after a poll stop, exactly like run_job_now
+        # works while the loop is stopped). Records are in-memory only:
+        # a restart drops them, and get/wait then report the run as
+        # unknown — the dashboard treats that as "run no longer
+        # tracked". _manual_run_events holds one threading.Event per
+        # run id so wait_for_manual_run can block without polling.
+        self._manual_queue: queue.Queue = queue.Queue()
+        self._manual_runs: Dict[str, Dict[str, Any]] = {}
+        self._manual_run_events: Dict[str, threading.Event] = {}
+        self._manual_runs_lock = threading.Lock()
+        self._manual_worker: threading.Thread | None = None
+        self._manual_worker_lock = threading.Lock()
 
     # -- hook events (Run 85; every call is best-effort) ------------
 
@@ -347,6 +383,247 @@ class PcCronScheduler:
             )
             return {"ok": True, "ran": False, "reason": "disabled", "jobId": jid}
         return self._fire_job(job, manual=True)
+
+    # -- queued manual run (Run 91, OpenClaw enqueueRun / run-queue) --
+
+    def _is_job_running(self, job_id: Any) -> bool:
+        """True when a fire of this job is in flight right now."""
+        with self._in_flight_lock:
+            return job_id in self._in_flight_jobs
+
+    def _prune_manual_runs_locked(self) -> None:
+        """Drop the oldest finished records past the cap (lock held).
+
+        Only finished records are pruned — a queued or running record
+        is a run that has not fired yet, and losing it would silently
+        drop the owner's request.
+        """
+        while len(self._manual_runs) > MAX_MANUAL_RUN_RECORDS:
+            oldest_done = None
+            for run_id, record in self._manual_runs.items():
+                if record["status"] != "done":
+                    continue
+                if oldest_done is None or record["createdAtMs"] < self._manual_runs[oldest_done]["createdAtMs"]:
+                    oldest_done = run_id
+            if oldest_done is None:
+                return
+            del self._manual_runs[oldest_done]
+            self._manual_run_events.pop(oldest_done, None)
+
+    def _ensure_manual_worker(self) -> None:
+        """Start the manual-run worker thread if it is not alive."""
+        with self._manual_worker_lock:
+            if self._manual_worker is not None and self._manual_worker.is_alive():
+                return
+            self._manual_worker = threading.Thread(
+                target=self._manual_run_worker, daemon=True, name="RosePcCronManualRun"
+            )
+            self._manual_worker.start()
+
+    def _manual_run_worker(self) -> None:
+        """Drain the manual-run queue serially, one job at a time.
+
+        Serial on purpose: the queue is the one place where two
+        manual runs of *different* jobs could otherwise overlap and
+        both hold the dashboard's attention at once, and the per-job
+        in-flight guard already serializes same-job runs. A bug in
+        one run's handling must never kill the worker, so every item
+        is wrapped — the run is recorded as failed and the queue
+        keeps draining.
+        """
+        while True:
+            run_id, job_id = self._manual_queue.get()
+            try:
+                self._process_manual_run(run_id, job_id)
+            except Exception:
+                logger.exception(
+                    "cron manual run worker failed (run id=%s job id=%s); continuing",
+                    run_id,
+                    job_id,
+                )
+                self._finish_manual_run(
+                    run_id,
+                    {"ok": False, "ran": False, "reason": "failed", "jobId": job_id},
+                )
+            finally:
+                self._manual_queue.task_done()
+
+    def _finish_manual_run(self, run_id: str, result: Dict[str, Any]) -> None:
+        """Mark one queued run done and wake its waiters (never raises).
+
+        The finish callback fires outside the records lock, best-
+        effort — a throwing callback must not lose the record or
+        leave a waiter blocked: the event is set before the callback
+        runs, so waiters always see the finished record.
+        """
+        record = None
+        with self._manual_runs_lock:
+            record = self._manual_runs.get(run_id)
+            if record is None:
+                return
+            record["status"] = "done"
+            record["result"] = dict(result)
+            record["finishedAtMs"] = int(time.time() * 1000)
+            event = self._manual_run_events.get(run_id)
+        if event is not None:
+            event.set()
+        if self.on_manual_run_finished is not None and record is not None:
+            try:
+                self.on_manual_run_finished(dict(record))
+            except Exception:
+                logger.exception(
+                    "cron manual-run-finished callback failed (run id=%s)", run_id
+                )
+
+    def _process_manual_run(self, run_id: str, job_id: Any) -> None:
+        """Fire one queued manual run; the job is re-read at fire time.
+
+        The run was admitted minutes ago — the owner may have paused
+        or deleted the job since. OpenClaw re-validates at activation
+        too (its run-queue commit), so Elora does the same: a job that
+        is gone reports ``not_found``, a paused one ``disabled``, and
+        neither ever reaches on_trigger. A job deleted between this
+        re-read and the fire is the pre-existing delete race (Run 89
+        limitation (59)) — the fire still runs once, exactly like a
+        poll fire in the same window.
+        """
+        with self._manual_runs_lock:
+            record = self._manual_runs.get(run_id)
+            if record is None:
+                return
+            record["status"] = "running"
+        job = self._get_job(job_id)
+        if job is None:
+            self._finish_manual_run(
+                run_id, {"ok": False, "ran": False, "reason": "not_found", "jobId": job_id}
+            )
+            return
+        if not job.get("enabled"):
+            logger.info(
+                "cron queued manual run refused: job was disabled after enqueue "
+                "(run id=%s job id=%s title=%r)",
+                run_id,
+                job_id,
+                job.get("title"),
+            )
+            self._finish_manual_run(
+                run_id, {"ok": True, "ran": False, "reason": "disabled", "jobId": job_id}
+            )
+            return
+        try:
+            result = self._fire_job(job, manual=True)
+        except Exception:
+            # _fire_job only raises when the store itself is broken
+            # (a consume that cannot persist) — that is a failed run,
+            # not a failed trigger, so no retry is scheduled and no
+            # fake "failed" row is recorded; the owner hears about it
+            # through the log and the run record.
+            logger.exception(
+                "cron queued manual run failed (run id=%s job id=%s title=%r)",
+                run_id,
+                job_id,
+                job.get("title"),
+            )
+            result = {"ok": False, "ran": False, "reason": "failed", "jobId": job_id}
+        self._finish_manual_run(run_id, result)
+
+    def enqueue_job_run(self, job_id: Any) -> Dict[str, Any]:
+        """Queue one job to run now, and return at once (Run 91).
+
+        OpenClaw's ``enqueueRun``: the acknowledgement follows the
+        durable request, the execution belongs to cron. The caller
+        gets ``{"ok", "enqueued": True, "runId", "jobId"}`` immediately
+        — even a macro that runs for minutes no longer blocks the
+        HTTP handler that asked for it — and follows the run with
+        ``get_manual_run`` / ``wait_for_manual_run``. The preflight is
+        run_job_now's (missing → ``not_found``, disabled →
+        ``disabled``, already running → ``already-running``) plus the
+        same active-hours bypass, untouched ``next_run_at`` and
+        one-shot consume, because the worker fires through the same
+        ``_fire_job(job, manual=True)``. The job is re-validated at
+        fire time (see _process_manual_run), so a pause or delete
+        between enqueue and fire is honoured. Works while the poll
+        loop is stopped — the worker is independent of it.
+        """
+        try:
+            jid = int(job_id)
+        except (TypeError, ValueError):
+            return {"ok": False, "ran": False, "reason": "not_found", "jobId": job_id}
+        job = self._get_job(jid)
+        if job is None:
+            return {"ok": False, "ran": False, "reason": "not_found", "jobId": jid}
+        if not job.get("enabled"):
+            logger.info(
+                "cron manual run refused: job is disabled (job id=%s title=%r)",
+                jid,
+                job.get("title"),
+            )
+            return {"ok": True, "ran": False, "reason": "disabled", "jobId": jid}
+        if self._is_job_running(jid):
+            logger.info(
+                "cron manual run refused: job is already running (job id=%s title=%r)",
+                jid,
+                job.get("title"),
+            )
+            return {"ok": True, "ran": False, "reason": "already-running", "jobId": jid}
+        run_id = f"cron-run-{uuid.uuid4().hex[:12]}"
+        with self._manual_runs_lock:
+            self._manual_runs[run_id] = {
+                "runId": run_id,
+                "jobId": jid,
+                "status": "queued",
+                "result": None,
+                "createdAtMs": int(time.time() * 1000),
+                "finishedAtMs": None,
+            }
+            self._manual_run_events[run_id] = threading.Event()
+            self._prune_manual_runs_locked()
+        self._ensure_manual_worker()
+        self._manual_queue.put((run_id, jid))
+        return {"ok": True, "enqueued": True, "runId": run_id, "jobId": jid}
+
+    def get_manual_run(self, run_id: Any) -> Optional[Dict[str, Any]]:
+        """One queued manual run's record, or None when unknown.
+
+        Unknown covers a bad id and a record lost to a restart or to
+        the finished-records cap — the caller cannot tell those apart,
+        and must not pretend the run is still queued.
+        """
+        if not isinstance(run_id, str):
+            return None
+        with self._manual_runs_lock:
+            record = self._manual_runs.get(run_id)
+            return dict(record) if record is not None else None
+
+    def wait_for_manual_run(
+        self, run_id: Any, timeout_sec: Optional[float] = None
+    ) -> Optional[Dict[str, Any]]:
+        """Block until one queued manual run settles; its result dict.
+
+        OpenClaw's ``waitForManualRun`` returns a bool; Elora returns
+        the run's result (the ``run_job_now`` shape) so a caller that
+        waited — the agent tool — can report the outcome instead of
+        just "settled". ``None`` means the wait timed out (the run is
+        still queued/running — poll it again) or the run id is unknown.
+        ``timeout_sec=None`` waits forever; a caller that must not
+        block forever passes a bound, like the agent tool's 120s.
+        (One narrow edge: a run that settles and is then pruned by
+        the finished-records cap before the waiter reads it also
+        returns None — the caller treats it as unknown, never as
+        still queued.)
+        """
+        if not isinstance(run_id, str):
+            return None
+        with self._manual_runs_lock:
+            event = self._manual_run_events.get(run_id)
+        if event is None:
+            return None
+        if not event.wait(timeout_sec):
+            return None
+        record = self.get_manual_run(run_id)
+        if record is None or record.get("result") is None:
+            return None
+        return dict(record["result"])
 
     def _handle_trigger_failure(self, job: Dict[str, Any], exc: BaseException) -> Dict[str, Any]:
         """Decide retry vs final failure after on_trigger raised (Run 81).

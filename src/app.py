@@ -609,6 +609,16 @@ class RosePcBackend:
             on_event=lambda event, payload: self._dispatch_hook(
                 event, payload, background=True
             ),
+            # Run 91: a queued manual run finishes on the scheduler's
+            # worker thread, not on the HTTP handler — so the dashboard
+            # refresh (last-run / enabled state) is broadcast from
+            # here, when the run actually fired, exactly as the old
+            # synchronous POST handler did when the run returned.
+            on_manual_run_finished=lambda record: (
+                self._broadcast({"type": "data_changed"})
+                if (record.get("result") or {}).get("ran")
+                else None
+            ),
         )
         # Run 89: the agent tool run_reminder fires a job through this
         # scheduler — the controller is built before it (above), so the
@@ -3273,6 +3283,25 @@ def make_http_handler(backend: RosePcBackend):
                 items = backend.memory_store.list_cron_jobs(include_disabled=True)
                 self._send_json(200, {"items": items})
                 return
+            if path.startswith("/api/cron/runs/"):
+                # Run 91 — queued manual run status (OpenClaw
+                # waitForManualRun): the dashboard polls this after
+                # POST /api/cron/<id>/run returns a runId. The record
+                # carries no instruction text — only the run result
+                # shape (ok/ran/reason/jobId). Unknown covers a bad id
+                # and a record lost to a restart or the finished-
+                # records cap; the dashboard reports that as "run no
+                # longer tracked", never as still queued.
+                run_id = urllib.parse.unquote(path[len("/api/cron/runs/"):])
+                if not run_id or "/" in run_id:
+                    self._send_json(400, {"ok": False, "error": "Invalid run ID"})
+                    return
+                record = backend.cron_scheduler.get_manual_run(run_id)
+                if record is None:
+                    self._send_json(404, {"ok": False, "error": "Run not found"})
+                    return
+                self._send_json(200, {"ok": True, "run": record})
+                return
             if path == "/api/intelligence/overview":
                 qs = urllib.parse.parse_qs(parsed.query)
                 q = (qs.get("q") or [""])[0]
@@ -3792,26 +3821,26 @@ def make_http_handler(backend: RosePcBackend):
                 self._send_json(200 if ok else 404, {"ok": ok})
                 return
 
-            # Run 89 — manual run (OpenClaw cron.run): POST
-            # /api/cron/<id>/run fires the job now, outside its
-            # schedule (active hours bypassed, next_run_at untouched,
-            # a one-shot consumed). The result is OpenClaw's run
-            # shape: ok/ran/reason — a refused run (disabled,
-            # already-running) is still a 200, only a missing job is
-            # a 404. A run that actually fired broadcasts data_changed
-            # so the dashboard refreshes last-run / enabled state.
+            # Run 91 — queued manual run (OpenClaw enqueueRun): POST
+            # /api/cron/<id>/run only admits the run and returns its
+            # runId at once — the fire happens on the scheduler's
+            # worker thread, so a long macro no longer blocks this
+            # HTTP handler (Run 89 limitation (57)). The dashboard
+            # follows the run with GET /api/cron/runs/<runId>. A
+            # refused run (disabled, already-running) is still a 200,
+            # only a missing job is a 404. The data_changed broadcast
+            # now comes from the scheduler's on_manual_run_finished
+            # callback, when the run actually fired.
             if path.startswith("/api/cron/") and path.endswith("/run"):
                 try:
                     jid = int(path[: -len("/run")].rsplit("/", 1)[-1])
                 except ValueError:
                     self._send_json(400, {"ok": False, "error": "Invalid job ID"})
                     return
-                res = backend.cron_scheduler.run_job_now(jid)
+                res = backend.cron_scheduler.enqueue_job_run(jid)
                 if res.get("reason") == "not_found":
                     self._send_json(404, res)
                     return
-                if res.get("ran"):
-                    backend._broadcast({"type": "data_changed"})
                 self._send_json(200, res)
                 return
 

@@ -577,7 +577,7 @@ PC_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "run_reminder",
-        "description": "Run a scheduled reminder/cron job right now, outside its schedule (OpenClaw cron.run, force mode): the job fires through the same trigger path as a scheduled fire, so its action runs, retries apply on transient failure, and the outcome is recorded. A paused job is refused (reason 'disabled'), a job already running is refused (reason 'already-running'), a missing job is refused (reason 'not_found'). A manual run ignores the job's active-hours window, leaves its next run untouched, and consumes a one-time reminder (it fires once, then is spent). Returns ok/ran/reason/jobId — ok is false only when the trigger itself raised; whether the action succeeded is in the job's last run outcome.",
+        "description": "Run a scheduled reminder/cron job right now, outside its schedule (OpenClaw cron.run, force mode): the job is queued and fires through the same trigger path as a scheduled fire, so its action runs, retries apply on transient failure, and the outcome is recorded. This call waits up to 120 seconds for the queued run to settle and returns its outcome (ok/ran/reason/jobId); if the run is still going after that, it returns enqueued:true with the runId instead of blocking forever — the dashboard can follow it there. A paused job is refused (reason 'disabled'), a job already running is refused (reason 'already-running'), a missing job is refused (reason 'not_found'). A manual run ignores the job's active-hours window, leaves its next run untouched, and consumes a one-time reminder (it fires once, then is spent). ok is false only when the trigger itself raised; whether the action succeeded is in the job's last run outcome.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
@@ -1943,16 +1943,41 @@ class PcController:
                         return {"ok": False, "error": "Reminder not found"}
                     return res
                 if name == "run_reminder":
-                    # Run 89 — manual run (OpenClaw cron.run): fires the
-                    # job now through the scheduler, so the trigger,
-                    # retry and hook-event path is the same as a
-                    # scheduled fire. The scheduler is wired by app.py
-                    # after construction; without it the tool honestly
-                    # refuses instead of pretending the job ran.
+                    # Run 91 — queued manual run (OpenClaw enqueueRun +
+                    # waitForManualRun): the job is admitted to the
+                    # scheduler's run queue and this call waits up to
+                    # 120s for it to settle, so the agent still gets
+                    # the outcome — but the fire itself happens on the
+                    # scheduler's worker thread, never on the tool
+                    # thread. A run still going after 120s is reported
+                    # honestly as enqueued + running, with its runId.
+                    # The scheduler is wired by app.py after
+                    # construction; without it the tool honestly
+                    # refuses instead of pretending the job ran. Old
+                    # scheduler doubles without the queue API fall back
+                    # to the synchronous Run 89 path.
                     sched = getattr(self, "cron_scheduler", None)
                     if sched is None:
                         return {"ok": False, "error": "Cron scheduler not available"}
-                    return sched.run_job_now(int(args["id"]))
+                    enqueue = getattr(sched, "enqueue_job_run", None)
+                    if enqueue is None:
+                        return sched.run_job_now(int(args["id"]))
+                    res = enqueue(int(args["id"]))
+                    if not res.get("enqueued"):
+                        return res
+                    wait = getattr(sched, "wait_for_manual_run", None)
+                    if wait is None:
+                        return res
+                    settled = wait(res["runId"], timeout_sec=120.0)
+                    if settled is None:
+                        return {
+                            "ok": True,
+                            "enqueued": True,
+                            "runId": res["runId"],
+                            "jobId": res.get("jobId"),
+                            "status": "running",
+                        }
+                    return settled
 
             if name == "research_brief":
                 return research_helper.research_brief(

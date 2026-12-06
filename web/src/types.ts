@@ -377,6 +377,20 @@ export interface CronJobItem {
   lastOutcome?: string | null;
 }
 
+// Run 91 — queued manual run record (OpenClaw enqueueRun /
+// waitForManualRun): POST /api/cron/<id>/run returns { enqueued,
+// runId } at once, and GET /api/cron/runs/<runId> returns this.
+// `result` is the Run 89 run-result shape (ok/ran/reason/jobId) and
+// is null until the run settles; it never carries instruction text.
+export interface CronRunRecord {
+  runId: string;
+  jobId: number;
+  status: "queued" | "running" | "done";
+  result: { ok: boolean; ran?: boolean; reason?: string; jobId?: number } | null;
+  createdAtMs: number;
+  finishedAtMs: number | null;
+}
+
 export interface EnvSources {
   api_key: boolean;
   inception_api_key: boolean;

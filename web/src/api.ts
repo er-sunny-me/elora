@@ -1,4 +1,4 @@
-import type { CronJobItem, ExecutionSnapshot, MemoryItem, PcSettings, SnapshotPayload } from "./types";
+import type { CronJobItem, CronRunRecord, ExecutionSnapshot, MemoryItem, PcSettings, SnapshotPayload } from "./types";
 
 const API_BASE =
   window.location.port === "5173" ? "http://127.0.0.1:8765" : "";
@@ -148,11 +148,23 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ id, enabled }),
     }),
+  // Run 91 — queued manual run (OpenClaw enqueueRun): POST only
+  // admits the run and returns { enqueued, runId } at once — the
+  // fire happens on the scheduler's worker thread, so a long macro
+  // no longer blocks this request. A refused run (disabled,
+  // already-running) is still a 200 with ran:false; only a missing
+  // job is a 404, which requestJson throws as an Error.
   runCronJob: (id: number) =>
-    requestJson<{ ok: boolean; ran?: boolean; reason?: string; jobId?: number }>(`/api/cron/${id}/run`, {
+    requestJson<{ ok: boolean; enqueued?: boolean; runId?: string; ran?: boolean; reason?: string; jobId?: number }>(`/api/cron/${id}/run`, {
       method: "POST",
       body: "{}",
     }),
+  // Run 91 — follow a queued manual run to its outcome (OpenClaw
+  // waitForManualRun): polls GET /api/cron/runs/<runId> until the
+  // record says done. A 404 means the run is no longer tracked (the
+  // app restarted, or the finished-records cap dropped it).
+  getCronRun: (runId: string) =>
+    requestJson<{ ok: boolean; run: CronRunRecord }>(`/api/cron/runs/${encodeURIComponent(runId)}`),
   // Run 90 — dashboard edit UI for the Run 88 PUT /api/cron/<id>
   // endpoint (OpenClaw cron.update). A partial patch: only the fields
   // present change; explicit null clears activeHours / timezone.
