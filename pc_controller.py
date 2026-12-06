@@ -64,6 +64,19 @@ def _get_file_write_lock(path: str) -> threading.Lock:
         return lock
 
 
+_LONG_PS_CMD_RE = re.compile(
+    r"\b(?:irm\b|iwr\b|invoke-webrequest\b|git\s+clone\b|pip\s+install\b|npm\s+install\b|"
+    r"pnpm\s+install\b|yarn\s+install\b|uv\s+(?:tool\s+install|pip\s+install|sync)\b|"
+    r"winget\s+(?:install|upgrade)\b|choco\s+install\b|cargo\s+(?:install|build)\b|"
+    r"docker\s+build\b|conda\s+(?:install|create)\b)|install\.ps1",
+    re.IGNORECASE,
+)
+
+
+def _is_long_running_ps_cmd(cmd: str) -> bool:
+    return bool(_LONG_PS_CMD_RE.search(cmd or ""))
+
+
 def _check_unsafe_powershell(cmd: str) -> Optional[str]:
     """Fail fast on known blind/hanging PowerShell patterns before spawning a 90s shell."""
     low = (cmd or "").lower()
@@ -276,16 +289,38 @@ PC_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
         "name": "run_powershell",
         "description": (
             "Execute a PowerShell command on Windows PC and return stdout/stderr. "
+            "Reuses ONE persistent terminal window by default (`session='default'`) so sequential commands share folder/env state without popping new windows. "
+            "Slow installs/clones (`irm ... | iex`, `git clone`, `pip install`, `npm install`) automatically stay alive up to 10 min without cutting off mid-download and detach to background cleanly; "
+            "NEVER kill or re-run an active install — call `run_powershell(action='status')` to check live progress or `action='wait'` to wait for completion. "
             "Gather info with shallow `-Depth 2` checks first (never unbounded `-Recurse` on AppData/UserProfile), "
-            "never guess unknown package names (use `web_search` first), and ALWAYS verify changes afterward."
+            "never guess unknown package names/URLs (use `web_search` / `fetch_webpage` first), and ALWAYS verify changes afterward."
         ),
         "parameters": {
             "type": "OBJECT",
             "properties": {
                 "command": {"type": "STRING"},
+                "action": {
+                    "type": "STRING",
+                    "description": "Optional: 'run' (default), 'status' (read running/latest job output without new terminal), 'wait', or 'kill'.",
+                },
+                "session": {
+                    "type": "STRING",
+                    "description": "Terminal session name (default 'default'). Reuse 'default' unless a separate parallel shell is truly needed.",
+                },
+                "newTerminal": {
+                    "type": "BOOLEAN",
+                    "description": "Only set true to open a separate terminal window instead of reusing the existing one.",
+                },
+                "background": {
+                    "type": "BOOLEAN",
+                    "description": "Set true to run long installs/builds in background immediately and return jobId.",
+                },
+                "jobId": {
+                    "type": "STRING",
+                    "description": "Job ID for action='status', 'wait', or 'kill'.",
+                },
                 "timeoutSec": {"type": "INTEGER"},
             },
-            "required": ["command"],
         },
     },
     {
@@ -813,6 +848,8 @@ class PcController:
         approval_level=None,
         on_progress=None,
         on_command_stream: Optional[Callable[[str, str], None]] = None,
+        on_background_ps_event: Optional[Callable[[Optional[int], str, Dict[str, Any]], None]] = None,
+        active_cmd_id_getter: Optional[Callable[[], Optional[int]]] = None,
         visible_shell: bool = False,
         audit_log_path=None,
         ui_retry_attempts: int = UI_RETRY_ATTEMPTS,
@@ -829,7 +866,13 @@ class PcController:
         self.approval_level = approval_level
         self.on_progress = on_progress or (lambda text: None)
         self.on_command_stream = on_command_stream
+        self.on_background_ps_event = on_background_ps_event
+        self.active_cmd_id_getter = active_cmd_id_getter
         self.visible_shell = visible_shell
+        self._ps_lock = threading.Lock()
+        self._ps_sessions: Dict[str, Dict[str, Any]] = {}
+        self._ps_jobs: Dict[str, Dict[str, Any]] = {}
+        self._ps_job_seq = 0
         self.approval = ApprovalDialog()
         self.audit = ApprovalAudit(path=audit_log_path)
         self._last_elements: Dict[str, Dict[str, Any]] = {}
@@ -1491,18 +1534,7 @@ class PcController:
                 return {"ok": True, "url": url, **v}
 
             if name == "run_powershell":
-                cmd = str(args.get("command", ""))
-                guard_err = _check_unsafe_powershell(cmd)
-                if guard_err:
-                    return {
-                        "ok": False,
-                        "blocked": True,
-                        "failureReason": guard_err,
-                        "error": guard_err,
-                    }
-                timeout_sec = max(30, min(180, int(args.get("timeoutSec", 90) or 90)))
-                visible = bool(self.visible_shell and not args.get("hidden"))
-                return self._run_powershell_live(cmd, timeout_sec, visible=visible)
+                return self._handle_run_powershell(args)
 
             if name == "list_directory":
                 raw_path = str(args.get("path", ".") or ".").strip()
@@ -2274,8 +2306,527 @@ class PcController:
             except Exception:
                 pass
 
-    def _run_powershell_live(self, cmd: str, timeout_sec: int, visible: bool = False) -> Dict[str, Any]:
-        """Run PowerShell with refreshed Windows PATH, live output streaming, visible console when enabled, and process-tree timeout kill."""
+    def close(self) -> None:
+        """Close persistent PowerShell sessions cleanly."""
+        with self._ps_lock:
+            sessions = list(self._ps_sessions.values())
+            self._ps_sessions.clear()
+        for sess in sessions:
+            self._cleanup_ps_session(sess)
+
+    def _cleanup_ps_session(self, sess: Dict[str, Any]) -> None:
+        try:
+            sess_dir = sess.get("dir")
+            if sess_dir and os.path.isdir(sess_dir):
+                with open(os.path.join(sess_dir, "stop.flag"), "w", encoding="utf-8") as f:
+                    f.write("stop")
+        except Exception:
+            pass
+        proc = sess.get("proc")
+        if proc is not None and proc.poll() is None:
+            self._kill_proc_tree(proc)
+        sess_dir = sess.get("dir")
+        if sess_dir and os.path.isdir(sess_dir):
+            shutil.rmtree(sess_dir, ignore_errors=True)
+
+    def _ensure_ps_session(self, session_name: str, visible: bool) -> Dict[str, Any]:
+        safe = re.sub(r"[^a-zA-Z0-9_-]", "_", (session_name or "default").strip())[:24] or "default"
+        stale: Optional[Dict[str, Any]] = None
+        with self._ps_lock:
+            existing = self._ps_sessions.get(safe)
+            if existing is not None:
+                proc = existing.get("proc")
+                if proc is not None and proc.poll() is None and existing.get("visible") == visible:
+                    return existing
+                stale = self._ps_sessions.pop(safe, None)
+        if stale is not None:
+            self._cleanup_ps_session(stale)
+
+        sess_dir = tempfile.mkdtemp(prefix=f"rose_ps_sess_{safe}_")
+        host_script = os.path.join(sess_dir, "host.ps1")
+        sess_label = safe.replace("'", "''")
+        dir_lit = sess_dir.replace("'", "''")
+        ps_host_code = (
+            f"$__sessDir = '{dir_lit}'\n"
+            f"$__sessName = '{sess_label}'\n"
+            "$ProgressPreference = 'SilentlyContinue'\n"
+            "$env:GIT_TERMINAL_PROMPT = '0'\n"
+            "try { $Host.UI.RawUI.WindowTitle = \"Elora Terminal [$__sessName] (Ready)\" } catch {}\n"
+            "Write-Host \"=== Elora Persistent Terminal [$__sessName] (reused across commands) ===\" -ForegroundColor DarkCyan\n"
+            "while ($true) {\n"
+            "  if (Test-Path (Join-Path $__sessDir 'stop.flag')) { break }\n"
+            "  $reqs = @(Get-ChildItem -Path $__sessDir -Filter 'req_*.json' -ErrorAction SilentlyContinue | Sort-Object Name)\n"
+            "  if ($reqs.Count -gt 0) {\n"
+            "    $reqFile = $reqs[0]\n"
+            "    try {\n"
+            "      $req = Get-Content -Path $reqFile.FullName -Raw -Encoding UTF8 | ConvertFrom-Json\n"
+            "      try { $Host.UI.RawUI.WindowTitle = \"Elora Terminal [$__sessName] > $($req.preview)\" } catch {}\n"
+            "      try {\n"
+            "        $mPath = [Environment]::GetEnvironmentVariable('Path', 'Machine')\n"
+            "        $uPath = [Environment]::GetEnvironmentVariable('Path', 'User')\n"
+            "        $extra = @(\"$env:LOCALAPPDATA\\hermes\\bin\", \"$env:USERPROFILE\\.local\\bin\") | Where-Object { $_ -and (Test-Path $_) }\n"
+            "        $allParts = @($mPath, $uPath) + $extra + @($env:Path)\n"
+            "        $env:Path = (($allParts -join ';') -split ';' | Where-Object { $_ } | Select-Object -Unique) -join ';'\n"
+            "      } catch {}\n"
+            "      Write-Host (\"`nPS [$($PWD.Path)]> \" + $req.command) -ForegroundColor Cyan\n"
+            "      $__code = 0\n"
+            "      try {\n"
+            "        $global:LASTEXITCODE = 0\n"
+            "        $ErrorActionPreference = 'Continue'\n"
+            "        & $req.cmdFile *>&1 | Tee-Object -FilePath $req.logFile\n"
+            "        if ($LASTEXITCODE -and [int]$LASTEXITCODE -ne 0) { $__code = [int]$LASTEXITCODE }\n"
+            "        elseif (-not $?) { $__code = 1 }\n"
+            "      } catch {\n"
+            "        ($_ | Out-String) | Out-File -FilePath $req.logFile -Append -Encoding utf8\n"
+            "        Write-Host $_ -ForegroundColor Red\n"
+            "        $__code = 1\n"
+            "      }\n"
+            "      $doneTmp = $req.doneFile + '.tmp'\n"
+            "      [IO.File]::WriteAllText($doneTmp, [string]$__code)\n"
+            "      Move-Item -Path $doneTmp -Destination $req.doneFile -Force\n"
+            "    } catch {\n"
+            "      Write-Host \"Host error: $_\" -ForegroundColor Red\n"
+            "    } finally {\n"
+            "      Remove-Item -Path $reqFile.FullName -Force -ErrorAction SilentlyContinue\n"
+            "      try { $Host.UI.RawUI.WindowTitle = \"Elora Terminal [$__sessName] (Ready)\" } catch {}\n"
+            "    }\n"
+            "  }\n"
+            "  Start-Sleep -Milliseconds 100\n"
+            "}\n"
+        )
+        with open(host_script, "w", encoding="utf-8") as f:
+            f.write(ps_host_code)
+
+        flags = 0
+        if os.name == "nt":
+            flags = (
+                getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+                if visible
+                else getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            )
+        ps_args = ["powershell", "-NoProfile", "-NoExit", "-ExecutionPolicy", "Bypass", "-File", host_script]
+        if not visible:
+            ps_args.insert(2, "-NonInteractive")
+        proc = subprocess.Popen(
+            ps_args,
+            stdin=None if visible else subprocess.DEVNULL,
+            creationflags=flags,
+        )
+        sess = {
+            "name": safe,
+            "dir": sess_dir,
+            "proc": proc,
+            "visible": visible,
+            "active_job": None,
+            "last_job": None,
+        }
+        with self._ps_lock:
+            self._ps_sessions[safe] = sess
+        return sess
+
+    def _sync_ps_job_state(self, job: Dict[str, Any]) -> None:
+        if not job.get("running"):
+            return
+        done_file = job.get("done_file", "")
+        if done_file and os.path.isfile(done_file):
+            code = 0
+            try:
+                with open(done_file, "r", encoding="utf-8") as ef:
+                    code = int(ef.read().strip())
+            except Exception:
+                pass
+            job["exitCode"] = code
+            job["running"] = False
+            job["done"] = True
+            job["ended_mono"] = time.monotonic()
+            sess = job.get("session_ref")
+            if sess is not None:
+                with self._ps_lock:
+                    if sess.get("active_job") is job:
+                        sess["active_job"] = None
+            return
+        proc = job.get("session_proc")
+        if proc is not None and proc.poll() is not None:
+            job["running"] = False
+            job["done"] = True
+            job["exitCode"] = proc.returncode if proc.returncode not in (None, 0) else 1
+            job["error"] = "Terminal window was closed before the command finished."
+            job["ended_mono"] = time.monotonic()
+            sess = job.get("session_ref")
+            if sess is not None:
+                with self._ps_lock:
+                    if sess.get("active_job") is job:
+                        sess["active_job"] = None
+
+    def _finish_ps_job_result(self, job: Dict[str, Any]) -> Dict[str, Any]:
+        final_out = self._decode_ps_log(job["log_file"])
+        if job.get("timedOut"):
+            return {
+                "ok": False,
+                "timedOut": True,
+                "jobId": job["jobId"],
+                "session": job["session"],
+                "failureReason": job.get("failureReason") or f"PowerShell command timed out.",
+                "stdout": final_out[-4000:],
+                "stderr": "",
+            }
+        exit_code = int(job.get("exitCode") or 0)
+        reason = str(job.get("error") or "")
+        if not reason and exit_code:
+            low_out = final_out.lower()
+            conflict = "not a clean git checkout" in low_out or "already exists" in low_out
+            reason = (
+                "An existing directory conflicts with this install."
+                if conflict
+                else f"PowerShell exited with code {exit_code}."
+            )
+        return {
+            "ok": exit_code == 0 and not job.get("error"),
+            "failureReason": reason,
+            "exitCode": exit_code,
+            "jobId": job["jobId"],
+            "session": job["session"],
+            "stdout": final_out[-4000:],
+            "stderr": "",
+        }
+
+    def _watch_background_ps_job(self, job: Dict[str, Any]) -> None:
+        last_sent = job.get("last_sent", "")
+        last_progress = job.get("last_progress_at", time.monotonic())
+        idle_limit = float(job.get("idle_timeout_sec", 150))
+        wall_deadline = float(job.get("wall_deadline", time.monotonic() + 600))
+        while True:
+            self._sync_ps_job_state(job)
+            text = self._decode_ps_log(job["log_file"])
+            now = time.monotonic()
+            if text != last_sent:
+                last_sent = text
+                last_progress = now
+                job["last_sent"] = text
+                job["last_progress_at"] = now
+                if self.on_background_ps_event and job.get("cmd_id") is not None:
+                    try:
+                        self.on_background_ps_event(job["cmd_id"], "stream", {"stdout": text[-4000:], "stderr": ""})
+                    except Exception:
+                        pass
+            if not job["running"]:
+                break
+            if (now - last_progress) >= idle_limit or now >= wall_deadline:
+                job["timedOut"] = True
+                job["running"] = False
+                job["done"] = True
+                job["failureReason"] = (
+                    f"Background command {job['jobId']} timed out (idle {int(now - last_progress)}s)."
+                )
+                sess = job.get("session_ref")
+                if sess is not None:
+                    self._cleanup_ps_session(sess)
+                    with self._ps_lock:
+                        self._ps_sessions.pop(sess["name"], None)
+                        sess["active_job"] = None
+                break
+            time.sleep(0.4)
+
+        res = self._finish_ps_job_result(job)
+        if self.on_background_ps_event and job.get("cmd_id") is not None:
+            try:
+                self.on_background_ps_event(
+                    job["cmd_id"],
+                    "finish",
+                    {
+                        "result": res,
+                        "jobId": job["jobId"],
+                        "session": job["session"],
+                        "preview": job["preview"],
+                        "durationMs": max(0, int((time.monotonic() - job["started_mono"]) * 1000)),
+                    },
+                )
+            except Exception:
+                pass
+
+    def _handle_run_powershell(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        action = str(args.get("action") or "run").strip().lower()
+        session_name = str(args.get("session") or "default").strip() or "default"
+        if args.get("newTerminal") and session_name == "default":
+            with self._ps_lock:
+                session_name = f"term_{len(self._ps_sessions) + 1}"
+        job_id_arg = str(args.get("jobId") or "").strip()
+
+        if action in ("status", "tail", "wait", "kill"):
+            with self._ps_lock:
+                job = self._ps_jobs.get(job_id_arg) if job_id_arg else None
+                if job is None:
+                    sess = self._ps_sessions.get(session_name)
+                    if sess:
+                        job = sess.get("active_job") or sess.get("last_job")
+                if job is None and self._ps_jobs:
+                    job = list(self._ps_jobs.values())[-1]
+            if job is None:
+                return {"ok": False, "error": "No PowerShell jobs recorded yet."}
+
+            self._sync_ps_job_state(job)
+            if action == "kill":
+                sess = job.get("session_ref")
+                if job["running"] and sess is not None:
+                    self._cleanup_ps_session(sess)
+                    with self._ps_lock:
+                        self._ps_sessions.pop(sess["name"], None)
+                        sess["active_job"] = None
+                    job["running"] = False
+                    job["done"] = True
+                    job["error"] = "Killed by user/agent request."
+                return {
+                    "ok": True,
+                    "killed": True,
+                    "jobId": job["jobId"],
+                    "session": job["session"],
+                    "stdout": self._decode_ps_log(job["log_file"])[-4000:],
+                }
+
+            if action == "wait" and job["running"]:
+                wait_sec = max(5, min(600, int(args.get("timeoutSec", 90) or 90)))
+                deadline = time.monotonic() + wait_sec
+                while job["running"] and time.monotonic() < deadline:
+                    self._sync_ps_job_state(job)
+                    if not job["running"]:
+                        break
+                    time.sleep(0.25)
+
+            self._sync_ps_job_state(job)
+            out_tail = self._decode_ps_log(job["log_file"])[-4000:]
+            if job["running"]:
+                return {
+                    "ok": True,
+                    "runningInBackground": True,
+                    "running": True,
+                    "verified": False,
+                    "jobId": job["jobId"],
+                    "session": job["session"],
+                    "elapsedSec": round(time.monotonic() - job["started_mono"], 1),
+                    "stdout": out_tail,
+                    "note": (
+                        f"Job {job['jobId']} is STILL RUNNING in terminal '{job['session']}'. "
+                        "Do NOT claim it completed and do NOT kill/restart it."
+                    ),
+                }
+            res = self._finish_ps_job_result(job)
+            res["running"] = False
+            res["elapsedSec"] = round((job.get("ended_mono") or time.monotonic()) - job["started_mono"], 1)
+            return res
+
+        cmd = str(args.get("command", ""))
+        if not cmd.strip():
+            return {"ok": False, "error": "PowerShell command is required."}
+        guard_err = _check_unsafe_powershell(cmd)
+        if guard_err:
+            return {
+                "ok": False,
+                "blocked": True,
+                "failureReason": guard_err,
+                "error": guard_err,
+            }
+
+        raw_timeout = args.get("timeoutSec")
+        is_long = _is_long_running_ps_cmd(cmd)
+        timeout_sec = max(30, min(600, int(raw_timeout or (180 if is_long else 120))))
+        visible = bool(self.visible_shell and not args.get("hidden"))
+        bg_arg = args.get("background")
+        cmd_id = self.active_cmd_id_getter() if self.active_cmd_id_getter else None
+        with self._ps_lock:
+            existing_sess = self._ps_sessions.get(session_name)
+            active_j = existing_sess.get("active_job") if existing_sess else None
+            has_active_bg = bool(active_j and active_j.get("running"))
+
+        if not visible and not bg_arg and not has_active_bg:
+            return self._run_powershell_live(
+                cmd,
+                timeout_sec,
+                visible=False,
+                is_long=is_long,
+            )
+
+        return self._run_powershell_persistent(
+            cmd=cmd,
+            session_name=session_name,
+            idle_timeout_sec=timeout_sec,
+            visible=visible,
+            is_long=is_long,
+            background=bg_arg,
+            cmd_id=cmd_id,
+        )
+
+    def _run_powershell_persistent(
+        self,
+        cmd: str,
+        session_name: str,
+        idle_timeout_sec: int,
+        visible: bool,
+        is_long: bool,
+        background: Optional[bool],
+        cmd_id: Optional[int],
+    ) -> Dict[str, Any]:
+        sess = self._ensure_ps_session(session_name, visible=visible)
+        with self._ps_lock:
+            active_job = sess.get("active_job")
+        if active_job is not None:
+            # Brief grace wait in case previous command is finishing right now
+            grace_end = time.monotonic() + 2.0
+            while time.monotonic() < grace_end:
+                self._sync_ps_job_state(active_job)
+                if not active_job["running"]:
+                    break
+                time.sleep(0.1)
+            self._sync_ps_job_state(active_job)
+            if active_job["running"]:
+                return {
+                    "ok": False,
+                    "terminalBusy": True,
+                    "session": sess["name"],
+                    "jobId": active_job["jobId"],
+                    "elapsedSec": round(time.monotonic() - active_job["started_mono"], 1),
+                    "stdout": self._decode_ps_log(active_job["log_file"])[-4000:],
+                    "failureReason": (
+                        f"Terminal '{sess['name']}' is currently running '{active_job['preview']}' "
+                        f"({active_job['jobId']}). Do NOT kill or re-run it; call run_powershell(action='status') "
+                        "to check progress or run_powershell(action='wait')."
+                    ),
+                }
+
+        with self._ps_lock:
+            self._ps_job_seq += 1
+            job_id = f"ps_{self._ps_job_seq:04d}"
+        sess_dir = sess["dir"]
+        cmd_file = os.path.join(sess_dir, f"cmd_{job_id}.ps1")
+        log_file = os.path.join(sess_dir, f"out_{job_id}.log")
+        done_file = os.path.join(sess_dir, f"done_{job_id}.txt")
+        req_tmp = os.path.join(sess_dir, f"req_{job_id}.json.tmp")
+        req_file = os.path.join(sess_dir, f"req_{job_id}.json")
+        preview = (cmd.splitlines()[0] if cmd else "PowerShell").replace('"', "'")[:70]
+
+        with open(cmd_file, "w", encoding="utf-8") as cf:
+            cf.write(cmd + "\n")
+        with open(req_tmp, "w", encoding="utf-8") as rf:
+            json.dump(
+                {
+                    "jobId": job_id,
+                    "command": cmd,
+                    "preview": preview,
+                    "cmdFile": cmd_file,
+                    "logFile": log_file,
+                    "doneFile": done_file,
+                },
+                rf,
+            )
+
+        max_wall_sec = max(idle_timeout_sec, 600 if is_long or background else idle_timeout_sec * 2)
+        now = time.monotonic()
+        job: Dict[str, Any] = {
+            "jobId": job_id,
+            "session": sess["name"],
+            "session_ref": sess,
+            "session_proc": sess["proc"],
+            "cmd_id": cmd_id,
+            "preview": preview,
+            "log_file": log_file,
+            "done_file": done_file,
+            "running": True,
+            "done": False,
+            "exitCode": None,
+            "timedOut": False,
+            "error": "",
+            "started_mono": now,
+            "ended_mono": None,
+            "last_sent": "",
+            "last_progress_at": now,
+            "idle_timeout_sec": idle_timeout_sec,
+            "wall_deadline": now + max_wall_sec,
+        }
+        with self._ps_lock:
+            sess["active_job"] = job
+            sess["last_job"] = job
+            self._ps_jobs[job_id] = job
+            if len(self._ps_jobs) > 40:
+                oldest = next(iter(self._ps_jobs))
+                if not self._ps_jobs[oldest].get("running"):
+                    self._ps_jobs.pop(oldest, None)
+
+        os.replace(req_tmp, req_file)
+
+        detach_after: Optional[float] = None
+        if background is True:
+            detach_after = 5.0
+        elif background is None and visible and is_long:
+            detach_after = 35.0
+
+        last_sent = ""
+        last_emit = 0.0
+        last_progress = now
+        while True:
+            self._sync_ps_job_state(job)
+            now = time.monotonic()
+            text = self._decode_ps_log(log_file)
+            if text != last_sent:
+                last_progress = now
+                job["last_progress_at"] = now
+                if self.on_command_stream and (not job["running"] or (now - last_emit) >= 0.25):
+                    last_sent = text
+                    last_emit = now
+                    job["last_sent"] = text
+                    try:
+                        self.on_command_stream(text[-4000:], "")
+                    except Exception:
+                        pass
+            if not job["running"]:
+                return self._finish_ps_job_result(job)
+
+            if detach_after is not None and (now - job["started_mono"]) >= detach_after:
+                job["last_sent"] = text
+                watcher = threading.Thread(
+                    target=self._watch_background_ps_job,
+                    args=(job,),
+                    daemon=True,
+                    name=f"RosePsWatch_{job_id}",
+                )
+                watcher.start()
+                return {
+                    "ok": True,
+                    "runningInBackground": True,
+                    "verified": False,
+                    "jobId": job_id,
+                    "session": sess["name"],
+                    "elapsedSec": round(now - job["started_mono"], 1),
+                    "stdout": text[-4000:],
+                    "stderr": "",
+                    "note": (
+                        f"Command is STILL RUNNING in persistent terminal '{sess['name']}' (jobId={job_id}). "
+                        "Do NOT kill it and do NOT say it completed; use run_powershell(action='status') to check progress."
+                    ),
+                }
+
+            if (now - last_progress) >= idle_timeout_sec or now >= job["wall_deadline"]:
+                job["timedOut"] = True
+                job["running"] = False
+                job["done"] = True
+                job["failureReason"] = (
+                    f"PowerShell command timed out after {int(now - last_progress)}s with no output."
+                )
+                self._cleanup_ps_session(sess)
+                with self._ps_lock:
+                    self._ps_sessions.pop(sess["name"], None)
+                    sess["active_job"] = None
+                return self._finish_ps_job_result(job)
+            time.sleep(0.15)
+
+    def _run_powershell_live(
+        self,
+        cmd: str,
+        timeout_sec: int,
+        visible: bool = False,
+        is_long: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """Run PowerShell with refreshed Windows PATH, live output streaming, activity-aware timeout, and process-tree timeout kill."""
+        if is_long is None:
+            is_long = _is_long_running_ps_cmd(cmd)
         with tempfile.TemporaryDirectory(prefix="rose_ps_", ignore_cleanup_errors=True) as tmp_dir:
             script_path = os.path.join(tmp_dir, "run.ps1")
             log_path = os.path.join(tmp_dir, "out.log")
@@ -2329,7 +2880,8 @@ class PcController:
                 creationflags=flags,
             )
 
-            deadline = time.monotonic() + timeout_sec
+            last_progress = time.monotonic()
+            wall_deadline = last_progress + max(timeout_sec, 600 if is_long else timeout_sec * 2)
             last_sent = ""
             last_emit = 0.0
             timed_out = False
@@ -2337,16 +2889,18 @@ class PcController:
                 rc = proc.poll()
                 now = time.monotonic()
                 text = self._decode_ps_log(log_path)
-                if self.on_command_stream and text != last_sent and (rc is not None or (now - last_emit) >= 0.25):
-                    last_sent = text
-                    last_emit = now
-                    try:
-                        self.on_command_stream(text[-4000:], "")
-                    except Exception:
-                        pass
+                if text != last_sent:
+                    last_progress = now
+                    if self.on_command_stream and (rc is not None or (now - last_emit) >= 0.25):
+                        last_sent = text
+                        last_emit = now
+                        try:
+                            self.on_command_stream(text[-4000:], "")
+                        except Exception:
+                            pass
                 if rc is not None:
                     break
-                if now >= deadline:
+                if (now - last_progress) >= timeout_sec or now >= wall_deadline:
                     timed_out = True
                     self._kill_proc_tree(proc)
                     break

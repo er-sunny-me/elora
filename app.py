@@ -304,6 +304,15 @@ def _annotate_tool_result(name: str, args: Optional[Dict[str, Any]], res: Dict[s
             "THIS ACTION FAILED OR DID NOT COMPLETE. Do NOT tell the user it succeeded; explain the failure or recover cleanly.",
         )
         return res
+    if res.get("runningInBackground"):
+        res["verified"] = False
+        res["actionCompleted"] = False
+        res["doNotClaimDone"] = True
+        res.setdefault(
+            "verificationNote",
+            "Command is STILL RUNNING in background in the persistent terminal. Do NOT claim completion and do NOT kill/restart it; call run_powershell(action='status') to check progress.",
+        )
+        return res
     if res.get("verified") is False and name in _UNVERIFIED_UI_TOOLS:
         res["verificationRequired"] = True
         res["doNotClaimDone"] = True
@@ -438,6 +447,8 @@ class RosePcBackend:
             approval_level=lambda: self.settings.approval_level,
             on_progress=self._tool_progress,
             on_command_stream=self._on_command_stream,
+            on_background_ps_event=self._on_background_ps_event,
+            active_cmd_id_getter=lambda: getattr(self._stream_tls, "cmd_id", None),
             visible_shell=True,
             browser_provider=self.browser_provider,
             on_profile_change=self.set_chrome_profile,
@@ -1062,7 +1073,7 @@ class RosePcBackend:
             self._reset_stream_logs()
             self._set_state("acting", f"Executing {name}...")
             res, cmd_preview, duration_ms, stdout, stderr, exit_code = self._run_tracked_tool("Voice", name, args)
-            status = "✓" if res.get("ok") else "✗"
+            status = "⏳" if res.get("runningInBackground") else ("✓" if res.get("ok") else "✗")
             reason = ""
             cur_level = getattr(getattr(self, "settings", None), "approval_level", "balanced")
             if res.get("declined") and res.get("approval") == "declined":
@@ -1478,6 +1489,11 @@ class RosePcBackend:
         self.stop_session()
         if getattr(self, "intelligence", None) is not None:
             self.intelligence.stop()
+        if getattr(self, "controller", None) is not None:
+            try:
+                self.controller.close()
+            except Exception:
+                pass
 
     def _start_global_hotkey(self) -> None:
         try:
@@ -1717,6 +1733,10 @@ class RosePcBackend:
         cmd_id = getattr(self._stream_tls, "cmd_id", None)
         if cmd_id is None:
             return
+        self._update_command_output(cmd_id, stdout, stderr)
+
+    def _update_command_output(self, cmd_id: int, stdout: str, stderr: str) -> None:
+        self._ensure_commands()
         lock = getattr(self, "_lock", None) or nullcontext()
         updated: Optional[Dict[str, Any]] = None
         with lock:
@@ -1728,6 +1748,37 @@ class RosePcBackend:
                     break
         if updated is not None and getattr(self, "_ws_loop", None) is not None:
             self._broadcast({"type": "command", "command": updated})
+
+    def _on_background_ps_event(self, cmd_id: Optional[int], event_type: str, payload: Dict[str, Any]) -> None:
+        if cmd_id is None:
+            return
+        if event_type == "stream":
+            self._update_command_output(cmd_id, str(payload.get("stdout") or ""), str(payload.get("stderr") or ""))
+            return
+        if event_type == "finish":
+            res = payload.get("result") if isinstance(payload.get("result"), dict) else {}
+            duration_ms = int(payload.get("durationMs") or 0)
+            stdout, _, exit_code, summary = self._record_command_finish(cmd_id, res, duration_ms)
+            ok = bool(res.get("ok"))
+            icon = "✓" if ok else "✗"
+            job_id = str(payload.get("jobId") or "")
+            preview = str(payload.get("preview") or "")
+            self._append_log(
+                "Action",
+                f"{icon} run_powershell ({job_id}) finished (exit {exit_code if exit_code is not None else 0}): {summary}",
+                kind="action",
+            )
+            if (
+                getattr(self, "live_client", None) is not None
+                and getattr(self.live_client, "is_connected", False)
+                and getattr(self, "_audio_owner", None) is not None
+            ):
+                tail = (stdout or "").strip().splitlines()[-3:]
+                tail_str = " | ".join(tail)[:280]
+                self.live_client.send_text_threadsafe(
+                    f"[BACKGROUND TERMINAL UPDATE] PowerShell job {job_id} ('{preview}') finished with ok={ok}, exitCode={exit_code}. "
+                    f"Output tail: {tail_str}. Verify the final state cleanly and update the user honestly."
+                )
 
     def _record_command_start(self, source: str, name: str, command: str) -> Dict[str, Any]:
         self._ensure_commands()
@@ -1765,7 +1816,10 @@ class RosePcBackend:
             next((c["tool"] for c in reversed(self._commands) if c["id"] == entry_id), ""),
             res,
         )
-        if isinstance(res, dict) and (res.get("declined") or res.get("blocked")):
+        if isinstance(res, dict) and res.get("runningInBackground"):
+            status = "running"
+            summary = f"Running in terminal '{res.get('session') or 'default'}' ({res.get('jobId') or 'bg'})..."
+        elif isinstance(res, dict) and (res.get("declined") or res.get("blocked")):
             status = "blocked"
         elif isinstance(res, dict) and res.get("ok"):
             status = "ok"

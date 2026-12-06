@@ -297,3 +297,91 @@ $form.Add_Shown({ [Console]::WriteLine($form.Handle.ToInt64()); [Console]::Out.F
         self.assertFalse(fail["ok"])
         self.assertEqual(fail["exitCode"], 7)
         self.assertIn("oops", fail["stdout"])
+
+    def test_persistent_powershell_reuses_same_session_and_background_status(self):
+        events = []
+        ctrl = PcController(
+            lambda: False,
+            lambda _: None,
+            on_background_ps_event=lambda cid, etype, payload: events.append((cid, etype, payload)),
+            active_cmd_id_getter=lambda: 99,
+            visible_shell=False,
+        )
+        try:
+            # First background=False call with persistent session="test_persist" (forced via explicit background=False + session)
+            # Wait: persistent session triggers when visible=True OR background is explicitly True/False?
+            # Let's exercise visible_shell=True? No, visible_shell=True pops a console window during headless tests!
+            # Instead call _run_powershell_persistent directly with visible=False so no GUI window flashes in tests.
+            r1 = ctrl._run_powershell_persistent(
+                "$env:ROSE_PERSIST_VAR='kept_42'; Set-Location $env:TEMP; Write-Output $PWD.Path; exit 7",
+                session_name="t_reuse",
+                idle_timeout_sec=30,
+                visible=False,
+                is_long=False,
+                background=False,
+                cmd_id=10,
+            )
+            self.assertFalse(r1["ok"])
+            self.assertEqual(r1["exitCode"], 7)
+            self.assertEqual(r1["session"], "t_reuse")
+
+            # Follow-up command on the SAME persistent host still runs after exit 7 AND remembers env & PWD
+            r2 = ctrl._run_powershell_persistent(
+                "Write-Output \"VAR=$($env:ROSE_PERSIST_VAR)\"; Write-Output \"PWD=$($PWD.Path)\"",
+                session_name="t_reuse",
+                idle_timeout_sec=30,
+                visible=False,
+                is_long=False,
+                background=False,
+                cmd_id=11,
+            )
+            self.assertTrue(r2["ok"], r2)
+            self.assertEqual(r2["exitCode"], 0)
+            self.assertIn("VAR=kept_42", r2["stdout"])
+
+            # Background command detaches cleanly without killing, supports status, guards busy terminal, and finishes via wait
+            bg = ctrl.execute(
+                "run_powershell",
+                {
+                    "command": "Write-Output 'step1'; Start-Sleep -Seconds 9; Write-Output 'step2_done'",
+                    "session": "t_bg",
+                    "background": True,
+                },
+            )
+            self.assertTrue(bg.get("ok"), bg)
+            self.assertTrue(bg.get("runningInBackground"), bg)
+            self.assertIs(bg.get("verified"), False)
+            job_id = bg["jobId"]
+
+            # Same busy terminal refuses collision instead of killing the active job
+            busy = ctrl.execute("run_powershell", {"command": "Write-Output 'collision'", "session": "t_bg", "background": False})
+            self.assertFalse(busy["ok"])
+            self.assertTrue(busy.get("terminalBusy"), busy)
+
+            # Status check returns live progress without spawning a new terminal
+            st = ctrl.execute("run_powershell", {"action": "status", "session": "t_bg", "jobId": job_id})
+            self.assertIn("step1", st.get("stdout", ""))
+            self.assertTrue(st.get("running"))
+
+            # Wait completes cleanly
+            done = ctrl.execute("run_powershell", {"action": "wait", "session": "t_bg", "jobId": job_id, "timeoutSec": 20})
+            self.assertTrue(done["ok"], done)
+            self.assertEqual(done["exitCode"], 0)
+            self.assertIn("step2_done", done["stdout"])
+        finally:
+            ctrl.close()
+
+    def test_running_in_background_annotation_prevents_premature_claim(self):
+        ann = _annotate_tool_result(
+            "run_powershell",
+            {"command": "irm https://example.com/install.ps1 | iex"},
+            {"ok": True, "runningInBackground": True, "jobId": "ps_0001"},
+        )
+        self.assertIs(ann["verified"], False)
+        self.assertIs(ann["actionCompleted"], False)
+        self.assertTrue(ann["doNotClaimDone"])
+        self.assertIn("STILL RUNNING", ann["verificationNote"])
+
+        prompt = GeminiLivePcClient()._build_system_prompt(PcSettings())
+        self.assertIn("REUSE ONE PERSISTENT TERMINAL", prompt)
+        self.assertIn("runningInBackground: true", prompt)

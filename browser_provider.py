@@ -486,6 +486,16 @@ class BrowserProvider:
         ref = _normalize_ref(target) or "body"
         res = self._run(["get", "text", ref], timeout=25)
         if not res.get("ok"):
+            if ref == "body":
+                snap = self.snapshot(interactive=False, compact=True)
+                snap_text = str(snap.get("snapshot") or "").strip()
+                if snap.get("ok") and snap_text:
+                    return {
+                        "ok": True,
+                        "provider": "agent-browser-snapshot",
+                        "target": ref,
+                        "text": snap_text[:max_chars],
+                    }
             return res
         data = res.get("data") or {}
         text = str(data.get("text") or res.get("stdout") or "")
