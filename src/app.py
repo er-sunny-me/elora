@@ -68,7 +68,7 @@ from src.core.workspace_manager import (
 from src.core.paths import AVATAR_2D_DIR, REPO_ROOT, WEB_DIST_DIR
 from src.intelligence.compaction import TranscriptCompactor
 from src.intelligence.hooks import HookRegistry
-from src.intelligence.session_store import TextSessionStore
+from src.intelligence.session_store import DEFAULT_SESSION_ID, TextSessionStore
 
 logger = logging.getLogger(__name__)
 
@@ -506,6 +506,10 @@ class RosePcBackend:
         self._session_store = TextSessionStore()
         self._session_restored = False
         self._session_saved_at: Optional[float] = None
+        # Multi-session (Run 76, OpenClaw sessionId model): Mercury +
+        # Telegram share one *active* text session; /new, the dashboard
+        # and Telegram can switch it — older sessions stay on disk.
+        self._active_text_session_id = DEFAULT_SESSION_ID
         self._restore_text_session()
         self.memory_store.intelligence_engine = self.intelligence
         self.consolidator = MemoryConsolidatorAgent(
@@ -573,6 +577,7 @@ class RosePcBackend:
             on_status=self._telegram_status_summary,
             on_screenshot=self._telegram_screenshot_bytes,
             on_battle=self._telegram_execute_battle,
+            on_session_command=self._telegram_session_command,
             on_log=lambda who, msg: self._append_log(who, msg, kind="chat"),
         )
         self.cron_scheduler = PcCronScheduler(
@@ -2160,6 +2165,7 @@ class RosePcBackend:
                 "commands": list(getattr(self, "_commands", ())),
                 "compaction": self._compactor.get_stats(),
                 "textSession": {
+                    "sessionId": getattr(self, "_active_text_session_id", DEFAULT_SESSION_ID),
                     "restored": getattr(self, "_session_restored", False),
                     "messages": len(self._text_history),
                     "savedAt": getattr(self, "_session_saved_at", None),
@@ -2295,7 +2301,7 @@ class RosePcBackend:
         )
 
     # -- text-history session persistence (Run 73, OpenClaw) ---------
-    def _restore_text_session(self) -> None:
+    def _restore_text_session(self, session_id: Optional[str] = None) -> None:
         """Restore the text session (history + compaction checkpoint)
         saved by an earlier process. Never raises — a missing or bad
         file just means an empty history, exactly like a fresh boot."""
@@ -2303,16 +2309,21 @@ class RosePcBackend:
             store = getattr(self, "_session_store", None)
             if store is None:
                 return
-            state = store.load()
+            active = session_id or getattr(
+                self, "_active_text_session_id", DEFAULT_SESSION_ID
+            )
+            state = store.load(active)
             if not state:
                 return
             compactor = getattr(self, "_compactor", None)
             if compactor is not None:
                 compactor.restore_state(state.get("compactor") or {})
             self._text_history = list(state.get("history") or [])
+            self._active_text_session_id = active
             self._session_restored = True
             logger.info(
-                "Restored text session: %d messages, %d prior compactions",
+                "Restored text session %s: %d messages, %d prior compactions",
+                active,
                 len(self._text_history),
                 compactor.compactions if compactor is not None else 0,
             )
@@ -2320,8 +2331,9 @@ class RosePcBackend:
             logger.exception("Text session restore failed; starting with empty history")
 
     def _persist_text_session(self) -> None:
-        """Best-effort save of the text session (history + checkpoint).
-        Never raises — a failed save is logged and the turn goes on."""
+        """Best-effort save of the *active* text session (history +
+        checkpoint). Never raises — a failed save is logged and the
+        turn goes on."""
         try:
             store = getattr(self, "_session_store", None)
             compactor = getattr(self, "_compactor", None)
@@ -2330,10 +2342,145 @@ class RosePcBackend:
             if store.save(
                 history=list(self._text_history),
                 compactor=compactor.export_state(),
+                session_id=getattr(
+                    self, "_active_text_session_id", DEFAULT_SESSION_ID
+                ),
             ):
                 self._session_saved_at = time.time()
         except Exception:
             logger.exception("Text session persist failed")
+
+    # -- multi-session text sessions (Run 76, OpenClaw sessionId) ---
+    def list_text_sessions(self) -> Dict[str, Any]:
+        """Inventory for the dashboard (GET /api/sessions) and Telegram
+        /sessions: every stored session + which one is active. Never
+        raises — a store fault returns an empty list, not an error."""
+        try:
+            store = getattr(self, "_session_store", None)
+            sessions = store.list_sessions() if store is not None else []
+        except Exception:
+            logger.exception("Text session list failed")
+            sessions = []
+        active = getattr(self, "_active_text_session_id", DEFAULT_SESSION_ID)
+        for entry in sessions:
+            entry["active"] = entry.get("sessionId") == active
+        return {
+            "ok": True,
+            "activeSessionId": active,
+            "sessions": sessions,
+        }
+
+    def new_text_session(self, label: Optional[str] = None) -> Dict[str, Any]:
+        """OpenClaw's ``/new`` reset boundary, Elora-shaped: the
+        current session is saved as-is, then a fresh session id
+        becomes active with empty history and a fresh checkpoint.
+        Nothing is deleted — the old session stays resumable via
+        ``switch_text_session``. Never raises."""
+        try:
+            store = getattr(self, "_session_store", None)
+            if store is None:
+                return {"ok": False, "error": "Session store unavailable"}
+            previous = getattr(self, "_active_text_session_id", DEFAULT_SESSION_ID)
+            label = (label or "").strip() or None
+            self._persist_text_session()
+            session_id = store.create_session()
+            self._active_text_session_id = session_id
+            self._text_history = []
+            self._compactor = TranscriptCompactor()
+            self._session_restored = False
+            self._persist_text_session()
+            if label:
+                store.rename_session(session_id, label)
+            logger.info("New text session %s (was %s)", session_id, previous)
+            self._dispatch_hook(
+                "session:new",
+                {"sessionId": session_id, "previousSessionId": previous},
+            )
+            return {
+                "ok": True,
+                "sessionId": session_id,
+                "previousSessionId": previous,
+                "label": label,
+            }
+        except Exception as exc:
+            logger.exception("New text session failed")
+            return {"ok": False, "error": str(exc)}
+
+    def switch_text_session(self, session_id: str) -> Dict[str, Any]:
+        """Resume a stored session: save the active one, then restore
+        the target's history + checkpoint. Unknown ids fail honestly
+        and leave the active session untouched. Never raises."""
+        try:
+            store = getattr(self, "_session_store", None)
+            if store is None:
+                return {"ok": False, "error": "Session store unavailable"}
+            active = getattr(self, "_active_text_session_id", DEFAULT_SESSION_ID)
+            if session_id == active:
+                return {"ok": True, "sessionId": active, "alreadyActive": True}
+            if not store.session_exists(session_id):
+                return {"ok": False, "error": f"Unknown session {session_id!r}"}
+            state = store.load(session_id)
+            if state is None:
+                return {"ok": False, "error": f"Unknown session {session_id!r}"}
+            self._persist_text_session()
+            self._compactor = TranscriptCompactor()
+            self._compactor.restore_state(state.get("compactor") or {})
+            self._text_history = list(state.get("history") or [])
+            self._active_text_session_id = session_id
+            self._session_restored = True
+            self._session_saved_at = state.get("updatedAt")
+            logger.info(
+                "Switched text session to %s: %d messages",
+                session_id,
+                len(self._text_history),
+            )
+            return {"ok": True, "sessionId": session_id, "messages": len(self._text_history)}
+        except Exception as exc:
+            logger.exception("Text session switch failed")
+            return {"ok": False, "error": str(exc)}
+
+    def rename_text_session(
+        self, session_id: str, label: Optional[str]
+    ) -> Dict[str, Any]:
+        """Set (or clear) a session's display label. Renaming the
+        active session needs no switch — the label lives in the file.
+        Never raises."""
+        try:
+            store = getattr(self, "_session_store", None)
+            if store is None:
+                return {"ok": False, "error": "Session store unavailable"}
+            if store.rename_session(session_id, label):
+                return {"ok": True, "sessionId": session_id, "label": label}
+            return {"ok": False, "error": f"Unknown session {session_id!r}"}
+        except Exception as exc:
+            logger.exception("Text session rename failed")
+            return {"ok": False, "error": str(exc)}
+
+    def delete_text_session(self, session_id: str) -> Dict[str, Any]:
+        """Delete a stored session. Deleting the *active* one first
+        starts a fresh empty session under the same id, so the
+        in-memory turn never points at a deleted file. Never raises."""
+        try:
+            store = getattr(self, "_session_store", None)
+            if store is None:
+                return {"ok": False, "error": "Session store unavailable"}
+            active = getattr(self, "_active_text_session_id", DEFAULT_SESSION_ID)
+            if session_id == active:
+                # The active session can always be cleared, even before
+                # its first save — the in-memory turn is the session.
+                self._text_history = []
+                self._compactor = TranscriptCompactor()
+                self._session_restored = False
+                self._session_saved_at = None
+            elif not store.session_exists(session_id):
+                return {"ok": False, "error": f"Unknown session {session_id!r}"}
+            if store.delete_session(session_id):
+                logger.info("Deleted text session %s", session_id)
+                return {"ok": True, "sessionId": session_id}
+            return {"ok": False, "error": f"Unknown session {session_id!r}"}
+        except Exception as exc:
+            logger.exception("Text session delete failed")
+            return {"ok": False, "error": str(exc)}
 
     def _compacted_history(self) -> List[Dict[str, str]]:
         """``prior_history`` for the next text-mode request: compact first
@@ -2509,6 +2656,24 @@ class RosePcBackend:
         clean = (text or "").strip()
         if not clean:
             return {"ok": False, "error": "Empty message"}
+        # OpenClaw's /new reset boundary (Run 76): a fresh text session,
+        # handled locally — never sent to the LLM, never appended to the
+        # old session's history. "/new <label>" names the new session.
+        if clean.lower() == "/new" or clean.lower().startswith("/new "):
+            label = clean[4:].strip() or None
+            self._append_log("You", clean, kind="chat")
+            res = self.new_text_session(label)
+            if res.get("ok"):
+                self._append_log(
+                    "System",
+                    f"New text session started ({res['sessionId']})"
+                    + (f" — {label}" if label else "")
+                    + ". Previous session saved; switch back from /sessions.",
+                    kind="system",
+                )
+                return {"ok": True, "mode": "text_session", "sessionId": res["sessionId"]}
+            self._append_log("System", f"Could not start a new session: {res.get('error')}", kind="error")
+            return {"ok": False, "error": res.get("error")}
         mode = (
             "gemini_live"
             if self.live_client.is_connected
@@ -2765,6 +2930,38 @@ class RosePcBackend:
         except Exception:
             return None
 
+    def _telegram_session_command(self, action: str, label: Optional[str] = None) -> str:
+        """Telegram /new + /sessions (Run 76, OpenClaw sessionId model).
+        Returns the reply text; never raises."""
+        try:
+            if action == "new":
+                res = self.new_text_session(label)
+                if res.get("ok"):
+                    return (
+                        f"New chat session started ({res['sessionId']})"
+                        + (f" — {label}" if label else "")
+                        + ". Previous session saved; see /sessions."
+                    )
+                return f"Could not start a new session: {res.get('error')}"
+            if action == "list":
+                data = self.list_text_sessions()
+                sessions = data.get("sessions") or []
+                if not sessions:
+                    return "No saved chat sessions yet."
+                lines = ["Saved chat sessions:"]
+                for entry in sessions:
+                    mark = "● " if entry.get("active") else "○ "
+                    name = entry.get("label") or entry.get("sessionId")
+                    lines.append(
+                        f"{mark}{name} — {entry.get('messages', 0)} messages"
+                        + (f", {entry.get('compactions', 0)} compactions" if entry.get("compactions") else "")
+                    )
+                lines.append("Start fresh with /new [label].")
+                return "\n".join(lines)
+            return f"Unknown session command: {action}"
+        except Exception as exc:
+            return f"Session command failed: {exc}"
+
     def _telegram_execute_prompt(self, prompt: str) -> str:
         if not self.settings.inception_api_key.strip():
             res = self.multi_agent.run(prompt, mode="auto", background=False)
@@ -2999,6 +3196,13 @@ def make_http_handler(backend: RosePcBackend):
                 return
             if path == "/api/memory-files":
                 self._send_json(200, backend.consolidator.read_files())
+                return
+            if path == "/api/sessions":
+                # Run 76 (OpenClaw sessionId model): the dashboard's
+                # Sessions list reads the stored-session inventory here
+                # — the same list list_text_sessions() returns to
+                # Python callers, with the active session flagged.
+                self._send_json(200, backend.list_text_sessions())
                 return
             if path == "/api/skills":
                 # Run 75 (OpenClaw gateway inventory): the dashboard's

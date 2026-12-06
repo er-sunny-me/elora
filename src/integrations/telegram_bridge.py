@@ -30,6 +30,7 @@ class TelegramRemoteBridge:
         on_status: Callable[[], str],
         on_screenshot: Callable[[], Optional[bytes]],
         on_battle: Optional[Callable[[str], str]] = None,
+        on_session_command: Optional[Callable[[str, Optional[str]], str]] = None,
         on_log: Optional[Callable[[str, str], None]] = None,
         http_session: Any = None,
     ):
@@ -40,6 +41,7 @@ class TelegramRemoteBridge:
         self._on_status = on_status
         self._on_screenshot = on_screenshot
         self._on_battle = on_battle
+        self._on_session_command = on_session_command
         self._on_log = on_log
         self._http = http_session or requests.Session()
 
@@ -183,6 +185,8 @@ class TelegramRemoteBridge:
                 "• /status — PC & agent status\n"
                 "• /screen — Live desktop screenshot\n"
                 "• /battle <prompt> — Side-by-side Provider Battle\n"
+                "• /new [label] — Start a fresh chat session (old one is saved)\n"
+                "• /sessions — List saved chat sessions\n"
                 "• Or send any instruction directly (e.g. 'repo pull karke test chalao aur screenshot bhejo')."
             )
             self.send_text(chat_id, reply)
@@ -200,6 +204,21 @@ class TelegramRemoteBridge:
                 return {"ok": True, "action": "screen", "chatId": chat_id}
             self.send_text(chat_id, "Screenshot capture unavailable right now.")
             return {"ok": False, "action": "screen", "chatId": chat_id}
+
+        if low == "/sessions" or low.startswith("/sessions "):
+            if self._on_session_command:
+                self.send_text(chat_id, self._on_session_command("list", None))
+                return {"ok": True, "action": "sessions", "chatId": chat_id}
+            self.send_text(chat_id, "Session listing is unavailable right now.")
+            return {"ok": False, "action": "sessions", "chatId": chat_id}
+
+        if low == "/new" or low.startswith("/new "):
+            if self._on_session_command:
+                label = text[4:].strip() or None
+                self.send_text(chat_id, self._on_session_command("new", label))
+                return {"ok": True, "action": "new_session", "chatId": chat_id}
+            self.send_text(chat_id, "Starting a new session is unavailable right now.")
+            return {"ok": False, "action": "new_session", "chatId": chat_id}
 
         if low.startswith("/battle "):
             goal = text[8:].strip()

@@ -31,6 +31,10 @@ in-process with :meth:`HookRegistry.register` (no files involved).
 * ``message:replied`` — a text task produced a reply (Mercury / provider
   paths only — a live-session reply arrives as a transcript stream, not
   one reply, so no event fires there). Payload: ``{"reply": ..., "mode": ...}``.
+* ``session:new`` — a fresh text session started (``/new``, Run 76).
+  Payload: ``{"sessionId": ..., "previousSessionId": ...}``.
+* ``session:compact:before`` / ``session:compact:after`` — text history
+  compaction ran (Run 72). Payloads carry token/message counts.
 * ``wake:detected`` — the wake word fired. Payload: ``{"trigger": ...,
   "source": "pc-mic" | "browser"}``.
 
@@ -120,6 +124,7 @@ KNOWN_EVENTS = frozenset(
     {
         "session:start",
         "session:end",
+        "session:new",
         "session:compact:before",
         "session:compact:after",
         "message:received",
