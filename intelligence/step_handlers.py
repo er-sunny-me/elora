@@ -199,6 +199,9 @@ def _side_tokens(side: str) -> List[str]:
 # the list does not know still counts when the sentence's shape proves
 # the subject: the word after the pointer takes "the other" / "the
 # latter" as its object ("The latter outshines the other." — Run 41).
+# Up to two adverbs may sit between pointer and follower ("The latter
+# clearly outshines the other." — Run 42); they are skipped, never
+# read as the follower.
 # Anything else after the pointer — a step, a stage, a role — means the
 # pointer is not pointing at a side, and the fact falls through to the
 # source level and then to the semantic pass. Unknown followers fail
@@ -319,6 +322,43 @@ _POINTER_PRECEDERS = frozenset({
 # parenthetical closes.
 _POINTER_WORDS = frozenset({"former", "latter", "first", "second"})
 
+# Adverbs that may sit between a comparative pointer and its follower
+# ("The latter clearly outshines the other.", "The former really is
+# faster." — Run 42). Curated, not a "-ly" suffix rule: a suffix rule
+# would swallow nouns like "family" ("The former family business ..." —
+# "family" is not an adverb, and skipping it would invent a pointer).
+# None of these is in ``_POINTER_VERBS`` or ``_POINTER_NOUNS``, so the
+# skip can never steal a word the verb/noun checks would have read.
+# At most two in a row are skipped ("very clearly") — a third adverb
+# fails closed, like any unknown follower: a wrong attribution is worse
+# than a shared bucket (Run 36). The skip is safe against the Run 39
+# leak controls because those all put a noun in the follower slot
+# ("step", "CEO", "employee") — a noun is never skipped, so the adverb
+# never gets a chance to look past it.
+_POINTER_ADVERBS = frozenset({
+    # degree / intensifiers
+    "clearly", "obviously", "really", "simply", "definitely",
+    "certainly", "surely", "truly", "indeed", "actually", "basically",
+    "essentially", "literally", "merely", "barely", "hardly",
+    "scarcely", "nearly", "almost", "quite", "very", "far", "much",
+    "even", "just", "still",
+    # frequency
+    "often", "usually", "always", "never", "rarely", "seldom",
+    "sometimes", "frequently", "typically", "generally", "normally",
+    "regularly", "occasionally", "routinely", "consistently",
+    # manner / stance
+    "notably", "significantly", "slightly", "greatly",
+    "substantially", "considerably", "remarkably", "surprisingly",
+    "dramatically", "easily", "quickly", "rapidly", "slowly",
+    "carefully", "directly", "instantly", "immediately",
+    "automatically", "natively", "seamlessly", "effortlessly",
+    "ultimately", "eventually", "finally", "initially", "originally",
+    "previously", "recently", "currently", "somehow", "somewhat",
+    "partly", "largely", "mostly", "mainly", "primarily",
+    "increasingly", "also", "too",
+})
+_MAX_POINTER_ADVERBS = 2
+
 # Words that show a fact is comparing the two sides rather than listing
 # steps: the canonical "than" construction, more/less and the comparative
 # adjectives, and the comparison/contrast vocabulary. Deliberately NOT
@@ -426,6 +466,16 @@ def _word_stems(word: str) -> set:
     return stems
 
 
+def _skip_pointer_adverbs(words: "list[str]") -> "list[str]":
+    """Drop up to ``_MAX_POINTER_ADVERBS`` leading adverbs from a word
+    list (Run 42): "clearly outshines ..." reads as "outshines ...".
+    Returns a new list; the input is never mutated."""
+    n = 0
+    while n < _MAX_POINTER_ADVERBS and n < len(words) and words[n] in _POINTER_ADVERBS:
+        n += 1
+    return words[n:]
+
+
 def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
     """How a comparative pointer ("the former"/"the latter"/"the first"/
     "the second") is used in a (lowercased) fact: "verb" (followed by a
@@ -439,19 +489,28 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
     at a side at all: a step in a sequence — "The first step ...", a
     role — "The former CEO ...").
 
+    Up to two adverbs may sit between the pointer and its follower
+    ("The latter clearly outshines the other.", "The former really is
+    faster." — Run 42): they are skipped before the follower is read,
+    both before a parenthetical contrast ("The latter clearly, unlike
+    the former, is faster.") and after one ("The latter, unlike the
+    former, clearly is faster."). A third adverb fails closed, like any
+    unknown follower.
+
     A parenthetical contrast is skipped: in "The latter, unlike the
     former, is faster." the word after "the latter" is "unlike", but the
     pointer's real follower is the verb after the parenthetical closes
     ("is"), so the kind is "verb" — without the skip the latter would
     never fire and the fact would land on the wrong side (A)."""
     words_after = re.findall(r"[a-z0-9]+", text[match.end():])
+    words_after = _skip_pointer_adverbs(words_after)
     if (
         len(words_after) >= 4
         and words_after[0] in _POINTER_PRECEDERS
         and words_after[1] == "the"
         and words_after[2] in _POINTER_WORDS
     ):
-        words_after = words_after[3:]
+        words_after = _skip_pointer_adverbs(words_after[3:])
     if words_after:
         stems = _word_stems(words_after[0])
         if stems & _POINTER_VERBS:
@@ -469,9 +528,9 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
         # "praised" is not followed by "the other" — and neither does
         # "The first step needs more time." ("needs" is not followed
         # by "the other" either), so the Run 39 leak controls still
-        # hold. An adverb between pointer and verb ("The latter
-        # clearly outshines the other.") still fails closed — the
-        # shape is only checked on the first word after the pointer.
+        # hold. An adverb between pointer and verb no longer blocks
+        # the rule (Run 42): it is skipped above, so "The latter
+        # clearly outshines the other." reads the shape on "outshines".
         if (
             len(words_after) >= 3
             and words_after[1] == "the"
@@ -569,9 +628,11 @@ def _fact_side_detail(fact: str, a: str, b: str, source: str = "") -> "tuple[str
        pointer is USED as one (Run 39): followed by a verb ("The former
        is faster.") or a noun naming the side itself ("The second model
        is safer."), or the object of a comparison ("faster than the
-       latter"). A verb the list does not know still counts when the
-       sentence's shape proves the pointer is the subject: the word
-       after the pointer takes "the other" / "the latter" as its object
+       latter"). Up to two adverbs may sit between pointer and follower
+       ("The latter clearly outshines the other." — Run 42). A verb the
+       list does not know still counts when the sentence's shape proves
+       the pointer is the subject: the word after the pointer takes "the
+       other" / "the latter" as its object
        ("The latter outshines the other." — Run 41). A step in a
        sequence ("The first step is to install it.") or a role ("The
        former CEO praised the tool.") is not a pointer at a side, and

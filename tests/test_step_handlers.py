@@ -722,6 +722,40 @@ class TestCompareHandlers(unittest.TestCase):
         self.assertEqual(
             _fact_side("The former outshines the others.", "Gemini 4", "Claude Opus"), "a"
         )
+        # Run 42: the headline case from Run 41's limitation — an
+        # adverb between pointer and verb no longer fails closed. The
+        # skip reads the follower after the adverb, so the shape rule
+        # (or the verb list) still fires.
+        self.assertEqual(
+            _fact_side("The latter clearly outshines the other.", "Gemini 4", "Claude Opus"),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side_detail("The latter clearly outshines the other.", "Gemini 4", "Claude Opus"),
+            ("b", "pronoun"),
+        )
+        self.assertEqual(
+            _fact_side("The former really is faster.", "Gemini 4", "Claude Opus"), "a"
+        )
+        self.assertEqual(
+            _fact_side("The latter simply writes careful code.", "Gemini 4", "Claude Opus"),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side("The latter very clearly outshines the other.", "Gemini 4", "Claude Opus"),
+            "b",
+        )
+        # The leak controls still hold with adverbs in the sentence:
+        # the role noun / step is the first word after the pointer, so
+        # the skip never gets a chance to look past it.
+        self.assertEqual(
+            _fact_side("The former employee clearly left the other office.", "Gemini 4", "Claude Opus"),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side("The first step clearly needs more time.", "Gemini 4", "Claude Opus"),
+            "shared",
+        )
         # The Run 39 leak controls still hold: the shape needs the
         # object right after the verb slot, so a role noun is still not
         # a pointer even when "the other" appears later in the fact.
@@ -739,7 +773,7 @@ class TestCompareHandlers(unittest.TestCase):
         # shape is only checked on the first word after the pointer
         # (pinned limitation, not a bug to fix by widening the rule).
         self.assertEqual(
-            _fact_side("The latter clearly outshines the other.", "Gemini 4", "Claude Opus"),
+            _fact_side("The latter really very clearly outshines the other.", "Gemini 4", "Claude Opus"),
             "shared",
         )
         # And the old controls are untouched: a step, a role, and an
@@ -783,10 +817,26 @@ class TestCompareHandlers(unittest.TestCase):
         # noun whose own verb is followed by "the other" is still not
         # a pointer ("employee" is the follower, not the verb).
         self.assertEqual(kind("The former employee left the other office.", "former"), "")
-        # An adverb between pointer and verb is not checked — the shape
-        # only looks at the first word after the pointer, so this fails
-        # closed (deliberate: Run 41 limitation).
-        self.assertEqual(kind("The latter clearly outshines the other.", "latter"), "")
+        # Run 42: up to two adverbs between pointer and follower are
+        # skipped before the follower is read — a known verb, a stem
+        # verb, an unknown verb via the shape, and a side-naming noun
+        # all fire through the adverb(s).
+        self.assertEqual(kind("The latter clearly outshines the other.", "latter"), "verb")
+        self.assertEqual(kind("The former really is faster.", "former"), "verb")
+        self.assertEqual(kind("The latter simply writes careful code.", "latter"), "verb")
+        self.assertEqual(kind("The latter very clearly outshines the other.", "latter"), "verb")
+        self.assertEqual(kind("The second clearly model is safer.", "second"), "noun")
+        # The skip works on both sides of a parenthetical contrast.
+        self.assertEqual(kind("The latter, unlike the former, clearly is faster.", "latter"), "verb")
+        self.assertEqual(kind("The latter clearly, unlike the former, is faster.", "latter"), "verb")
+        # A third adverb fails closed — the skip stops at two, and
+        # "clearly" is not a verb, a noun, or followed by "the other".
+        self.assertEqual(kind("The latter really very clearly outshines the other.", "latter"), "")
+        # A word that is not an adverb in the slot fails closed too.
+        self.assertEqual(kind("The latter banana outshines the other.", "latter"), "")
+        # A role noun still blocks the skip even with an adverb later
+        # in the sentence ("employee" is the follower, not the verb).
+        self.assertEqual(kind("The former employee clearly left the other office.", "former"), "")
         self.assertEqual(kind("The second model is safer.", "second"), "noun")
         self.assertEqual(kind("The latter models are faster.", "latter"), "noun")
         self.assertEqual(kind("The first one wins on speed.", "first"), "noun")
@@ -1614,6 +1664,35 @@ class TestCompareHandlers(unittest.TestCase):
         self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (2, 2, 1))
         self.assertEqual(out["sideAFacts"][1]["fact"], "The former trounces the latter.")
         self.assertEqual(out["sideBFacts"][1]["fact"], "The latter outshines the other.")
+        self.assertEqual(out["sharedFacts"][0]["fact"], "It does something.")
+        self.assertEqual(out["confidence"], 0.7)
+
+    def test_compare_items_adverb_pointer_facts(self):
+        # Run 42, end to end: a pointer with an adverb (or two) before
+        # its follower lands on its side through level 2 — no embedder
+        # needed. (The three-adverb fail-closed case is pinned at unit
+        # level only: end to end, the semantic pass may still rescue
+        # such a fact on its content, which is by design.)
+        facts = {
+            "facts": [
+                {"fact": "Gemini 4 is fast and cheap.", "source": "Gemini 4 speed"},
+                {"fact": "Claude Opus writes careful code.", "source": "Claude Opus coding"},
+                {"fact": "The latter clearly outshines the other.", "source": "AI news roundup"},
+                {"fact": "The former really is faster.", "source": "AI news roundup"},
+                {"fact": "It does something.", "source": "AI news roundup"},
+            ],
+            "factCount": 5,
+        }
+        out = self.registry.default_handler(
+            "compare_items",
+            _threaded_input(
+                "Compare Gemini 4 with Claude Opus — sort the gathered facts by side",
+                {"extract_facts": facts},
+            ),
+        )
+        self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (2, 2, 1))
+        self.assertEqual(out["sideAFacts"][1]["fact"], "The former really is faster.")
+        self.assertEqual(out["sideBFacts"][1]["fact"], "The latter clearly outshines the other.")
         self.assertEqual(out["sharedFacts"][0]["fact"], "It does something.")
         self.assertEqual(out["confidence"], 0.7)
 
