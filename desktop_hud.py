@@ -21,7 +21,6 @@ import subprocess
 import sys
 import threading
 import time
-import webbrowser
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from PIL import Image, ImageTk
 
@@ -426,6 +425,8 @@ def run_standalone_widget(http_port: int, ws_port: int, inp_path: str) -> None:
         "mic_amp": 0.0,
         "speaker_amp": 0.0,
         "active_workers": 0,
+        "notice": "",
+        "notice_until": 0.0,
         "stop": False,
     }
 
@@ -433,9 +434,10 @@ def run_standalone_widget(http_port: int, ws_port: int, inp_path: str) -> None:
         from websockets.sync.client import connect
 
         uri = f"ws://127.0.0.1:{ws_port}"
+        ws_origin = f"http://127.0.0.1:{http_port}"
         while not shared["stop"]:
             try:
-                with connect(uri, open_timeout=3) as ws:
+                with connect(uri, origin=ws_origin, open_timeout=3) as ws:
                     for raw in ws:
                         if shared["stop"]:
                             break
@@ -471,9 +473,25 @@ def run_standalone_widget(http_port: int, ws_port: int, inp_path: str) -> None:
     def post_api(path: str, payload: Optional[Dict[str, Any]] = None) -> None:
         def _job() -> None:
             try:
-                requests.post(f"http://127.0.0.1:{http_port}{path}", json=payload or {}, timeout=4)
-            except Exception:
-                pass
+                resp = requests.post(
+                    f"http://127.0.0.1:{http_port}{path}",
+                    json=payload or {},
+                    headers={"Host": f"127.0.0.1:{http_port}"},
+                    timeout=10,
+                )
+                try:
+                    data = resp.json()
+                except Exception:
+                    data = {}
+                if not resp.ok or (isinstance(data, dict) and data.get("ok") is False):
+                    err = str((data or {}).get("error") or f"HTTP {resp.status_code}")
+                    shared["notice"] = err[:42]
+                    shared["notice_until"] = time.time() + 3.5
+                elif path == "/api/session/mute" and isinstance(data, dict):
+                    shared["muted"] = bool(data.get("muted"))
+            except Exception as exc:
+                shared["notice"] = str(exc)[:42]
+                shared["notice_until"] = time.time() + 3.5
 
         threading.Thread(target=_job, daemon=True).start()
 
@@ -509,7 +527,7 @@ def run_standalone_widget(http_port: int, ws_port: int, inp_path: str) -> None:
     )
 
     top_row = tk.Frame(dock, bg="#0f1524")
-    top_row.pack(fill="x", pady=(0, 5))
+    top_row.pack(fill="x", pady=(0, 4))
     status_lbl = tk.Label(
         top_row,
         text="● Voice OFF",
@@ -518,61 +536,7 @@ def run_standalone_widget(http_port: int, ws_port: int, inp_path: str) -> None:
         font=("Segoe UI", 9, "bold"),
         cursor="fleur",
     )
-    status_lbl.pack(side="left", padx=(0, 6))
-
-    voice_btn = tk.Button(
-        top_row,
-        text="Voice ON",
-        command=lambda: post_api("/api/desktop-hud/voice-toggle"),
-        bg="#0284c7",
-        fg="#fff",
-        bd=0,
-        padx=7,
-        pady=2,
-        font=("Segoe UI", 8, "bold"),
-        cursor="hand2",
-    )
-    voice_btn.pack(side="left", padx=2)
-
-    mute_btn = tk.Button(
-        top_row,
-        text="Mute",
-        command=lambda: post_api("/api/session/mute"),
-        bg="#1e293b",
-        fg="#e2e8f0",
-        bd=0,
-        padx=6,
-        pady=2,
-        font=("Segoe UI", 8),
-        cursor="hand2",
-    )
-    mute_btn.pack(side="left", padx=2)
-
-    tk.Button(
-        top_row,
-        text="★",
-        command=lambda: renderer.trigger_helpers(not renderer.show_helpers),
-        bg="#1e293b",
-        fg="#fde047",
-        bd=0,
-        padx=6,
-        pady=2,
-        font=("Segoe UI", 8),
-        cursor="hand2",
-    ).pack(side="left", padx=2)
-
-    tk.Button(
-        top_row,
-        text="↗",
-        command=lambda: webbrowser.open(f"http://127.0.0.1:{http_port}/"),
-        bg="#1e293b",
-        fg="#93c5fd",
-        bd=0,
-        padx=5,
-        pady=2,
-        font=("Segoe UI", 8),
-        cursor="hand2",
-    ).pack(side="left", padx=2)
+    status_lbl.pack(side="left")
 
     def close_widget() -> None:
         shared["stop"] = True
@@ -585,11 +549,55 @@ def run_standalone_widget(http_port: int, ws_port: int, inp_path: str) -> None:
         bg="#be123c",
         fg="#fff",
         bd=0,
-        padx=6,
-        pady=2,
+        padx=7,
+        pady=1,
+        font=("Segoe UI", 9, "bold"),
+        cursor="hand2",
+    ).pack(side="right")
+
+    ctrl_row = tk.Frame(dock, bg="#0f1524")
+    ctrl_row.pack(fill="x", pady=(0, 5))
+
+    voice_btn = tk.Button(
+        ctrl_row,
+        text="Voice ON",
+        command=lambda: post_api("/api/desktop-hud/voice-toggle"),
+        bg="#0284c7",
+        fg="#fff",
+        bd=0,
+        padx=9,
+        pady=3,
         font=("Segoe UI", 8, "bold"),
         cursor="hand2",
-    ).pack(side="right", padx=(3, 0))
+    )
+    voice_btn.pack(side="left", padx=(0, 4))
+
+    mute_btn = tk.Button(
+        ctrl_row,
+        text="Mute",
+        command=lambda: post_api("/api/session/mute"),
+        bg="#1e293b",
+        fg="#e2e8f0",
+        bd=0,
+        padx=9,
+        pady=3,
+        font=("Segoe UI", 8, "bold"),
+        cursor="hand2",
+    )
+    mute_btn.pack(side="left", padx=(0, 4))
+
+    tk.Button(
+        ctrl_row,
+        text="★ Helpers",
+        command=lambda: renderer.trigger_helpers(not renderer.show_helpers),
+        bg="#1e293b",
+        fg="#fde047",
+        bd=0,
+        padx=8,
+        pady=3,
+        font=("Segoe UI", 8),
+        cursor="hand2",
+    ).pack(side="left")
 
     ask_row = tk.Frame(dock, bg="#0f1524")
     ask_row.pack(fill="x")
@@ -599,10 +607,19 @@ def run_standalone_widget(http_port: int, ws_port: int, inp_path: str) -> None:
         fg="#f8fafc",
         insertbackground="#38bdf8",
         relief="flat",
-        width=22,
+        width=24,
         font=("Segoe UI", 9),
     )
     ask_entry.pack(side="left", fill="x", expand=True, padx=(0, 5), ipady=3)
+
+    def focus_entry(_ev=None) -> None:
+        try:
+            root.focus_force()
+            ask_entry.focus_set()
+        except Exception:
+            pass
+
+    ask_entry.bind("<Button-1>", focus_entry)
 
     def submit_ask(_ev=None) -> None:
         txt = ask_entry.get().strip()
@@ -671,16 +688,20 @@ def run_standalone_widget(http_port: int, ws_port: int, inp_path: str) -> None:
         avatar_lbl.configure(image=tk_img)
 
         is_live = st not in ("idle", "error")
-        if shared["active_workers"] > 0:
+        if shared["notice"] and time.time() < shared["notice_until"]:
+            st_txt = f"⚠ {shared['notice']}"
+        elif shared["active_workers"] > 0:
             st_txt = f"● {shared['active_workers']} agents"
         elif is_live:
             mic_pct = 0 if shared["muted"] else min(100, int(round(shared["mic_amp"] * 100)))
             st_txt = f"● {st} · {mic_pct}%" if st != "connecting" else "● connecting..."
+        elif shared["muted"]:
+            st_txt = "● Voice OFF · Muted"
         else:
             st_txt = "● Voice OFF"
         status_lbl.configure(
             text=st_txt,
-            fg="#34d399" if st == "speaking" else ("#38bdf8" if is_live else "#94a3b8"),
+            fg="#fca5a5" if (shared["notice"] and time.time() < shared["notice_until"]) else ("#34d399" if st == "speaking" else ("#38bdf8" if is_live else "#94a3b8")),
         )
         voice_btn.configure(
             text="Voice OFF" if is_live else "Voice ON",

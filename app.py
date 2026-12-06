@@ -2203,16 +2203,14 @@ class RosePcBackend:
     def toggle_voice_from_hud(self) -> Dict[str, Any]:
         """Toggle Voice Mode ON/OFF directly from the floating 2D Elora HUD.
 
-        If no browser dashboard tab is open, enables PC mic + local speaker
-        mode automatically so Voice Mode works standalone on desktop.
+        Always enables PC mic + local speakers so clicking Voice ON on the
+        desktop HUD works immediately without needing browser mic permission.
         """
         if self.state not in ("idle", "error"):
             return self.stop_session()
         with self._lock:
-            has_clients = bool(self._ws_clients)
-            if not has_clients:
-                self.settings.local_mic_input = True
-                self.settings.local_speaker_playback = True
+            self.settings.local_mic_input = True
+            self.settings.local_speaker_playback = True
         return self.start_session(allow_pc_audio=True)
 
     def toggle_mute(self) -> Dict[str, Any]:

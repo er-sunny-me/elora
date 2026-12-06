@@ -42,6 +42,20 @@ class TestDesktopHud(unittest.TestCase):
             self.assertTrue(res["disabled"])
             self.assertFalse(ctl.is_open())
 
+    def test_native_tk_hud_thread_stays_alive_when_shown(self):
+        if os.name != "nt":
+            self.skipTest("Windows-only native Tk colorkey HUD test")
+        with patch.dict(os.environ, {"ROSE_DISABLE_DESKTOP_HUD": ""}):
+            ctl = DesktopHudController(http_port=8765)
+            try:
+                res = ctl.show()
+                self.assertTrue(res.get("ok"), res)
+                self.assertTrue(res.get("open"), res)
+                self.assertEqual(ctl._last_error, "")
+                self.assertTrue(ctl.is_open())
+            finally:
+                ctl.shutdown()
+
     def test_toggle_voice_from_hud_enables_pc_audio_when_headless(self):
         from unittest.mock import AsyncMock
         from app import RosePcBackend
@@ -65,6 +79,71 @@ class TestDesktopHud(unittest.TestCase):
                                 self.assertEqual(b.state, "idle")
                     finally:
                         b.stop_all()
+
+    def test_hud_http_and_ws_endpoints_work_end_to_end(self):
+        import asyncio
+        import json
+        import threading
+        import time
+        import tempfile
+        from http.server import ThreadingHTTPServer
+        from unittest.mock import AsyncMock
+        import requests
+        from websockets.sync.client import connect
+        from app import RosePcBackend, _run_ws_server, make_http_handler
+
+        with patch.dict(os.environ, {"ROSE_DISABLE_DESKTOP_HUD": "1", "ROSE_DISABLE_CLICK_OVERLAY": "1"}):
+            with tempfile.TemporaryDirectory() as tmp:
+                with patch.dict(os.environ, {"ROSE_WORKSPACE_ROOT": tmp}):
+                    b = RosePcBackend(http_port=0, ws_port=0)
+                    httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_http_handler(b))
+                    http_port = httpd.server_address[1]
+                    b.http_port = http_port
+                    # Pick a free WS port via temporary socket
+                    import socket as _sock
+                    with _sock.socket() as s:
+                        s.bind(("127.0.0.1", 0))
+                        ws_port = s.getsockname()[1]
+                    b.ws_port = ws_port
+
+                    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+                    threading.Thread(target=lambda: asyncio.run(_run_ws_server(b)), daemon=True).start()
+                    time.sleep(0.35)
+                    try:
+                        ws_origin = f"http://127.0.0.1:{http_port}"
+                        with connect(f"ws://127.0.0.1:{ws_port}", origin=ws_origin, open_timeout=3) as ws:
+                            first = json.loads(ws.recv(timeout=2))
+                            self.assertEqual(first["type"], "snapshot")
+
+                            r_mute = requests.post(
+                                f"http://127.0.0.1:{http_port}/api/session/mute",
+                                json={},
+                                timeout=3,
+                            )
+                            self.assertEqual(r_mute.status_code, 200)
+                            self.assertTrue(r_mute.json()["muted"])
+
+                            seen_muted = False
+                            for _ in range(5):
+                                m = json.loads(ws.recv(timeout=2))
+                                if m.get("type") == "state" and m.get("muted") is True:
+                                    seen_muted = True
+                                    break
+                            self.assertTrue(seen_muted)
+
+                            with patch.object(b.live_client, "run_session", new=AsyncMock()):
+                                with patch.object(b, "_start_audio_engine", return_value="pc_mic"):
+                                    r_v = requests.post(
+                                        f"http://127.0.0.1:{http_port}/api/desktop-hud/voice-toggle",
+                                        json={},
+                                        timeout=3,
+                                    )
+                                    self.assertEqual(r_v.status_code, 200)
+                                    self.assertTrue(r_v.json()["ok"])
+                    finally:
+                        b.stop_all()
+                        httpd.shutdown()
+                        httpd.server_close()
 
     def test_avatar_2d_files_present(self):
         root = Path(__file__).resolve().parents[1] / "avatar-2d"
