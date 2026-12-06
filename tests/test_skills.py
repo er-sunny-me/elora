@@ -83,6 +83,50 @@ Body here.
 """
 
 
+_BLOCK_LISTS = """---
+name: block-skill
+description: Block lists in frontmatter.
+metadata:
+  openclaw:
+    requires:
+      bins:
+        - python3
+        - git
+    install:
+      - kind: go
+        module: github.com/example/tool/cmd/tool@latest
+        bins:
+          - tool
+tags:
+  - research
+  - "quoted: value"
+---
+
+Body here.
+"""
+
+# The real OpenClaw shape (local clone: .agents/skills/discrawl/SKILL.md,
+# MIT-licensed) — block-list `bins` + block-list `install` of mappings.
+_DISCRAWL_STYLE = """---
+name: discrawl
+description: "Discord archive: search, sync freshness, DMs, summaries."
+metadata:
+  openclaw:
+    homepage: https://github.com/openclaw/discrawl
+    requires:
+      bins:
+        - discrawl
+    install:
+      - kind: go
+        module: github.com/openclaw/discrawl/cmd/discrawl@latest
+        bins:
+          - discrawl
+---
+
+# Discrawl
+"""
+
+
 class TestFrontmatter(unittest.TestCase):
     def test_plain_name_and_description(self):
         fm, body = parse_frontmatter(_BASIC)
@@ -118,6 +162,64 @@ class TestFrontmatter(unittest.TestCase):
         )
         self.assertIs(fm["user-invocable"], False)
         self.assertEqual(fm["os"], ["linux"])
+
+    def test_block_sequence_of_scalars(self):
+        fm, _ = parse_frontmatter(_BLOCK_LISTS)
+        self.assertEqual(fm["metadata"]["openclaw"]["requires"]["bins"], ["python3", "git"])
+        # A sibling key after the sequence still parses.
+        self.assertEqual(fm["tags"], ["research", "quoted: value"])
+
+    def test_block_sequence_of_mappings(self):
+        fm, _ = parse_frontmatter(_BLOCK_LISTS)
+        install = fm["metadata"]["openclaw"]["install"]
+        self.assertEqual(len(install), 1)
+        self.assertEqual(install[0]["kind"], "go")
+        self.assertEqual(install[0]["module"], "github.com/example/tool/cmd/tool@latest")
+        # A nested block list inside a mapping item parses too.
+        self.assertEqual(install[0]["bins"], ["tool"])
+
+    def test_discrawl_style_frontmatter(self):
+        # The shape OpenClaw's own bundled skills actually ship in.
+        fm, body = parse_frontmatter(_DISCRAWL_STYLE)
+        openclaw = fm["metadata"]["openclaw"]
+        self.assertEqual(openclaw["homepage"], "https://github.com/openclaw/discrawl")
+        self.assertEqual(openclaw["requires"]["bins"], ["discrawl"])
+        self.assertEqual(openclaw["install"][0]["kind"], "go")
+        self.assertEqual(openclaw["install"][0]["bins"], ["discrawl"])
+        self.assertTrue(body.startswith("# Discrawl"))
+
+    def test_block_sequence_same_indent_as_key(self):
+        # YAML allows the sequence at the key's own indent.
+        fm, _ = parse_frontmatter(
+            "---\nname: x\ndescription: d\nevents:\n- session:start\n- message:replied\n---\nB\n"
+        )
+        self.assertEqual(fm["events"], ["session:start", "message:replied"])
+
+    def test_block_sequence_scalar_items(self):
+        fm, _ = parse_frontmatter(
+            "---\nname: x\ndescription: d\ntags:\n  - plain\n  - 'quoted: colon'\n  - [a, b]\n  - http://example.com/x\n  -\n---\nB\n"
+        )
+        # A colon without a following space is a plain scalar, not a key.
+        self.assertEqual(fm["tags"], ["plain", "quoted: colon", ["a", "b"],
+                                       "http://example.com/x", ""])
+
+    def test_block_sequence_bare_dash_mapping_item(self):
+        fm, _ = parse_frontmatter(
+            "---\nname: x\ndescription: d\ninstall:\n  -\n    kind: go\n    module: example/tool\n---\nB\n"
+        )
+        self.assertEqual(fm["install"], [{"kind": "go", "module": "example/tool"}])
+
+    def test_nested_block_sequence_refused(self):
+        with self.assertRaises(ValueError):
+            parse_frontmatter(
+                "---\nname: x\ndescription: d\ntags:\n  - - nested\n---\nB\n"
+            )
+
+    def test_sequence_item_with_deeper_stray_line_raises(self):
+        with self.assertRaises(ValueError):
+            parse_frontmatter(
+                "---\nname: x\ndescription: d\ntags:\n  - git\n    not: a key\n---\nB\n"
+            )
 
     def test_missing_opening_fence(self):
         with self.assertRaises(ValueError):
@@ -283,6 +385,20 @@ class TestGating(unittest.TestCase):
         )
         self.assertFalse(skill.eligible)
         self.assertIn("not on PATH", skill.ineligible_reason)
+
+    def test_block_list_requires_bins_gates(self):
+        skill = self._reg_with(
+            "---\nname: gated-skill\ndescription: d\nmetadata:\n  openclaw:\n"
+            "    requires:\n      bins:\n        - definitely-not-a-real-binary-xyz\n---\nB\n"
+        )
+        self.assertFalse(skill.eligible)
+        self.assertIn("not on PATH", skill.ineligible_reason)
+
+    def test_block_list_requires_bins_present_passes(self):
+        skill = self._reg_with(_BLOCK_LISTS)
+        # python3 + git are on PATH here; the block list is read, not ignored.
+        self.assertTrue(skill.eligible)
+        self.assertEqual(skill.ineligible_reason, "")
 
     def test_present_binary_and_env_pass(self):
         os.environ["SKILLS_TEST_ENV_PRESENT"] = "1"

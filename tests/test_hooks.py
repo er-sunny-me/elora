@@ -39,8 +39,8 @@ def _write_hook(folder, name, events, body_extra="", hook_py=None, enabled=None)
         lines.append(f"name: {name}")
     lines.append("description: test hook")
     if events is not None:
-        # Flow list: the shared frontmatter parser (skills.py) has no
-        # block-sequence support, so lists are always written inline.
+        # Flow list by default; test_block_sequence_events_loads below
+        # writes the block form by hand (Run 79: parser supports both).
         lines.append("events: [" + ", ".join(events) + "]")
     if enabled is not None:
         lines.append(f"enabled: {'true' if enabled else 'false'}")
@@ -417,6 +417,28 @@ class TestRegistryDiscovery(unittest.TestCase):
         self.assertEqual([h["name"] for h in self.reg.list()], ["logger-one"])
         res = self.reg.dispatch("session:start", {})
         self.assertEqual(res["results"][0]["result"], {"logged": "session:start"})
+
+    def test_block_sequence_events_load_and_dispatch(self):
+        # The form real OpenClaw HOOK.md files use — before Run 79 the
+        # shared parser rejected the `- ` lines and this hook never loaded.
+        folder = self.root / "block-events"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "HOOK.md").write_text(
+            "---\nname: block-events\ndescription: test hook\n"
+            "events:\n  - session:start\n  - message:replied\n---\n\n# test hook\n",
+            encoding="utf-8",
+        )
+        (folder / "hook.py").write_text(
+            "def handle(event, payload):\n    return {'seen': event}\n",
+            encoding="utf-8",
+        )
+        self._discover()
+        self.assertEqual(self.reg.errors, {})
+        self.assertEqual([h["name"] for h in self.reg.list()], ["block-events"])
+        res = self.reg.dispatch("session:start", {})
+        self.assertEqual(res["results"][0]["result"], {"seen": "session:start"})
+        res = self.reg.dispatch("message:replied", {})
+        self.assertEqual(res["results"][0]["result"], {"seen": "message:replied"})
 
     def test_invalid_frontmatter_skipped_and_keyed_by_dir_name(self):
         (self.root / "bad-one").mkdir()

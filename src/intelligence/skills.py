@@ -38,10 +38,12 @@ recorded but does not rewrite the template (documented, not hidden).
   OpenClaw lets the model decide; Elora has no model in this path, so the
   score is a measured number with a calibrated threshold, never a guess.
 * Frontmatter is parsed by a small YAML-subset parser (mappings by
-  indentation, flow lists/maps, quoted strings, booleans, ``>``/``|`` block
-  scalars). Elora has no PyYAML dependency, so this parser IS the fallback
-  OpenClaw documents ("YAML first; if that fails, a single-line-only
-  parser") — a file it cannot parse is invalid, reported, and skipped.
+  indentation, block sequences of scalars or mappings, flow lists/maps,
+  quoted strings, booleans, ``>``/``|`` block scalars). Elora has no PyYAML
+  dependency, so this parser IS the fallback OpenClaw documents ("YAML
+  first; if that fails, a single-line-only parser") — a file it cannot
+  parse is invalid, reported, and skipped. A nested block sequence
+  (``- - x``) is the one shape it refuses, deliberately.
 * Gating is the documented subset: ``metadata.openclaw.os`` (win32/linux/
   darwin, ``macos`` = darwin), ``requires.bins`` (on PATH),
   ``requires.env`` (present in the environment); ``always: true`` bypasses
@@ -181,13 +183,78 @@ def _split_flow(inner: str) -> List[str]:
     return parts
 
 
+def _parse_sequence(lines: List[str], start: int, indent: int) -> Tuple[List[Any], int]:
+    """Parse a YAML block sequence starting at ``lines[start]``.
+
+    Items sit at ``indent`` and start with ``- `` (or a bare ``-``). An item
+    is a scalar (``- git``), a mapping (``- kind: go`` plus continuation
+    keys at the key column — parsed by ``_parse_block`` on a rewritten
+    first line), or a nested block under a bare dash. A ``- - x`` nested
+    sequence item is not supported and raises ValueError — frontmatter
+    never needs it, and guessing would hide a typo.
+    """
+    items: List[Any] = []
+    i = start
+    while i < len(lines):
+        line = lines[i]
+        if not line.strip() or line.lstrip().startswith("#"):
+            i += 1
+            continue
+        line_indent = len(line) - len(line.lstrip(" "))
+        if line_indent != indent:
+            break
+        stripped = line.strip()
+        if stripped != "-" and not stripped.startswith("- "):
+            break
+        rest = stripped[1:].strip()
+        if rest == "":
+            # Bare dash: a nested block on the following lines, or an
+            # empty item when nothing deeper follows.
+            j = i + 1
+            while j < len(lines) and (not lines[j].strip() or lines[j].lstrip().startswith("#")):
+                j += 1
+            if j < len(lines):
+                nxt_indent = len(lines[j]) - len(lines[j].lstrip(" "))
+                nxt = lines[j].strip()
+                if nxt_indent > indent and re.match(r"^[A-Za-z0-9_.-]+\s*:", nxt):
+                    nested, j = _parse_block(lines, j, nxt_indent)
+                    items.append(nested)
+                    i = j
+                    continue
+                if nxt_indent > indent and (nxt == "-" or nxt.startswith("- ")):
+                    nested, j = _parse_sequence(lines, j, nxt_indent)
+                    items.append(nested)
+                    i = j
+                    continue
+            items.append("")
+            i += 1
+            continue
+        if rest.startswith("- ") or rest == "-":
+            raise ValueError(f"nested sequence item not supported at line {i + 1}: {stripped[:60]!r}")
+        # Mapping item: `- key: value` — the colon must be followed by a
+        # space or end of line, so `- http://x` stays a plain scalar.
+        if re.match(r"^[A-Za-z0-9_.-]+:(?:\s+.*|\s*)$", rest):
+            key_indent = indent + 2
+            rewritten = list(lines)
+            rewritten[i] = " " * key_indent + rest
+            nested, j = _parse_block(rewritten, i, key_indent)
+            items.append(nested)
+            i = j
+            continue
+        items.append(_parse_scalar(rest))
+        i += 1
+    return items, i
+
+
 def _parse_block(lines: List[str], start: int, indent: int) -> Tuple[Dict[str, Any], int]:
     """Parse an indented mapping starting at ``lines[start]``.
 
     Returns ``(mapping, next_index)``. A key with an empty value followed by
-    more-indented lines becomes a nested mapping; a ``>``/``|`` value
-    consumes the indented lines as a block scalar. Anything else on a line
-    at this level raises ValueError — the file is invalid, not half-parsed.
+    more-indented lines becomes a nested mapping, or a block sequence when
+    those lines start with ``-`` (a sequence may also sit at the same indent
+    as its key, which YAML allows); a ``>``/``|`` value consumes the
+    indented lines as a block scalar. Anything else on a line at this level
+    raises ValueError — the file is invalid, not half-parsed.
     """
     out: Dict[str, Any] = {}
     i = start
@@ -229,15 +296,24 @@ def _parse_block(lines: List[str], start: int, indent: int) -> Tuple[Dict[str, A
             out[key] = " ".join(collected) if folded else "\n".join(collected)
             continue
         if raw == "":
-            # Nested mapping, or an empty value when nothing follows.
+            # Nested mapping, block sequence, or an empty value when nothing
+            # follows.
             j = i + 1
             while j < len(lines) and (not lines[j].strip() or lines[j].lstrip().startswith("#")):
                 j += 1
-            if j < len(lines) and (len(lines[j]) - len(lines[j].lstrip(" "))) > indent:
-                nested, j = _parse_block(lines, j, len(lines[j]) - len(lines[j].lstrip(" ")))
-                out[key] = nested
-                i = j
-                continue
+            if j < len(lines):
+                nxt_indent = len(lines[j]) - len(lines[j].lstrip(" "))
+                nxt = lines[j].strip()
+                if nxt_indent >= indent and (nxt == "-" or nxt.startswith("- ")):
+                    seq, j = _parse_sequence(lines, j, nxt_indent)
+                    out[key] = seq
+                    i = j
+                    continue
+                if nxt_indent > indent:
+                    nested, j = _parse_block(lines, j, nxt_indent)
+                    out[key] = nested
+                    i = j
+                    continue
             out[key] = ""
             i += 1
             continue
