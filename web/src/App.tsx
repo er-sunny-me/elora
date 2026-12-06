@@ -81,6 +81,8 @@ export function App() {
     telegramStatus,
     desktopHud,
     setDesktopHud,
+    memoryFiles,
+    setMemoryFiles,
     providerStatus,
     setProviderStatus,
     refreshIntelligence,
@@ -278,6 +280,8 @@ export function App() {
           onMacrosChanged={setMacros}
           ragStatus={ragStatus}
           onRagStatusChanged={setRagStatus}
+          memoryFiles={memoryFiles}
+          onMemoryFilesChanged={setMemoryFiles}
           onRefresh={refreshData}
           onToast={pushToast}
         />

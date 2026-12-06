@@ -564,6 +564,27 @@ export interface VaultEntryMeta {
   updatedAt?: number;
 }
 
+export interface MemoryFilesOverview {
+  ok?: boolean;
+  paths: {
+    soul: string;
+    identity: string;
+    memory: string;
+  };
+  soul: string;
+  identity: string;
+  memory: string;
+  estTokens: number;
+  pendingTurns: number;
+  stats?: {
+    lastConsolidatedAt?: number;
+    lastReason?: string;
+    digestsCount?: number;
+    factsUpdated?: number;
+    [key: string]: unknown;
+  };
+}
+
 export interface SnapshotPayload {
   audioOwner?: string | null;
   tasks: TaskRun[];
@@ -601,6 +622,7 @@ export interface SnapshotPayload {
   ragStatus?: RagStatus;
   telegramStatus?: TelegramStatus;
   desktopHud?: DesktopHudStatus;
+  memoryFiles?: MemoryFilesOverview;
   providerStatus?: ProviderModelsStatus;
   activeInput?: string;
   activeOutput?: string;

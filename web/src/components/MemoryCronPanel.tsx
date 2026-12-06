@@ -1,7 +1,9 @@
-import { useState } from "react";
-import { Calendar, CircleDot, Clock, Database, FolderSearch, Pause, Play, Plus, RefreshCw, Search, Square, Trash2 } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Calendar, CircleDot, Clock, Database, FileText, FolderSearch, Pause, Play, Plus, RefreshCw, Save, Search, Sparkles, Square, Trash2 } from "lucide-react";
 import { api } from "../api";
-import type { CronJobItem, MacrosOverview, MemoryItem, RagHit, RagStatus, UiMode } from "../types";
+import type { CronJobItem, MacrosOverview, MemoryFilesOverview, MemoryItem, RagHit, RagStatus, UiMode } from "../types";
+
+type MemoryFileTab = "identity" | "memory" | "soul";
 
 interface MemoryCronPanelProps {
   mode: UiMode;
@@ -11,6 +13,8 @@ interface MemoryCronPanelProps {
   onMacrosChanged?: (m: MacrosOverview) => void;
   ragStatus?: RagStatus | null;
   onRagStatusChanged?: (r: RagStatus) => void;
+  memoryFiles?: MemoryFilesOverview | null;
+  onMemoryFilesChanged?: (mf: MemoryFilesOverview) => void;
   onRefresh: (query?: string) => Promise<void>;
   onToast: (level: "info" | "warn" | "error", msg: string) => void;
 }
@@ -23,6 +27,8 @@ export function MemoryCronPanel({
   onMacrosChanged,
   ragStatus,
   onRagStatusChanged,
+  memoryFiles,
+  onMemoryFilesChanged,
   onRefresh,
   onToast,
 }: MemoryCronPanelProps) {
@@ -37,6 +43,38 @@ export function MemoryCronPanel({
   const [ragHits, setRagHits] = useState<RagHit[]>([]);
   const [ragElapsed, setRagElapsed] = useState<number | null>(null);
   const [ragIndexing, setRagIndexing] = useState(false);
+  const [activeFileTab, setActiveFileTab] = useState<MemoryFileTab>("identity");
+  const [fileDrafts, setFileDrafts] = useState<Record<MemoryFileTab, string>>({
+    identity: memoryFiles?.identity || "",
+    memory: memoryFiles?.memory || "",
+    soul: memoryFiles?.soul || "",
+  });
+  const [fileDirty, setFileDirty] = useState<Record<MemoryFileTab, boolean>>({
+    identity: false,
+    memory: false,
+    soul: false,
+  });
+  const [memFileBusy, setMemFileBusy] = useState<"" | "saving" | "compressing" | "loading">("");
+
+  useEffect(() => {
+    if (!memoryFiles) return;
+    setFileDrafts((prev) => ({
+      identity: fileDirty.identity ? prev.identity : (memoryFiles.identity ?? prev.identity),
+      memory: fileDirty.memory ? prev.memory : (memoryFiles.memory ?? prev.memory),
+      soul: fileDirty.soul ? prev.soul : (memoryFiles.soul ?? prev.soul),
+    }));
+  }, [memoryFiles, fileDirty.identity, fileDirty.memory, fileDirty.soul]);
+
+  useEffect(() => {
+    if (memoryFiles) return;
+    void api.getMemoryFiles()
+      .then((res) => {
+        onMemoryFilesChanged?.(res);
+      })
+      .catch(() => {
+        // ignore if backend not ready yet
+      });
+  }, [memoryFiles, onMemoryFilesChanged]);
 
   const hudClass = mode === "jarvis" ? "panel hud-corners" : "panel";
 
@@ -199,8 +237,154 @@ export function MemoryCronPanel({
     }
   };
 
+  const handleReloadMemoryFiles = async () => {
+    setMemFileBusy("loading");
+    try {
+      const res = await api.getMemoryFiles();
+      onMemoryFilesChanged?.(res);
+      setFileDirty({ identity: false, memory: false, soul: false });
+      setFileDrafts({ identity: res.identity || "", memory: res.memory || "", soul: res.soul || "" });
+    } catch (e) {
+      onToast("error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setMemFileBusy("");
+    }
+  };
+
+  const handleSaveActiveMemoryFile = async () => {
+    setMemFileBusy("saving");
+    try {
+      const res = await api.saveMemoryFiles({ [activeFileTab]: fileDrafts[activeFileTab] });
+      onMemoryFilesChanged?.(res);
+      setFileDirty((prev) => ({ ...prev, [activeFileTab]: false }));
+      onToast("info", `${activeFileTab.toUpperCase()}.md saved (~${res.estTokens} tokens total).`);
+    } catch (e) {
+      onToast("error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setMemFileBusy("");
+    }
+  };
+
+  const handleConsolidateNow = async () => {
+    setMemFileBusy("compressing");
+    try {
+      const res = await api.consolidateMemoryFiles("manual_compress", true);
+      if (res.memoryFiles) {
+        onMemoryFilesChanged?.(res.memoryFiles);
+        setFileDirty({ identity: false, memory: false, soul: false });
+        setFileDrafts({
+          identity: res.memoryFiles.identity || "",
+          memory: res.memoryFiles.memory || "",
+          soul: res.memoryFiles.soul || "",
+        });
+      }
+      if (res.skipped) {
+        onToast("info", `Nothing new to compress (${res.reason || "empty"}).`);
+      } else {
+        onToast(
+          "info",
+          `Compressed memory (${res.usedLlm ? "LLM" : "deterministic"}, ~${res.estTokens ?? res.memoryFiles?.estTokens ?? 0} tokens).`,
+        );
+      }
+    } catch (e) {
+      onToast("error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setMemFileBusy("");
+    }
+  };
+
+  const activeFilePath =
+    activeFileTab === "identity"
+      ? memoryFiles?.paths?.identity
+      : activeFileTab === "memory"
+        ? memoryFiles?.paths?.memory
+        : memoryFiles?.paths?.soul;
+
   return (
     <div className="grid-2">
+      {/* Persona & Compressed Memory (IDENTITY.md / MEMORY.md / SOUL.md) */}
+      <div className={hudClass} style={{ gridColumn: "1 / -1" }}>
+        <div className="panel-header" style={{ flexWrap: "wrap", gap: 8 }}>
+          <div className="panel-title">
+            <FileText size={14} />
+            Persona &amp; Compressed Memory Files
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <span className="pill-badge">~{memoryFiles?.estTokens ?? 0} prompt tokens</span>
+            <span className="pill-badge">{memoryFiles?.pendingTurns ?? 0} pending turns</span>
+            <button
+              type="button"
+              className="btn"
+              disabled={Boolean(memFileBusy)}
+              onClick={() => void handleReloadMemoryFiles()}
+              title="Reload from workspace disk"
+            >
+              <RefreshCw size={13} />
+              Reload
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={Boolean(memFileBusy)}
+              onClick={() => void handleConsolidateNow()}
+              title="Summarize recent conversation turns & compress MEMORY.md / IDENTITY.md"
+            >
+              <Sparkles size={13} />
+              {memFileBusy === "compressing" ? "Compressing..." : "Compress & Summarize Now"}
+            </button>
+          </div>
+        </div>
+
+        <div style={{ display: "flex", gap: 8, marginBottom: 10, flexWrap: "wrap", alignItems: "center" }}>
+          {(
+            [
+              ["identity", "IDENTITY.md (User & Likes)"],
+              ["memory", "MEMORY.md (Compressed Facts & Digests)"],
+              ["soul", "SOUL.md (Rose Persona)"],
+            ] as const
+          ).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              className={`btn ${activeFileTab === key ? "btn-cyan" : ""}`}
+              onClick={() => setActiveFileTab(key)}
+            >
+              {label}
+              {fileDirty[key] ? " *" : ""}
+            </button>
+          ))}
+          <button
+            type="button"
+            className="btn btn-cyan"
+            style={{ marginLeft: "auto" }}
+            disabled={Boolean(memFileBusy)}
+            onClick={() => void handleSaveActiveMemoryFile()}
+          >
+            <Save size={13} />
+            {memFileBusy === "saving" ? "Saving..." : `Save ${activeFileTab.toUpperCase()}.md`}
+          </button>
+        </div>
+
+        {activeFilePath && (
+          <div style={{ fontSize: 11, color: "var(--text-muted)", fontFamily: "var(--font-mono)", marginBottom: 6 }}>
+            {activeFilePath}
+          </div>
+        )}
+
+        <textarea
+          className="field"
+          rows={9}
+          style={{ width: "100%", fontFamily: "var(--font-mono)", fontSize: 12.5, lineHeight: 1.45, resize: "vertical" }}
+          value={fileDrafts[activeFileTab]}
+          onChange={(e) => {
+            const val = e.target.value;
+            setFileDirty((prev) => ({ ...prev, [activeFileTab]: true }));
+            setFileDrafts((prev) => ({ ...prev, [activeFileTab]: val }));
+          }}
+          placeholder={`Contents of ${activeFileTab.toUpperCase()}.md...`}
+        />
+      </div>
+
       {/* Vector Memory */}
       <div className={hudClass}>
         <div className="panel-header">

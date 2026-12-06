@@ -154,6 +154,7 @@ export function useAgentSocket() {
   const [ragStatus, setRagStatus] = useState<import("../types").RagStatus | null>(null);
   const [telegramStatus, setTelegramStatus] = useState<import("../types").TelegramStatus | null>(null);
   const [desktopHud, setDesktopHud] = useState<import("../types").DesktopHudStatus | null>(null);
+  const [memoryFiles, setMemoryFiles] = useState<import("../types").MemoryFilesOverview | null>(null);
   const [goalPlans, setGoalPlans] = useState<import("../types").GoalPlan[]>([]);
   const [vaultEntries, setVaultEntries] = useState<import("../types").VaultEntryMeta[]>([]);
   const [liveVision, setLiveVision] = useState<{
@@ -233,6 +234,7 @@ export function useAgentSocket() {
     if (snap.ragStatus) setRagStatus(snap.ragStatus);
     if (snap.telegramStatus) setTelegramStatus(snap.telegramStatus);
     if (snap.desktopHud) setDesktopHud(snap.desktopHud);
+    if (snap.memoryFiles) setMemoryFiles(snap.memoryFiles);
     if (snap.providerStatus) setProviderStatus(snap.providerStatus);
     if (snap.vaultEntries) setVaultEntries(snap.vaultEntries);
     if (snap.activeInput) setActiveInput(snap.activeInput);
@@ -728,6 +730,13 @@ export function useAgentSocket() {
               }
               break;
             }
+            case "memory_files_changed": {
+              const mf = msg.memoryFiles as import("../types").MemoryFilesOverview;
+              if (mf) {
+                setMemoryFiles(mf);
+              }
+              break;
+            }
             case "telegram_status": {
               const ts = msg.telegramStatus as import("../types").TelegramStatus;
               if (ts) {
@@ -830,6 +839,8 @@ export function useAgentSocket() {
     setTelegramStatus,
     desktopHud,
     setDesktopHud,
+    memoryFiles,
+    setMemoryFiles,
     providerStatus,
     setProviderStatus,
     refreshIntelligence,

@@ -48,6 +48,7 @@ from click_overlay import ClickHighlightOverlay
 from desktop_hud import DesktopHudController, build_desktop_hud_html
 from macro_recorder import MacroRecorder
 from mcp_client import McpClientManager
+from memory_consolidator import MemoryConsolidatorAgent
 from memory_store import MemoryVectorStore
 from pc_controller import PcController
 from telegram_bridge import TelegramRemoteBridge
@@ -480,6 +481,13 @@ class RosePcBackend:
             workspace_root=self.workspace_info.get("root"),
         )
         self.memory_store.intelligence_engine = self.intelligence
+        self.consolidator = MemoryConsolidatorAgent(
+            memory_store=self.memory_store,
+            workspace_root=self.workspace_info.get("root"),
+            orchestrator=self.intelligence.orchestrator,
+            intelligence_engine=self.intelligence,
+            on_change=lambda: self._broadcast({"type": "memory_files_changed", "memoryFiles": self.consolidator.read_files()}),
+        )
         self.multi_agent = MultiAgentCoordinator(
             orchestrator=self.intelligence.orchestrator,
             memory_store=self.memory_store,
@@ -1186,9 +1194,12 @@ class RosePcBackend:
             self._upsert_stream_log("You", text, "_active_in_log_id", finished, other_attr="_active_out_log_id")
             if finished and text.strip():
                 self.intelligence.observe(source="voice_user", content=text.strip())
+                self.consolidator.record_turn("User", text.strip(), source="voice")
 
         def on_out_trans(text: str, finished: bool):
             self._upsert_stream_log("Rose", text, "_active_out_log_id", finished, other_attr="_active_in_log_id")
+            if finished and text.strip():
+                self.consolidator.record_turn("Rose", text.strip(), source="voice")
 
         def on_interrupted():
             self._reset_stream_logs()
@@ -2111,6 +2122,7 @@ class RosePcBackend:
                 "telegramStatus": self.telegram_bridge.status(),
                 "desktopHud": self.desktop_hud.status(),
                 "vaultEntries": self.vault.list_entries_blind(),
+                "memoryFiles": self.consolidator.read_files(),
                 "activeInput": self.audio_engine.active_input_label,
                 "activeOutput": self.audio_engine.active_output_label,
                 "logs": list(self._logs),
@@ -2120,6 +2132,38 @@ class RosePcBackend:
                 "memories": self.memory_store.list_recent_memories(40),
                 "cronJobs": self.memory_store.list_cron_jobs(include_disabled=True),
             }
+
+    def _build_agent_context(self, query: str = "", include_rag: bool = False) -> str:
+        """Build token-budgeted SOUL/IDENTITY/MEMORY + top recalled memories (+ optional RAG)."""
+        base = ""
+        try:
+            base = self.consolidator.build_compact_prompt_context(query=query)
+        except Exception:
+            base = self.memory_store.build_context_snapshot(query)
+        if include_rag and query.strip():
+            try:
+                rag_hits = self.rag_index.search(query, top_k=3).get("hits") or []
+                if rag_hits:
+                    rag_lines = [
+                        f"- {h['relPath']}:{h['startLine']}-{h['endLine']} ({h['symbolHint'] or 'match'})"
+                        for h in rag_hits
+                    ]
+                    base = (base + "\n\nLocal Indexed Code/Docs Matches:\n" + "\n".join(rag_lines)).strip()
+            except Exception:
+                pass
+        return base
+
+    def _trigger_consolidation_bg(self, reason: str = "session_end", force: bool = False) -> None:
+        """Run MemoryConsolidatorAgent asynchronously without blocking audio or UI threads."""
+        def _job():
+            try:
+                res = self.consolidator.consolidate(reason=reason, force=force)
+                if res.get("ok") and not res.get("skipped"):
+                    self._broadcast({"type": "memory_files_changed", "memoryFiles": self.consolidator.read_files()})
+            except Exception:
+                pass
+
+        threading.Thread(target=_job, daemon=True, name="RoseMemoryConsolidator").start()
 
     def start_session(self, client_id=None, allow_pc_audio: bool = False) -> Dict[str, Any]:
         with self._lock:
@@ -2152,7 +2196,7 @@ class RosePcBackend:
         self._broadcast_state()
 
         def run_loop():
-            mem_ctx = self.memory_store.build_context_snapshot()
+            mem_ctx = self._build_agent_context()
             asyncio.run(self.live_client.run_session(self.settings, memory_context=mem_ctx))
 
         self._session_thread = threading.Thread(target=run_loop, daemon=True, name="RoseGeminiLiveThread")
@@ -2198,6 +2242,7 @@ class RosePcBackend:
         # Back to idle: the PC mic listens for the wake word again
         # (mic mode only). A mic that won't open just logs it.
         self._start_wake_listening()
+        self._trigger_consolidation_bg(reason="voice_session_end")
         return {"ok": True}
 
     def toggle_voice_from_hud(self) -> Dict[str, Any]:
@@ -2257,17 +2302,7 @@ class RosePcBackend:
             try:
                 self.memory_store.update_task(task_id, "running")
                 self._publish_tasks()
-                mem_ctx = self.memory_store.build_context_snapshot(text)
-                try:
-                    rag_hits = self.rag_index.search(text, top_k=3).get("hits") or []
-                    if rag_hits:
-                        rag_lines = [
-                            f"- {h['relPath']}:{h['startLine']}-{h['endLine']} ({h['symbolHint'] or 'match'})"
-                            for h in rag_hits
-                        ]
-                        mem_ctx = (mem_ctx + "\n\nLocal Indexed Code/Docs Matches:\n" + "\n".join(rag_lines)).strip()
-                except Exception:
-                    pass
+                mem_ctx = self._build_agent_context(text, include_rag=True)
                 prompt = f"{text}\n\nMemory context:\n{mem_ctx}" if mem_ctx else text
                 sub = self.intelligence.orchestrator.run_subtask(
                     "deep_analysis",
@@ -2288,6 +2323,10 @@ class RosePcBackend:
                 else:
                     self.memory_store.update_task(task_id, "answered", reply[:1000])
                     self._append_log(f"Rose ({used})", reply, kind="chat")
+                    self.consolidator.record_turn("User", text, source=f"provider:{used}")
+                    self.consolidator.record_turn("Rose", reply, source=f"provider:{used}")
+                    if self.consolidator.pending_turn_count() >= 6:
+                        self._trigger_consolidation_bg(reason="chat_batch")
             except Exception as exc:
                 self.memory_store.update_task(task_id, "failed", str(exc))
                 self._append_log("System", f"{provider_key} error: {exc}", kind="error")
@@ -2342,17 +2381,7 @@ class RosePcBackend:
             try:
                 self.memory_store.update_task(run_id, "running")
                 self._publish_tasks()
-                mem_ctx = self.memory_store.build_context_snapshot(text)
-                try:
-                    rag_hits = self.rag_index.search(text, top_k=3).get("hits") or []
-                    if rag_hits:
-                        rag_lines = [
-                            f"- {h['relPath']}:{h['startLine']}-{h['endLine']} ({h['symbolHint'] or 'match'})"
-                            for h in rag_hits
-                        ]
-                        mem_ctx = (mem_ctx + "\n\nLocal Indexed Code/Docs Matches:\n" + "\n".join(rag_lines)).strip()
-                except Exception:
-                    pass
+                mem_ctx = self._build_agent_context(text, include_rag=True)
 
                 def on_tool(name: str, args: dict):
                     if cancel.is_set():
@@ -2405,6 +2434,10 @@ class RosePcBackend:
                 self.memory_store.update_task(run_id, "answered", reply)
                 if getattr(self, "intelligence", None) is not None:
                     self.intelligence.observe(source="mercury_task", content=text, success=True)
+                self.consolidator.record_turn("User", text, source="mercury")
+                self.consolidator.record_turn("Rose", reply, source="mercury")
+                if self.consolidator.pending_turn_count() >= 6:
+                    self._trigger_consolidation_bg(reason="mercury_batch")
             except InterruptedError as e:
                 self.memory_store.update_task(run_id, "cancelled", str(e))
                 self._append_log("Task", "Stopped. Previously completed actions remain in effect.", kind="system")
@@ -2497,7 +2530,7 @@ class RosePcBackend:
             res = self.multi_agent.run(prompt, mode="auto", background=False)
             return str((res.get("result") or {}).get("voiceSummary") or f"Status: {res.get('status')}")
         try:
-            mem_ctx = self.memory_store.build_context_snapshot(prompt)
+            mem_ctx = self._build_agent_context(prompt)
             reply = self.inception_client.run_task(
                 api_key=self.settings.inception_api_key,
                 model_id=self.settings.inception_model_id,
@@ -2510,6 +2543,10 @@ class RosePcBackend:
                 declarations=self.controller.get_tool_declarations(),
             )
             self._append_log("Rose (Telegram)", reply, kind="chat")
+            self.consolidator.record_turn("User", prompt, source="telegram")
+            self.consolidator.record_turn("Rose", reply, source="telegram")
+            if self.consolidator.pending_turn_count() >= 6:
+                self._trigger_consolidation_bg(reason="telegram_batch")
             return reply
         except Exception as exc:
             return f"Error executing task: {exc}"
@@ -2722,6 +2759,9 @@ def make_http_handler(backend: RosePcBackend):
                 return
             if path == "/api/telegram/status":
                 self._send_json(200, {"ok": True, **backend.telegram_bridge.status()})
+                return
+            if path == "/api/memory-files":
+                self._send_json(200, backend.consolidator.read_files())
                 return
             if path == "/desktop-hud":
                 html = build_desktop_hud_html(backend.http_port, backend.ws_port).encode("utf-8")
@@ -2987,6 +3027,26 @@ def make_http_handler(backend: RosePcBackend):
             if path == "/api/desktop-hud/voice-toggle":
                 res = backend.toggle_voice_from_hud()
                 self._send_json(200 if res.get("ok") else 400, res)
+                return
+
+            if path == "/api/memory-files":
+                res = backend.consolidator.write_files(
+                    soul=body.get("soul") if "soul" in body else None,
+                    identity=body.get("identity") if "identity" in body else None,
+                    memory=body.get("memory") if "memory" in body else None,
+                )
+                backend._broadcast({"type": "memory_files_changed", "memoryFiles": res})
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+
+            if path == "/api/memory-files/consolidate":
+                res = backend.consolidator.consolidate(
+                    reason=str(body.get("reason") or "manual_compress"),
+                    force=bool(body.get("force", True)),
+                )
+                snapshot = backend.consolidator.read_files()
+                backend._broadcast({"type": "memory_files_changed", "memoryFiles": snapshot})
+                self._send_json(200 if res.get("ok") else 400, {**res, "memoryFiles": snapshot})
                 return
 
             if path == "/api/macros/start":

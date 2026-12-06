@@ -384,7 +384,12 @@ class GeminiLivePcClient:
                 "to repeat a declined or blocked action. For installs distinguish existing files, "
                 "a usable CLI, and successful setup. Report the last observed result before proposing another action."
             )
-        mem_block = f"\n\nLong-Term Memory Context:\n{memory_context}" if memory_context.strip() else ""
+        mem_block = (
+            f"\n\nPersona & Long-Term Memory (SOUL.md / IDENTITY.md / MEMORY.md — OBEY user's exact identity, "
+            f"work, grammar/addressing, likes & reasons; NEVER invent unstored facts):\n{memory_context}"
+            if memory_context.strip()
+            else ""
+        )
         return f"""
 You are Rose, an autonomous voice-to-voice Windows PC AI agent (like Harvest Agent on PC).
 You control the user's Windows computer end-to-end yourself using your PC tools and live screen vision.

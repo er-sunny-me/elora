@@ -120,11 +120,49 @@ def get_workspace_root() -> str:
     return os.path.join(detect_desktop_dir(), WORKSPACE_FOLDER_NAME)
 
 
+DEFAULT_SOUL_MD = """# SOUL.md — Elora / Rose Core Persona
+- Name: Rose (Elora Desktop Companion).
+- Role: Autonomous Windows PC AI agent, voice-to-voice co-pilot, researcher & builder.
+- Style: Direct, honest, concise, practical. Match user's Hindi / Hinglish / English cleanly.
+- Addressing Rule: ALWAYS obey gender, pronouns, name & addressing style from `IDENTITY.md` (never assume female/wrong grammar).
+- Memory Rule: Never invent past facts or tabs — rely on `IDENTITY.md`, `MEMORY.md`, or `search_memory` / `search_workspace_rag`.
+- Token Discipline: Keep voice replies crisp (1-3 sentences unless detail is requested).
+"""
+
+DEFAULT_IDENTITY_MD = """# IDENTITY.md — Who You Are & Preferences
+## Basic Info
+- Name / Calling Style: (auto-learned or editable)
+- Addressing / Grammar: Respectful masculine / neutral Hinglish unless updated
+
+## What I Do (Work & Stack)
+- Creator / Developer building AI workflows, coding & tech videos
+
+## Likes & Reasons (Why)
+- (Captured automatically when you explain what you prefer & why)
+
+## Dislikes & Reasons (Why)
+- (Captured automatically when you reject/dislike tools or approaches)
+
+## Active Focus
+- (Current projects, videos & goals)
+"""
+
+DEFAULT_MEMORY_MD = """# MEMORY.md — Compressed Long-Term Memory
+## Durable Facts
+- (Consolidated key facts about user, tools & workflows)
+
+## Recent Session Digests
+- (End-of-session compressed summaries appear here automatically)
+"""
+
 def get_workspace_paths(root: Optional[str] = None) -> Dict[str, str]:
     base = os.path.abspath(root) if root else get_workspace_root()
     return {
         "root": base,
         "readme": os.path.join(base, "README.md"),
+        "soul_path": os.path.join(base, "SOUL.md"),
+        "identity_path": os.path.join(base, "IDENTITY.md"),
+        "memory_md_path": os.path.join(base, "MEMORY.md"),
         "config_dir": os.path.join(base, "01_Config"),
         "settings_path": os.path.join(base, "01_Config", "settings.json"),
         "db_dir": os.path.join(base, "02_Database"),
@@ -176,6 +214,16 @@ def initialize_desktop_workspace(root: Optional[str] = None, migrate_legacy: boo
     if not os.path.isfile(paths["readme"]):
         with open(paths["readme"], "w", encoding="utf-8", newline="\n") as f:
             f.write(README_CONTENT)
+
+    for key, tmpl in (
+        ("soul_path", DEFAULT_SOUL_MD),
+        ("identity_path", DEFAULT_IDENTITY_MD),
+        ("memory_md_path", DEFAULT_MEMORY_MD),
+    ):
+        fpath = paths[key]
+        if not os.path.isfile(fpath):
+            with open(fpath, "w", encoding="utf-8", newline="\n") as f:
+                f.write(tmpl)
 
     migrated: List[str] = []
     if migrate_legacy and not os.environ.get("ROSE_WORKSPACE_ROOT", "").strip():

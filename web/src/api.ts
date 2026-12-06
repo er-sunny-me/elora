@@ -333,6 +333,25 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ action }),
     }),
+  getMemoryFiles: () =>
+    requestJson<import("./types").MemoryFilesOverview>("/api/memory-files"),
+  saveMemoryFiles: (payload: { soul?: string; identity?: string; memory?: string }) =>
+    requestJson<import("./types").MemoryFilesOverview>("/api/memory-files", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  consolidateMemoryFiles: (reason = "manual_compress", force = true) =>
+    requestJson<{
+      ok: boolean;
+      skipped?: boolean;
+      reason?: string;
+      usedLlm?: boolean;
+      estTokens?: number;
+      memoryFiles?: import("./types").MemoryFilesOverview;
+    }>("/api/memory-files/consolidate", {
+      method: "POST",
+      body: JSON.stringify({ reason, force }),
+    }),
   listMacros: () => requestJson<import("./types").MacrosOverview & { ok: boolean }>("/api/macros"),
   startMacroRecording: (name: string, description = "") =>
     requestJson<{ ok: boolean; error?: string }>("/api/macros/start", {
