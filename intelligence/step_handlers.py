@@ -334,7 +334,11 @@ _POINTER_WORDS = frozenset({"former", "latter", "first", "second"})
 # than a shared bucket (Run 36). The skip is safe against the Run 39
 # leak controls because those all put a noun in the follower slot
 # ("step", "CEO", "employee") — a noun is never skipped, so the adverb
-# never gets a chance to look past it.
+# never gets a chance to look past it. Run 43 adds a guarded "-ly"
+# fallback for adverbs this list does not know (see
+# ``_is_unknown_pointer_adverb``): the suffix alone is not enough —
+# the word must not be a known "-ly" noun/name/adjective
+# (``_LY_NON_ADVERBS``) and must not be a known verb or noun.
 _POINTER_ADVERBS = frozenset({
     # degree / intensifiers
     "clearly", "obviously", "really", "simply", "definitely",
@@ -358,6 +362,31 @@ _POINTER_ADVERBS = frozenset({
     "increasingly", "also", "too",
 })
 _MAX_POINTER_ADVERBS = 2
+
+# "-ly" words that are NOT adverbs and must never be skipped as one
+# (Run 43): nouns and adjectives that can head a noun phrase after a
+# pointer — "The former family business ..." (Run 42's counterexample
+# against a bare "-ly" suffix rule), "The former daily routine ...",
+# "The former friendly team ..." — plus common given names ending in
+# "-ly" ("The latter Kelly ..."). A word here is read as the pointer's
+# follower, never skipped past. The set is the guard that lets the
+# "-ly" fallback in ``_is_unknown_pointer_adverb`` exist at all: a
+# "-ly" noun skipped past would invent a pointer the way "family"
+# would have, and a name skipped past would read its verb as the
+# pointer's. Words that are adverbs in the verb slot ("only",
+# "likely") are deliberately NOT here.
+_LY_NON_ADVERBS = frozenset({
+    # nouns
+    "family", "ally", "folly", "belly", "jelly", "rally", "valley",
+    "gully", "bully", "holly", "dally", "sally", "molly", "polly",
+    "woolly", "jolly", "silly", "chilly", "hilly",
+    # adjectives (never adverbs): time words and manner adjectives
+    "daily", "weekly", "monthly", "yearly", "early", "ugly", "lovely",
+    "lonely", "lively", "lowly", "homely", "comely", "costly",
+    "deadly", "godly", "manly", "elderly", "friendly",
+    # given names
+    "billy", "willy", "shelly", "kelly", "lilly", "emily",
+})
 
 # Words that show a fact is comparing the two sides rather than listing
 # steps: the canonical "than" construction, more/less and the comparative
@@ -466,12 +495,39 @@ def _word_stems(word: str) -> set:
     return stems
 
 
+def _is_unknown_pointer_adverb(word: str) -> bool:
+    """True when ``word`` looks like an adverb the curated list does
+    not know (Run 43): it ends in "-ly", it is not a known "-ly"
+    non-adverb (``_LY_NON_ADVERBS``), and none of its stems is a known
+    pointer verb or noun — so a known verb such as "rely" is never
+    skipped before the verb check reads it. English marks most adverbs
+    with "-ly"; the exclusion set is what keeps the heuristic from
+    swallowing a noun ("family") the way a bare suffix rule would
+    (Run 42). Three letters or fewer ("fly") never count — too short
+    to be a real "-ly" adverb in this slot."""
+    if len(word) <= 3 or not word.endswith("ly"):
+        return False
+    if word in _POINTER_ADVERBS or word in _LY_NON_ADVERBS:
+        return False
+    stems = _word_stems(word)
+    return not (stems & _POINTER_VERBS or stems & _POINTER_NOUNS)
+
+
 def _skip_pointer_adverbs(words: "list[str]") -> "list[str]":
     """Drop up to ``_MAX_POINTER_ADVERBS`` leading adverbs from a word
     list (Run 42): "clearly outshines ..." reads as "outshines ...".
-    Returns a new list; the input is never mutated."""
+    A word the curated list does not know still counts when it looks
+    like an adverb (Run 43 — the "-ly" fallback in
+    ``_is_unknown_pointer_adverb``), so "unambiguously outshines ..."
+    reads the same way. Curated and fallback skips share the cap of
+    two: a third adverb still fails closed. Returns a new list; the
+    input is never mutated."""
     n = 0
-    while n < _MAX_POINTER_ADVERBS and n < len(words) and words[n] in _POINTER_ADVERBS:
+    while (
+        n < _MAX_POINTER_ADVERBS
+        and n < len(words)
+        and (words[n] in _POINTER_ADVERBS or _is_unknown_pointer_adverb(words[n]))
+    ):
         n += 1
     return words[n:]
 
@@ -495,7 +551,14 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
     both before a parenthetical contrast ("The latter clearly, unlike
     the former, is faster.") and after one ("The latter, unlike the
     former, clearly is faster."). A third adverb fails closed, like any
-    unknown follower.
+    unknown follower. An adverb the curated list does not know is
+    still skipped when it looks like one (Run 43 — the "-ly" fallback:
+    "The latter unambiguously outshines the other.", "The former
+    undeniably is faster."). The fallback never fires on the Run 39
+    leak controls — "step", "CEO", "employee" do not end in "-ly" —
+    and never on a "-ly" noun ("family", "daily", "Kelly"), which the
+    exclusion set keeps as the follower; a known "-ly" verb ("rely")
+    is never skipped either, so the verb check still reads it.
 
     A parenthetical contrast is skipped: in "The latter, unlike the
     former, is faster." the word after "the latter" is "unlike", but the

@@ -47,6 +47,15 @@ Covered here, all offline (stub search/fetch, temp workspace):
   the sentence's shape proves it — the word after the pointer takes
   "the other" / a pointer as its object ("The latter outshines the
   other."), so the curated verb list no longer decides those cases.
+  Run 42: up to two adverbs may sit between a comparative pointer and
+  its follower ("The latter clearly outshines the other.") — they are
+  skipped before the follower is read, on both sides of a parenthetical
+  contrast; a third adverb still fails closed.
+  Run 43: an adverb the curated list does not know still counts when
+  it looks like one — the "-ly" fallback, guarded by an exclusion set
+  of "-ly" nouns/adjectives/names ("family", "daily", "Kelly") and by
+  the known-verb check ("rely"), so the fallback can never swallow the
+  pointer's real follower.
 - Unknown steps fail honestly, naming the step, with earlier results kept.
 - Write shape: a real file lands under the workspace notes folder, and
   the draft is flagged low-confidence (skeleton, escalates to LLM).
@@ -80,6 +89,7 @@ from intelligence.step_handlers import (
     _fact_side,
     _fact_side_detail,
     _has_subject,
+    _is_unknown_pointer_adverb,
     _object_pointer_side,
     _pointer_use_kind,
     _prior_results,
@@ -88,6 +98,7 @@ from intelligence.step_handlers import (
     _scrub_pointer_clause,
     _semantic_side,
     _side_profile,
+    _skip_pointer_adverbs,
     _topic_of,
     _word_stems,
 )
@@ -769,6 +780,39 @@ class TestCompareHandlers(unittest.TestCase):
             ),
             ("shared", "unattributed"),
         )
+        # Run 43: the headline case from Run 42's limitation — an
+        # adverb the curated list does not know ("unambiguously") no
+        # longer fails closed. The "-ly" fallback reads the follower
+        # after it, so the shape rule (or the verb list) still fires.
+        self.assertEqual(
+            _fact_side("The latter unambiguously outshines the other.", "Gemini 4", "Claude Opus"),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side_detail("The latter unambiguously outshines the other.", "Gemini 4", "Claude Opus"),
+            ("b", "pronoun"),
+        )
+        self.assertEqual(
+            _fact_side("The former undeniably is faster.", "Gemini 4", "Claude Opus"), "a"
+        )
+        self.assertEqual(
+            _fact_side("The latter decisively writes careful code.", "Gemini 4", "Claude Opus"),
+            "b",
+        )
+        # The fallback never fires on a "-ly" noun, adjective or name:
+        # the pointer stays unread and the fact stays shared.
+        self.assertEqual(
+            _fact_side("The former family left the other house.", "Gemini 4", "Claude Opus"),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side("The former daily routine is faster.", "Gemini 4", "Claude Opus"),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side("The latter Kelly outshines the other.", "Gemini 4", "Claude Opus"),
+            "shared",
+        )
         # An adverb between pointer and verb still fails closed — the
         # shape is only checked on the first word after the pointer
         # (pinned limitation, not a bug to fix by widening the rule).
@@ -787,6 +831,74 @@ class TestCompareHandlers(unittest.TestCase):
         self.assertEqual(
             _fact_side("It is cheap, unlike the latter.", "Gemini 4", "Claude Opus"), "shared"
         )
+
+    def test_skip_pointer_adverbs_unknown_ly_fallback(self):
+        # Run 43: an adverb the curated list does not know still
+        # counts when it looks like one — ends in "-ly", not a known
+        # "-ly" non-adverb, and not a known verb or noun. The fallback
+        # shares the cap of two with the curated list.
+        self.assertEqual(
+            _skip_pointer_adverbs(["unambiguously", "outshines", "the", "other"]),
+            ["outshines", "the", "other"],
+        )
+        for word in (
+            "undeniably", "decisively", "overwhelmingly", "resoundingly",
+            "unquestionably", "handsomely", "inarguably", "evidently",
+        ):
+            self.assertEqual(
+                _skip_pointer_adverbs([word, "is", "faster"]), ["is", "faster"], word
+            )
+        # A known adverb and an unknown one mix, in either order, and
+        # still count as two skips at most.
+        self.assertEqual(
+            _skip_pointer_adverbs(["very", "unambiguously", "outshines"]),
+            ["outshines"],
+        )
+        self.assertEqual(
+            _skip_pointer_adverbs(["unambiguously", "very", "clearly", "outshines"]),
+            ["clearly", "outshines"],
+        )
+        # A "-ly" noun, adjective or name is never skipped — it is the
+        # pointer's follower, not an adverb (Run 42's counterexample).
+        for word in (
+            "family", "daily", "weekly", "monthly", "yearly", "early",
+            "friendly", "lovely", "lonely", "ugly", "ally", "valley",
+            "kelly", "billy", "shelly", "emily",
+        ):
+            self.assertEqual(
+                _skip_pointer_adverbs([word, "is", "faster"]),
+                [word, "is", "faster"],
+                word,
+            )
+        # Words that are adverbs in the verb slot are skipped even
+        # though they are not "-ly" adverbs of manner ("only", "likely"
+        # are deliberately not in the exclusion set).
+        self.assertEqual(_skip_pointer_adverbs(["only", "wins"]), ["wins"])
+        self.assertEqual(_skip_pointer_adverbs(["likely", "wins"]), ["wins"])
+        # A known verb ending in "-ly" is never skipped: "rely" is in
+        # the verb list, so the verb check must still read it.
+        self.assertEqual(
+            _skip_pointer_adverbs(["rely", "on", "caching"]), ["rely", "on", "caching"]
+        )
+        # Too short to be a "-ly" adverb, and a non-"-ly" unknown word
+        # both fail closed — the fallback is a suffix heuristic, not a
+        # licence to skip anything.
+        self.assertEqual(_skip_pointer_adverbs(["fly", "south"]), ["fly", "south"])
+        self.assertEqual(
+            _skip_pointer_adverbs(["banana", "outshines", "the", "other"]),
+            ["banana", "outshines", "the", "other"],
+        )
+        # The input list is never mutated.
+        words = ["unambiguously", "is", "faster"]
+        _skip_pointer_adverbs(words)
+        self.assertEqual(words, ["unambiguously", "is", "faster"])
+        # The helper itself, directly.
+        self.assertTrue(_is_unknown_pointer_adverb("unambiguously"))
+        self.assertFalse(_is_unknown_pointer_adverb("family"))
+        self.assertFalse(_is_unknown_pointer_adverb("rely"))
+        self.assertFalse(_is_unknown_pointer_adverb("fly"))
+        self.assertFalse(_is_unknown_pointer_adverb("banana"))
+        self.assertFalse(_is_unknown_pointer_adverb("clearly"))
 
     def test_pointer_use_kind_units(self):
         # The kind is what level 2 decides on: "verb" (the pointer is
@@ -829,6 +941,32 @@ class TestCompareHandlers(unittest.TestCase):
         # The skip works on both sides of a parenthetical contrast.
         self.assertEqual(kind("The latter, unlike the former, clearly is faster.", "latter"), "verb")
         self.assertEqual(kind("The latter clearly, unlike the former, is faster.", "latter"), "verb")
+        # Run 43: an adverb the curated list does not know still counts
+        # when it looks like one — the "-ly" fallback. A known verb, a
+        # stem verb and an unknown verb via the shape all fire through
+        # it, and it mixes with a curated adverb up to the cap of two.
+        self.assertEqual(kind("The latter unambiguously outshines the other.", "latter"), "verb")
+        self.assertEqual(kind("The former undeniably is faster.", "former"), "verb")
+        self.assertEqual(kind("The latter decisively writes careful code.", "latter"), "verb")
+        self.assertEqual(kind("The former very unambiguously is faster.", "former"), "verb")
+        self.assertEqual(kind("The latter unambiguously very clearly outshines the other.", "latter"), "")
+        self.assertEqual(kind("The latter really very unambiguously outshines the other.", "latter"), "")
+        # The fallback works on both sides of a parenthetical contrast.
+        self.assertEqual(kind("The latter, unlike the former, unambiguously is faster.", "latter"), "verb")
+        self.assertEqual(kind("The latter unambiguously, unlike the former, is faster.", "latter"), "verb")
+        # The fallback never fires on a "-ly" noun, adjective or name:
+        # "family" / "daily" / "Kelly" is the follower, not an adverb,
+        # so the pointer stays unread — the Run 42 counterexample and
+        # its siblings, pinned.
+        self.assertEqual(kind("The former family left the other house.", "former"), "")
+        self.assertEqual(kind("The former family business is faster.", "former"), "")
+        self.assertEqual(kind("The former daily routine is faster.", "former"), "")
+        self.assertEqual(kind("The latter Kelly outshines the other.", "latter"), "")
+        # A known "-ly" verb is never skipped: "rely" is in the verb
+        # list, so the verb check still reads it.
+        self.assertEqual(kind("The latter rely on caching.", "latter"), "verb")
+        # A non-"-ly" unknown word still fails closed.
+        self.assertEqual(kind("The latter banana outshines the other.", "latter"), "")
         # A third adverb fails closed — the skip stops at two, and
         # "clearly" is not a verb, a noun, or followed by "the other".
         self.assertEqual(kind("The latter really very clearly outshines the other.", "latter"), "")
@@ -1693,6 +1831,36 @@ class TestCompareHandlers(unittest.TestCase):
         self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (2, 2, 1))
         self.assertEqual(out["sideAFacts"][1]["fact"], "The former really is faster.")
         self.assertEqual(out["sideBFacts"][1]["fact"], "The latter clearly outshines the other.")
+        self.assertEqual(out["sharedFacts"][0]["fact"], "It does something.")
+        self.assertEqual(out["confidence"], 0.7)
+
+    def test_compare_items_unknown_adverb_pointer_facts(self):
+        # Run 43, end to end: a pointer with an adverb the curated list
+        # does not know ("unambiguously", "undeniably") before its
+        # follower lands on its side through level 2 — no embedder
+        # needed. (The "-ly"-noun fail-closed cases are pinned at unit
+        # level only: end to end, the semantic pass may still rescue
+        # such a fact on its content, which is by design.)
+        facts = {
+            "facts": [
+                {"fact": "Gemini 4 is fast and cheap.", "source": "Gemini 4 speed"},
+                {"fact": "Claude Opus writes careful code.", "source": "Claude Opus coding"},
+                {"fact": "The latter unambiguously outshines the other.", "source": "AI news roundup"},
+                {"fact": "The former undeniably is faster.", "source": "AI news roundup"},
+                {"fact": "It does something.", "source": "AI news roundup"},
+            ],
+            "factCount": 5,
+        }
+        out = self.registry.default_handler(
+            "compare_items",
+            _threaded_input(
+                "Compare Gemini 4 with Claude Opus — sort the gathered facts by side",
+                {"extract_facts": facts},
+            ),
+        )
+        self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (2, 2, 1))
+        self.assertEqual(out["sideAFacts"][1]["fact"], "The former undeniably is faster.")
+        self.assertEqual(out["sideBFacts"][1]["fact"], "The latter unambiguously outshines the other.")
         self.assertEqual(out["sharedFacts"][0]["fact"], "It does something.")
         self.assertEqual(out["confidence"], 0.7)
 
