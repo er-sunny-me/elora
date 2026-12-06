@@ -745,6 +745,31 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
     41 shape rule), and no existing marker matches the phrase, so
     it needs its own marker entry.
 
+    Run 50: "in contrast to" — the same three-word shape, and the
+    same milder bug the probe measured before the change: "The
+    former in contrast to the latter wins." stayed shared — the
+    latter was already the object (the two-word lookback catches
+    it via "contrast" in ``_POINTER_PRECEDERS``), but the former
+    read nothing, so no subject was recovered. It joins the
+    three-word lookback (belt and braces — the backward half
+    already worked) and the forward parenthetical skip (the half
+    that was actually missing) — and NOTHING else: "contrast" is
+    already a comparative marker, so an ordinal fact whose only
+    marker is the phrase itself ("The first in contrast to the
+    second runs.") already consults its ordinals, and
+    ``_POINTER_CLAUSE_PRECEDER`` already writes the phrase out in
+    full, so "It is cheap, in contrast to the latter." was already
+    scrubbed and excluded on side B before this run
+    (probe-measured, /tmp/probe_run50_contrast.py). A fronted
+    phrase ("In contrast to the former, the latter wins.") still
+    leaves the latter its subject: the fronted pointer itself is
+    read as the object of its own phrase (kind "preceded", via
+    "contrast"), while the fact lands on B. "in" / "contrast" /
+    "to" collide with no word the gate reads as a verb or noun
+    (verified programmatically before the edit — "contrast" is a
+    preceder, "contrasts" stems to nothing in ``_POINTER_VERBS``,
+    so the skip cannot steal a genuine verb).
+
     A parenthetical contrast is skipped: in "The latter, unlike the
     former, is faster." the word after "the latter" is "unlike", but the
     pointer's real follower is the verb after the parenthetical closes
@@ -779,6 +804,10 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
     # already "preceded"), so the three-word entry here is belt and
     # braces — the list now names every contrast phrase in one
     # place, and stays correct if the preceder set ever changes.
+    # Run 50: "in contrast to" joins them too — same three-word
+    # shape, same belt-and-braces entry: the two-word lookback
+    # already catches it via "contrast" in ``_POINTER_PRECEDERS``
+    # (probe-measured: the latter's kind was already "preceded").
     if len(words_before) >= 3 and words_before[-3:] in (
         ["in", "place", "of"],
         ["in", "lieu", "of"],
@@ -786,6 +815,7 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
         ["in", "favour", "of"],
         ["in", "favor", "of"],
         ["as", "opposed", "to"],
+        ["in", "contrast", "to"],
     ):
         return "preceded"
     words_after = re.findall(r"[a-z0-9]+", text[match.end():])
@@ -816,9 +846,17 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
     # verb — "The former opposed the latter." still lands on A via
     # the Run 41 shape rule ("opposed" followed by "the latter"),
     # pinned by test.
+    # Run 50: "in contrast to" is skipped the same way — "in
+    # contrast to the latter" is five words too, and again this is
+    # the half that was actually missing: the backward check already
+    # made the latter the object (via "contrast" in the preceders),
+    # but the former read nothing, so the fact stayed shared.
+    # "contrast" is a preceder, not a verb ("contrasts" stems to
+    # nothing in ``_POINTER_VERBS``), so the skip can never steal a
+    # genuine verb.
     if (
         len(words_after) >= 5
-        and words_after[0:3] in (["in", "place", "of"], ["in", "lieu", "of"], ["in", "preference", "to"], ["in", "favour", "of"], ["in", "favor", "of"], ["as", "opposed", "to"])
+        and words_after[0:3] in (["in", "place", "of"], ["in", "lieu", "of"], ["in", "preference", "to"], ["in", "favour", "of"], ["in", "favor", "of"], ["as", "opposed", "to"], ["in", "contrast", "to"])
         and words_after[3] == "the"
         and words_after[4] in _POINTER_WORDS
     ):
