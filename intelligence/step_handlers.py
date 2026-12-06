@@ -1380,8 +1380,18 @@ def _is_fronted_accompaniment(words_after: "list[str]") -> bool:
     contrast re-tried after it. A parenthetical contrast may sit
     between the verb and its object too
     ("outshines, unlike the former, the prize" — Run 63), with
-    adverbs on either side of it. That shape is a whole clause
-    about the pointer ("With the latter comes the prize."
+    adverbs on either side of it. A second inverted clause may
+    follow the first verb instead of its object ("And with the
+    second outshines, in contrast to the first, comes the prize."
+    — Run 67): the prize comes with the pointer, the same
+    accompaniment read one clause further out — the second verb +
+    its object is a second clause about the same pointer, its
+    subject elided. The first verb needs its own proof there —
+    it has no object after it — so the read only runs when it is
+    verb-shaped (a listed verb, or an unknown word carrying a
+    verb inflection): a bare noun in the first slot ("CEO",
+    "model", "step") still fails closed. That shape is a whole
+    clause about the pointer ("With the latter comes the prize."
     — the prize comes with the latter), so the pointer is its subject.
     The verb may be one the list does not know ("outshines the prize"
     — Run 55, the Run 41 shape argument: the word is none of the
@@ -1414,6 +1424,21 @@ def _is_fronted_accompaniment(words_after: "list[str]") -> bool:
         head = _skip_pointer_adverbs(head)
     if not head or not _is_fronted_accompaniment_verb(head[0]):
         return False
+    # Run 67: whether the first verb is verb-shaped — a listed verb,
+    # or an unknown word carrying a verb inflection (``_word_stems``
+    # strips one: "outshines" -> "outshine"). Only consulted by the
+    # second-clause read below: there the first verb has no object
+    # after it to prove the slot the way the article check does in
+    # the single-clause form, so a bare noun in the slot ("CEO",
+    # "model", "step" — nothing to strip) must fail closed there,
+    # the way the Run 55/62 pins require. A plural role-noun
+    # ("employees", "steps") still reads as a verb — its stem is no
+    # noun the gate knows — a known hole, pinned by test, for a
+    # later run's role-noun set.
+    first_verb_shaped = (
+        _word_stems(head[0]) & _POINTER_VERBS
+        or len(_word_stems(head[0])) > 1
+    )
     # Run 64: the parenthetical is tried BEFORE the adverbs are
     # skipped — "instead" is an adverb in its own right, so the
     # adverb skip would eat the head of "instead of the <pointer>"
@@ -1438,7 +1463,50 @@ def _is_fronted_accompaniment(words_after: "list[str]") -> bool:
         return False
     if rest[0] in ("the", "a", "an"):
         return len(rest) >= 2
-    return _is_bare_accompaniment_noun(rest[0])
+    if _is_bare_accompaniment_noun(rest[0]):
+        return True
+    # Run 67: a second inverted clause after the first verb ("And
+    # with the second outshines, in contrast to the first, comes
+    # the prize."): the prize comes with the pointer, the same
+    # accompaniment read one clause further out — the first verb
+    # already proved the pointer's clause, and the second verb +
+    # its object is a second clause about the same pointer, its
+    # subject elided. The second verb's slot is proven the same
+    # way as the first (the Run 41/55 shape: a listed verb, or an
+    # unknown word that is none of the things the gate knows — the
+    # denylist is consulted the same way, so "last the prize" and
+    # a noun in the slot, "model wins the prize", still fail
+    # closed), and its object the same way (an article + word, or
+    # a bare noun — "comes victory" reads the way "outshines
+    # victory" does). The first verb needs its own proof here —
+    # it has no object after it — so the read only runs when it
+    # is verb-shaped (``first_verb_shaped`` above): a noun in the
+    # first slot ("CEO wins the prize", "CEO, wins the prize",
+    # "CEO, in contrast to the former, wins the prize") still
+    # fails closed, the Run 55/62/63/64 pins. Adverbs may sit
+    # between the second verb and its object ("comes clearly the
+    # prize"), the Run 63 discipline; adverbs before the second
+    # verb were already skipped with the parenthetical above
+    # ("clearly comes the prize"). A bare second verb ("comes.")
+    # still fails closed, the same as a bare first verb — each arm
+    # requires a word after the verb, the Run 64 discipline. The
+    # bare-noun check above runs first on purpose: an unknown
+    # second verb ("trounces the prize") already landed before
+    # this run by reading as the first verb's bare object, so only
+    # the listed-verb gap is new here — the two paths agree on the
+    # verdict. A parenthetical after the second verb ("comes,
+    # unlike the former, the prize") is a further position and
+    # still fails closed, pinned by test.
+    if not first_verb_shaped:
+        return False
+    if not _is_fronted_accompaniment_verb(rest[0]):
+        return False
+    tail = _skip_pointer_adverbs(rest[1:])
+    if not tail:
+        return False
+    if tail[0] in ("the", "a", "an"):
+        return len(tail) >= 2
+    return _is_bare_accompaniment_noun(tail[0])
 
 
 def _has_verbless_pointer_subject(text_before: str) -> bool:
@@ -1914,6 +1982,39 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
     do — it is belt and braces there, since the old marker already
     fired on these forms by accident (it read the time word as
     the verb and the real verb as its bare object).
+
+    Run 67: a second inverted clause after the first verb ("And
+    with the second outshines, in contrast to the first, comes
+    the prize.") — the fronted accompaniment reads one clause
+    further out: the second verb + its object is a second clause
+    about the same pointer, its subject elided, so the pointer is
+    the subject of the first clause and the elided accompaniment
+    of the second. The verb slot and its object are proven the
+    same way as the first (Run 41/55 shape, denylist included),
+    so a denylist word ("last the prize") or a noun ("model wins
+    the prize", "family wins the prize") in the second slot still
+    fails closed, and a bare second verb ("comes.") the same as a
+    bare first verb. The first verb needs its own proof — it has
+    no object after it in this shape — so the read only runs when
+    it is verb-shaped (a listed verb, or an unknown word carrying
+    a verb inflection: "outshines", "trounced", "came"); a bare
+    noun there ("CEO wins the prize", "CEO, wins the prize")
+    still fails closed, the Run 55/62/63/64 pins. A plural
+    role-noun ("employees", "steps") still reads as a verb — its
+    stem is no noun the gate knows — a known hole, pinned by
+    test, for a later run's role-noun set. The marker needs no new
+    slot: it already fires on every form the gate now reads
+    (probe-measured — the bare-object arm reads the second verb,
+    and its deny set is exactly the denylist the verb check
+    consults, so the two cannot drift apart; a marker that fires
+    where the gate fails closed changes nothing). A fact with a
+    second clause AND a clause about the other side now reads
+    both its subjects, the Run 53 way ("And with the latter
+    outshines, comes the prize, and the former wins." goes A to
+    shared-"both"). A time adverbial before the second verb
+    ("outshines, yesterday comes the prize") and a parenthetical
+    after it ("comes, unlike the former, the prize") are further
+    positions and still fail closed.
 
     A parenthetical contrast is skipped: in "The latter, unlike the
     former, is faster." the word after "the latter" is "unlike", but the

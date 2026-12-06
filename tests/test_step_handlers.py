@@ -6403,6 +6403,63 @@ class TestCompareHandlers(unittest.TestCase):
             kind("And with the latter yesterday family the prize.", "latter"),
             "preceded",
         )
+        # Run 67: a second inverted clause after the first verb —
+        # the second verb + its object is a second clause about the
+        # same pointer, so the kind is "verb" again, both directions,
+        # pronouns and ordinals.
+        for verb2 in ("comes", "wins", "runs", "arrives"):
+            self.assertEqual(
+                kind(
+                    f"And with the latter outshines, in contrast to the former, {verb2} the prize.",
+                    "latter",
+                ),
+                "verb",
+                verb2,
+            )
+            self.assertEqual(
+                kind(
+                    f"And with the second outshines, in contrast to the first, {verb2} the prize.",
+                    "second",
+                ),
+                "verb",
+                verb2,
+            )
+        self.assertEqual(
+            kind("And with the latter wins, in contrast to the former, comes the prize.", "latter"),
+            "verb",
+        )
+        self.assertEqual(
+            kind("And with the second outshines, comes victory.", "second"),
+            "verb",
+        )
+        # A bare second verb, a denylist word in the second slot, a
+        # noun there, and a denylist object after it all fail closed.
+        self.assertEqual(
+            kind("And with the latter outshines, in contrast to the former, comes.", "latter"),
+            "preceded",
+        )
+        self.assertEqual(
+            kind("And with the latter outshines, in contrast to the former, last the prize.", "latter"),
+            "preceded",
+        )
+        self.assertEqual(
+            kind("And with the latter outshines, in contrast to the former, model wins the prize.", "latter"),
+            "preceded",
+        )
+        self.assertEqual(
+            kind("And with the latter outshines, in contrast to the former, comes home.", "latter"),
+            "preceded",
+        )
+        # A time adverbial before the second verb and a parenthetical
+        # after it are further positions — still "preceded", pinned.
+        self.assertEqual(
+            kind("And with the latter outshines, yesterday comes the prize.", "latter"),
+            "preceded",
+        )
+        self.assertEqual(
+            kind("And with the latter outshines, in contrast to the former, comes, unlike the former, the prize.", "latter"),
+            "preceded",
+        )
 
     def test_word_stems_units(self):
         self.assertIn("write", _word_stems("writes"))
@@ -9459,6 +9516,436 @@ class TestCompareHandlers(unittest.TestCase):
             "shared",
         )
 
+    def test_fact_side_fronted_with_second_clause(self):
+        # Run 67: Run 66 limitation (9) — a second inverted clause
+        # after the first verb stayed shared ("And with the second
+        # outshines, in contrast to the first, comes the prize."):
+        # the fronted accompaniment read the first verb and then
+        # expected its object, but found a second verb instead.
+        # The second verb + its object is a second clause about the
+        # same pointer (its subject elided — the prize comes with
+        # the pointer), so the fact now lands on its side, pronouns
+        # and ordinals, both directions. The probe measured all of
+        # these shared before the change
+        # (/tmp/probe_run67_second_clause.py,
+        # /tmp/probe_run67b_edges.py).
+        _phrases_67 = (
+            "in contrast to the former",
+            "in contrast with the former",
+            "in comparison to the former",
+            "in comparison with the former",
+            "as opposed to the former",
+            "compared with the former",
+            "compared to the former",
+            "instead of the former",
+            "in place of the former",
+            "in lieu of the former",
+            "in preference to the former",
+            "in favour of the former",
+            "in favor of the former",
+        )
+        for phrase in _phrases_67:
+            # Post-verb, pronoun and ordinal, both directions.
+            self.assertEqual(
+                _fact_side(
+                    f"And with the latter outshines, {phrase}, comes the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "b",
+                phrase,
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"And with the first outshines, {phrase.replace('the former', 'the latter')}, comes the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "a",
+                phrase,
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"And with the second outshines, {phrase}, comes the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "b",
+                phrase,
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"And with the former outshines, {phrase.replace('the former', 'the latter')}, comes the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "a",
+                phrase,
+            )
+        # No parenthetical at all, and a listed first verb.
+        for pointer, side in (("latter", "b"), ("former", "a"), ("second", "b"), ("first", "a")):
+            self.assertEqual(
+                _fact_side(
+                    f"And with the {pointer} outshines, comes the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                side,
+                pointer,
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"And with the {pointer} wins, comes the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                side,
+                pointer,
+            )
+        # The second verb itself: listed verbs, and a bare-noun
+        # object after it ("comes victory" reads the way
+        # "outshines victory" does).
+        for verb2 in ("comes", "wins", "runs", "arrives", "follows"):
+            self.assertEqual(
+                _fact_side(
+                    f"And with the second outshines, in contrast to the first, {verb2} the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "b",
+                verb2,
+            )
+        self.assertEqual(
+            _fact_side(
+                "And with the second outshines, in contrast to the first, comes victory.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        # An unknown second verb already landed before this run by
+        # reading as the first verb's bare object ("trounces" is
+        # none of the things the gate knows) — the verdict is the
+        # same, the path is the old one; only the listed-verb gap
+        # is new here.
+        self.assertEqual(
+            _fact_side(
+                "And with the second outshines, in contrast to the first, trounces the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        # Adverbs on either side of the second verb, and a pause
+        # comma after it (Run 62: a comma after the verb is a joint
+        # of the shape).
+        self.assertEqual(
+            _fact_side(
+                "And with the second clearly outshines, in contrast to the first, comes the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the second outshines, in contrast to the first, clearly comes the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the second outshines, in contrast to the first, comes clearly the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the second outshines, in contrast to the first, comes, the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        # Detail pins: the pointer is the subject, both directions.
+        self.assertEqual(
+            _fact_side_detail(
+                "And with the second outshines, in contrast to the first, comes the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            ("b", "pronoun"),
+        )
+        self.assertEqual(
+            _fact_side_detail(
+                "And with the first outshines, in contrast to the second, comes the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            ("a", "pronoun"),
+        )
+        # The helper itself: a second clause reads, a bare second
+        # verb and the denylist guards do not.
+        self.assertTrue(
+            _is_fronted_accompaniment(
+                ["outshines", "in", "contrast", "to", "the", "first", "comes", "the", "prize"]
+            )
+        )
+        self.assertTrue(
+            _is_fronted_accompaniment(["outshines", "comes", "the", "prize"])
+        )
+        self.assertTrue(
+            _is_fronted_accompaniment(
+                ["wins", "in", "contrast", "to", "the", "first", "comes", "victory"]
+            )
+        )
+        self.assertFalse(
+            _is_fronted_accompaniment(
+                ["outshines", "in", "contrast", "to", "the", "first", "comes"]
+            )
+        )
+        self.assertFalse(
+            _is_fronted_accompaniment(
+                ["outshines", "in", "contrast", "to", "the", "first", "last", "the", "prize"]
+            )
+        )
+        self.assertFalse(
+            _is_fronted_accompaniment(
+                ["outshines", "in", "contrast", "to", "the", "first", "comes", "home"]
+            )
+        )
+        # Leak controls — all stay shared: a bare second verb, a
+        # denylist word in the second slot (and its inflection), a
+        # noun there, a denylist object after the second verb.
+        self.assertEqual(
+            _fact_side(
+                "And with the second outshines, in contrast to the first, comes.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the second outshines, in contrast to the first, last the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the second outshines, in contrast to the first, lasts the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the second outshines, in contrast to the first, model wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        # "family" is the genuine noun in the second slot (a "-ly"
+        # noun — excluded from the bare-noun check and the verb
+        # check alike), so it fails closed.
+        self.assertEqual(
+            _fact_side(
+                "And with the second outshines, in contrast to the first, family wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        # "CEO" in the second slot does NOT fail closed — but not
+        # through the second clause: it reads as the first verb's
+        # bare object ("outshines CEO", the Run 55 path), so the
+        # fact lands on B before the second clause is ever reached.
+        # "model" above is the one that proves the second slot,
+        # because "model" is no bare object.
+        self.assertEqual(
+            _fact_side(
+                "And with the second outshines, in contrast to the first, CEO wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        # A past-tense first verb reads too: "trounced" carries an
+        # "-ed" inflection, "came" is a listed verb.
+        self.assertEqual(
+            _fact_side(
+                "And with the second trounced, comes the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the second came, in contrast to the first, wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        # The plural-noun hole, pinned: a plural role-noun in the
+        # first slot ("employees", "steps") still reads as a verb —
+        # its stem is no noun the gate knows, so the verb-shape
+        # check passes it. Closing it needs a role-noun set, a
+        # later run's job; the singular forms above stay shared.
+        self.assertEqual(
+            _fact_side(
+                "And with the second employees, wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the second steps, in contrast to the first, wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the second outshines, in contrast to the first, comes home.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the second outshines, in contrast to the first, comes today.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        # A doubled parenthetical still fails closed past the one
+        # skip (Run 63 pin, one clause further out).
+        self.assertEqual(
+            _fact_side(
+                "And with the second outshines, unlike the first, unlike the second, comes the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        # Residuals, pinned: a time adverbial before the second
+        # verb and a parenthetical after it are further positions;
+        # the plain form has no fronted "with" to govern the
+        # second clause, so it stays shared too.
+        self.assertEqual(
+            _fact_side(
+                "And with the second outshines, yesterday comes the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the second outshines, in contrast to the first, comes, unlike the former, the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The second outshines, comes the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The latter outshines, comes the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        # Deliberate behaviour changes, pinned (not regressions):
+        # a fact with a second clause AND a clause about the other
+        # side now reads both its subjects, the Run 53 way — two
+        # claims about two sides is shared-"both".
+        for fact in (
+            "And with the latter outshines, comes the prize, and the former wins.",
+            "The former wins, and with the latter outshines, comes the prize.",
+            "And with the second outshines, in contrast to the first, comes the prize, and the former wins.",
+        ):
+            self.assertEqual(
+                _fact_side_detail(fact, "Gemini 4", "Claude Opus"),
+                ("shared", "both"),
+                fact,
+            )
+        # The repeated-pointer edge, pinned: the same pointer word
+        # twice, first as the parenthetical object and then as a
+        # subject ("... in contrast to the former, comes the prize,
+        # and the former wins.") — ``_pointer_sides`` only consults
+        # the first match per pointer word, so the later subject is
+        # invisible and the fact lands on B. The single-clause twin
+        # already did this before this run (probe-measured,
+        # /tmp/probe_run67d_repeat.py, stash-verified), so this run
+        # changes nothing about the aggregation — consulting every
+        # match is a separate run's job.
+        self.assertEqual(
+            _fact_side_detail(
+                "And with the latter outshines, in contrast to the former, comes the prize, and the former wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            ("b", "pronoun"),
+        )
+        self.assertEqual(
+            _fact_side_detail(
+                "And with the second outshines, in contrast to the first, comes the prize, and the first wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            ("b", "pronoun"),
+        )
+        # Old-guard pins: a noun in the first verb slot, the Run 52
+        # parenthetical, and a genuine mid-clause object.
+        self.assertEqual(
+            _fact_side(
+                "And with the latter CEO wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "It is cheap, and with the latter close behind.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former contrasts with the latter wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+
     def test_fact_side_plain_time_adverbial(self):
         # Run 66: the same skip in the plain form — "The latter
         # yesterday wins the prize." stayed shared (only "last week"
@@ -9736,6 +10223,34 @@ class TestCompareHandlers(unittest.TestCase):
         self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (2, 2, 1))
         self.assertEqual(out["sideAFacts"][1]["fact"], "And with the first yesterday comes victory.")
         self.assertEqual(out["sideBFacts"][1]["fact"], "And with the second last week wins the prize.")
+        self.assertEqual(out["sharedFacts"][0]["fact"], "It does something.")
+        self.assertEqual(out["confidence"], 0.7)
+
+    def test_compare_items_fronted_with_second_clause_pointer_facts(self):
+        # Run 67, end to end: a second-clause fact in a fronted
+        # "with" phrase lands on its side through level 2, no
+        # embedder needed. Before Run 67 both facts stayed shared
+        # (probe-measured).
+        facts = {
+            "facts": [
+                {"fact": "Gemini 4 is fast and cheap.", "source": "Gemini 4 speed"},
+                {"fact": "Claude Opus writes careful code.", "source": "Claude Opus coding"},
+                {"fact": "And with the second outshines, in contrast to the first, comes the prize.", "source": "AI news roundup"},
+                {"fact": "And with the first wins, unlike the latter, comes victory.", "source": "AI news roundup"},
+                {"fact": "It does something.", "source": "AI news roundup"},
+            ],
+            "factCount": 5,
+        }
+        out = self.registry.default_handler(
+            "compare_items",
+            _threaded_input(
+                "Compare Gemini 4 with Claude Opus — sort the gathered facts by side",
+                {"extract_facts": facts},
+            ),
+        )
+        self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (2, 2, 1))
+        self.assertEqual(out["sideAFacts"][1]["fact"], "And with the first wins, unlike the latter, comes victory.")
+        self.assertEqual(out["sideBFacts"][1]["fact"], "And with the second outshines, in contrast to the first, comes the prize.")
         self.assertEqual(out["sharedFacts"][0]["fact"], "It does something.")
         self.assertEqual(out["confidence"], 0.7)
 
