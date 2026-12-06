@@ -43,6 +43,10 @@ Covered here, all offline (stub search/fetch, temp workspace):
   the other side wins on the similarity floor alone. Without the
   exclusion the "cheap" content would misattribute "It is cheap,
   unlike the former." onto side A.
+  Run 41: a verb the list does not know still counts as a pointer when
+  the sentence's shape proves it — the word after the pointer takes
+  "the other" / a pointer as its object ("The latter outshines the
+  other."), so the curated verb list no longer decides those cases.
 - Unknown steps fail honestly, naming the step, with earlier results kept.
 - Write shape: a real file lands under the workspace notes folder, and
   the draft is flagged low-confidence (skeleton, escalates to LLM).
@@ -693,6 +697,63 @@ class TestCompareHandlers(unittest.TestCase):
             "shared",
         )
 
+    def test_fact_side_pointer_unknown_verb_structural_object(self):
+        # Run 41: Run 40 limitation (9) — a verb the list does not know
+        # ("The latter outshines the other.") failed closed to shared.
+        # Now the sentence's shape carries it: the word after the
+        # pointer takes "the other" / a pointer as its object, so the
+        # pointer is the subject of a comparison between the two sides,
+        # whatever the verb is. The headline case from the limitation:
+        self.assertEqual(
+            _fact_side("The latter outshines the other.", "Gemini 4", "Claude Opus"), "b"
+        )
+        self.assertEqual(
+            _fact_side_detail("The latter outshines the other.", "Gemini 4", "Claude Opus"),
+            ("b", "pronoun"),
+        )
+        # The same shape the other way round, and with the other
+        # pointer as the object instead of "the other".
+        self.assertEqual(
+            _fact_side("The former trounces the latter.", "Gemini 4", "Claude Opus"), "a"
+        )
+        self.assertEqual(
+            _fact_side("The latter eclipses the former.", "Gemini 4", "Claude Opus"), "b"
+        )
+        self.assertEqual(
+            _fact_side("The former outshines the others.", "Gemini 4", "Claude Opus"), "a"
+        )
+        # The Run 39 leak controls still hold: the shape needs the
+        # object right after the verb slot, so a role noun is still not
+        # a pointer even when "the other" appears later in the fact.
+        self.assertEqual(
+            _fact_side("The former employee left the other office.", "Gemini 4", "Claude Opus"),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side_detail(
+                "The former employee left the other office.", "Gemini 4", "Claude Opus"
+            ),
+            ("shared", "unattributed"),
+        )
+        # An adverb between pointer and verb still fails closed — the
+        # shape is only checked on the first word after the pointer
+        # (pinned limitation, not a bug to fix by widening the rule).
+        self.assertEqual(
+            _fact_side("The latter clearly outshines the other.", "Gemini 4", "Claude Opus"),
+            "shared",
+        )
+        # And the old controls are untouched: a step, a role, and an
+        # object pointer alone are still shared.
+        self.assertEqual(
+            _fact_side("The first step needs more time.", "Gemini 4", "Claude Opus"), "shared"
+        )
+        self.assertEqual(
+            _fact_side("The former CEO praised the tool.", "Gemini 4", "Claude Opus"), "shared"
+        )
+        self.assertEqual(
+            _fact_side("It is cheap, unlike the latter.", "Gemini 4", "Claude Opus"), "shared"
+        )
+
     def test_pointer_use_kind_units(self):
         # The kind is what level 2 decides on: "verb" (the pointer is
         # the subject), "noun" (a side-naming noun follows), "preceded"
@@ -707,6 +768,25 @@ class TestCompareHandlers(unittest.TestCase):
         self.assertEqual(kind("The second costs less.", "second"), "verb")
         self.assertEqual(kind("The latter outperformed the first.", "latter"), "verb")
         self.assertEqual(kind("The former won the benchmark.", "former"), "verb")
+        # Run 41: a verb the list does not know still counts when the
+        # sentence's shape proves the pointer is the subject — the word
+        # after the pointer takes "the other" / a pointer as its
+        # object, and that object can only be the compared-against
+        # side. "outshines"/"trounces"/"eclipses" are not in the verb
+        # list; the shape carries them.
+        self.assertEqual(kind("The latter outshines the other.", "latter"), "verb")
+        self.assertEqual(kind("The former trounces the latter.", "former"), "verb")
+        self.assertEqual(kind("The latter eclipses the former.", "latter"), "verb")
+        self.assertEqual(kind("The former outshines the others.", "former"), "verb")
+        self.assertEqual(kind("The second outclasses the first.", "second"), "verb")
+        # The shape needs the object right after the verb slot: a role
+        # noun whose own verb is followed by "the other" is still not
+        # a pointer ("employee" is the follower, not the verb).
+        self.assertEqual(kind("The former employee left the other office.", "former"), "")
+        # An adverb between pointer and verb is not checked — the shape
+        # only looks at the first word after the pointer, so this fails
+        # closed (deliberate: Run 41 limitation).
+        self.assertEqual(kind("The latter clearly outshines the other.", "latter"), "")
         self.assertEqual(kind("The second model is safer.", "second"), "noun")
         self.assertEqual(kind("The latter models are faster.", "latter"), "noun")
         self.assertEqual(kind("The first one wins on speed.", "first"), "noun")
@@ -1507,6 +1587,35 @@ class TestCompareHandlers(unittest.TestCase):
             ),
             "a",
         )
+
+    def test_compare_items_unknown_verb_pointer_facts(self):
+        # Run 41, end to end: a pointer followed by a verb the list
+        # does not know lands on its side through the structural rule
+        # (the word after the pointer takes "the other" / a pointer as
+        # its object) — no embedder needed, level 2 attributes it
+        # before the semantic pass ever sees it.
+        facts = {
+            "facts": [
+                {"fact": "Gemini 4 is fast and cheap.", "source": "Gemini 4 speed"},
+                {"fact": "Claude Opus writes careful code.", "source": "Claude Opus coding"},
+                {"fact": "The latter outshines the other.", "source": "AI news roundup"},
+                {"fact": "The former trounces the latter.", "source": "AI news roundup"},
+                {"fact": "It does something.", "source": "AI news roundup"},
+            ],
+            "factCount": 5,
+        }
+        out = self.registry.default_handler(
+            "compare_items",
+            _threaded_input(
+                "Compare Gemini 4 with Claude Opus — sort the gathered facts by side",
+                {"extract_facts": facts},
+            ),
+        )
+        self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (2, 2, 1))
+        self.assertEqual(out["sideAFacts"][1]["fact"], "The former trounces the latter.")
+        self.assertEqual(out["sideBFacts"][1]["fact"], "The latter outshines the other.")
+        self.assertEqual(out["sharedFacts"][0]["fact"], "It does something.")
+        self.assertEqual(out["confidence"], 0.7)
 
     def test_compare_items_object_pointer_facts(self):
         facts = {

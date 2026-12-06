@@ -195,11 +195,15 @@ def _side_tokens(side: str) -> List[str]:
 # followed by a verb ("The former is faster.", "The latter writes careful
 # code." — the pointer is the subject) or by a noun that names the side
 # itself ("The first one wins.", "The second model is safer."), or when
-# it is the object of a comparison ("faster than the latter"). Anything
-# else after the pointer — a step, a stage, a role — means the pointer
-# is not pointing at a side, and the fact falls through to the source
-# level and then to the semantic pass. Unknown followers fail closed
-# (shared): a wrong attribution is worse than a shared bucket (Run 36).
+# it is the object of a comparison ("faster than the latter"). A verb
+# the list does not know still counts when the sentence's shape proves
+# the subject: the word after the pointer takes "the other" / "the
+# latter" as its object ("The latter outshines the other." — Run 41).
+# Anything else after the pointer — a step, a stage, a role — means the
+# pointer is not pointing at a side, and the fact falls through to the
+# source level and then to the semantic pass. Unknown followers fail
+# closed (shared): a wrong attribution is worse than a shared bucket
+# (Run 36).
 # "the first"/"the second" additionally need comparative context (see
 # ``_has_comparative_context`` below) — without a marker they are steps
 # in a list even when followed by a verb ("The first writes careful
@@ -425,7 +429,10 @@ def _word_stems(word: str) -> set:
 def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
     """How a comparative pointer ("the former"/"the latter"/"the first"/
     "the second") is used in a (lowercased) fact: "verb" (followed by a
-    verb — the pointer is the subject: "The former is faster."),
+    verb — the pointer is the subject: "The former is faster."), or
+    followed by an unknown word whose object is the other side
+    ("The latter outshines the other." — the shape, not the verb list,
+    proves the pointer is the subject, Run 41),
     "noun" (followed by a noun naming the side itself: "The second
     model is safer."), "preceded" (the object of a comparison, with no
     follower of its own: "faster than the latter"), or "" (not a pointer
@@ -451,6 +458,26 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
             return "verb"
         if stems & _POINTER_NOUNS:
             return "noun"
+        # Structural rule (Run 41): the verb list cannot know every
+        # verb, but the sentence's shape can still prove the pointer
+        # is the subject — "The latter outshines the other." The word
+        # after the pointer is followed by "the other" / "the latter"
+        # as its object, and that object can only refer to the
+        # compared-against side, so whatever sits in the verb slot,
+        # the pointer is the subject of a comparison between the two
+        # sides. "The former CEO praised the tool." does not match —
+        # "praised" is not followed by "the other" — and neither does
+        # "The first step needs more time." ("needs" is not followed
+        # by "the other" either), so the Run 39 leak controls still
+        # hold. An adverb between pointer and verb ("The latter
+        # clearly outshines the other.") still fails closed — the
+        # shape is only checked on the first word after the pointer.
+        if (
+            len(words_after) >= 3
+            and words_after[1] == "the"
+            and (words_after[2] in _POINTER_WORDS or words_after[2] in ("other", "others"))
+        ):
+            return "verb"
     words_before = re.findall(r"[a-z0-9]+", text[: match.start()])
     if any(w in _POINTER_PRECEDERS for w in words_before[-2:]):
         return "preceded"
@@ -542,18 +569,21 @@ def _fact_side_detail(fact: str, a: str, b: str, source: str = "") -> "tuple[str
        pointer is USED as one (Run 39): followed by a verb ("The former
        is faster.") or a noun naming the side itself ("The second model
        is safer."), or the object of a comparison ("faster than the
-       latter"). A step in a sequence ("The first step is to install
-       it.") or a role ("The former CEO praised the tool.") is not a
-       pointer at a side, and neither is a bare object pointer on its
-       own ("It is cheap, unlike the latter." is about "it"). "the
-       first"/"the second" additionally need a comparative marker
-       ("than", "faster", "wins", ... — Run 38). A gated-out pointer
-       falls through to the source level, and then to "unattributed" so
-       the semantic pass may still rescue it — and an object pointer
-       is not lost there: the semantic pass uses its side as an
-       exclusion (Run 40). Only consulted when the fact names neither
-       side; both pronouns in one fact mean the fact is about both
-       sides, so it stays shared.
+       latter"). A verb the list does not know still counts when the
+       sentence's shape proves the pointer is the subject: the word
+       after the pointer takes "the other" / "the latter" as its object
+       ("The latter outshines the other." — Run 41). A step in a
+       sequence ("The first step is to install it.") or a role ("The
+       former CEO praised the tool.") is not a pointer at a side, and
+       neither is a bare object pointer on its own ("It is cheap, unlike
+       the latter." is about "it"). "the first"/"the second"
+       additionally need a comparative marker ("than", "faster", "wins",
+       ... — Run 38). A gated-out pointer falls through to the source
+       level, and then to "unattributed" so the semantic pass may still
+       rescue it — and an object pointer is not lost there: the semantic
+       pass uses its side as an exclusion (Run 40). Only consulted when
+       the fact names neither side; both pronouns in one fact mean the
+       fact is about both sides, so it stays shared.
     3. The fact's source — the title/URL it was extracted from (Run 35):
        a source that names one side only attributes the fact to that
        side, so "It is fast and cheap." from "Gemini 4 speed" lands on
