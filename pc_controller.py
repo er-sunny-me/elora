@@ -763,6 +763,8 @@ class PcController:
         vault_manager: Any = None,
         approval_level=None,
         on_progress=None,
+        on_command_stream: Optional[Callable[[str, str], None]] = None,
+        visible_shell: bool = False,
         audit_log_path=None,
         ui_retry_attempts: int = UI_RETRY_ATTEMPTS,
         ui_retry_delay: float = UI_RETRY_DELAY,
@@ -777,6 +779,8 @@ class PcController:
         self.confirm_sensitive = confirm_sensitive or (lambda: False)
         self.approval_level = approval_level
         self.on_progress = on_progress or (lambda text: None)
+        self.on_command_stream = on_command_stream
+        self.visible_shell = visible_shell
         self.approval = ApprovalDialog()
         self.audit = ApprovalAudit(path=audit_log_path)
         self._last_elements: Dict[str, Dict[str, Any]] = {}
@@ -1447,42 +1451,8 @@ class PcController:
                         "error": guard_err,
                     }
                 timeout_sec = max(30, min(180, int(args.get("timeoutSec", 90) or 90)))
-                wrapped_cmd = (
-                    "$ProgressPreference = 'SilentlyContinue'; "
-                    "$env:GIT_TERMINAL_PROMPT = '0'; "
-                    + cmd
-                )
-                try:
-                    proc = subprocess.run(
-                        ["powershell", "-NoProfile", "-NonInteractive", "-Command", wrapped_cmd],
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        timeout=timeout_sec,
-                        creationflags=subprocess.CREATE_NO_WINDOW,
-                    )
-                except subprocess.TimeoutExpired as te:
-                    return {
-                        "ok": False,
-                        "timedOut": True,
-                        "failureReason": f"PowerShell command timed out after {timeout_sec}s.",
-                        "stdout": str(te.stdout or "")[:2000],
-                        "stderr": str(te.stderr or "")[:1500],
-                    }
-                reason = ""
-                if proc.returncode:
-                    output = (proc.stdout + proc.stderr).lower()
-                    conflict = "not a clean git checkout" in output or "already exists" in output
-                    reason = ("An existing directory conflicts with this install." if conflict
-                              else f"PowerShell exited with code {proc.returncode}.")
-                return {
-                    "ok": proc.returncode == 0,
-                    "failureReason": reason,
-                    "exitCode": proc.returncode,
-                    "stdout": proc.stdout[:4000],
-                    "stderr": proc.stderr[:2000],
-                }
+                visible = bool(self.visible_shell and not args.get("hidden"))
+                return self._run_powershell_live(cmd, timeout_sec, visible=visible)
 
             if name == "list_directory":
                 raw_path = str(args.get("path", ".") or ".").strip()
@@ -2149,6 +2119,154 @@ class PcController:
             "error": f"Could not find installed app matching '{raw}'.",
             "suggestions": suggestions,
         }
+
+    def _decode_ps_log(self, path: str) -> str:
+        if not os.path.isfile(path):
+            return ""
+        try:
+            with open(path, "rb") as f:
+                raw = f.read()
+        except OSError:
+            return ""
+        if not raw:
+            return ""
+        if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+            return raw.decode("utf-16", errors="replace").lstrip("\ufeff")
+        if raw.startswith(b"\xef\xbb\xbf"):
+            return raw.decode("utf-8-sig", errors="replace")
+        # PowerShell Tee-Object writes UTF-16LE without BOM on some builds
+        if len(raw) >= 4 and raw[1:2] == b"\x00":
+            return raw.decode("utf-16-le", errors="replace")
+        return raw.decode("utf-8", errors="replace")
+
+    def _kill_proc_tree(self, proc: subprocess.Popen) -> None:
+        try:
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    capture_output=True,
+                    timeout=5,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            else:
+                proc.kill()
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+    def _run_powershell_live(self, cmd: str, timeout_sec: int, visible: bool = False) -> Dict[str, Any]:
+        """Run PowerShell with refreshed Windows PATH, live output streaming, visible console when enabled, and process-tree timeout kill."""
+        with tempfile.TemporaryDirectory(prefix="rose_ps_", ignore_cleanup_errors=True) as tmp_dir:
+            script_path = os.path.join(tmp_dir, "run.ps1")
+            log_path = os.path.join(tmp_dir, "out.log")
+            exit_path = os.path.join(tmp_dir, "code.txt")
+            title_preview = (cmd.splitlines()[0] if cmd else "PowerShell").replace('"', "'")[:70]
+            cmd_banner = cmd.replace("'", "''")
+            banner_line = f"Write-Host 'PS> {cmd_banner}' -ForegroundColor Cyan\n" if visible else ""
+            ps_script = (
+                f"try {{ $host.UI.RawUI.WindowTitle = \"Elora PS> {title_preview}\" }} catch {{}}\n"
+                "$ProgressPreference = 'SilentlyContinue'\n"
+                "$env:GIT_TERMINAL_PROMPT = '0'\n"
+                "try {\n"
+                "  $mPath = [Environment]::GetEnvironmentVariable('Path', 'Machine')\n"
+                "  $uPath = [Environment]::GetEnvironmentVariable('Path', 'User')\n"
+                "  $extra = @(\"$env:LOCALAPPDATA\\hermes\\bin\", \"$env:USERPROFILE\\.local\\bin\") | Where-Object { $_ -and (Test-Path $_) }\n"
+                "  $allParts = @($mPath, $uPath) + $extra + @($env:Path)\n"
+                "  $env:Path = (($allParts -join ';') -split ';' | Where-Object { $_ } | Select-Object -Unique) -join ';'\n"
+                "} catch {}\n"
+                + banner_line
+                + "$__code = 0\n"
+                "try {\n"
+                "  $global:LASTEXITCODE = 0\n"
+                f"  & {{\n{cmd}\n  }} *>&1 | Tee-Object -FilePath '{log_path.replace(chr(39), chr(39)*2)}'\n"
+                "  if ($LASTEXITCODE -and [int]$LASTEXITCODE -ne 0) { $__code = [int]$LASTEXITCODE }\n"
+                "  elseif (-not $?) { $__code = 1 }\n"
+                "} catch {\n"
+                f"  ($_ | Out-String) | Out-File -FilePath '{log_path.replace(chr(39), chr(39)*2)}' -Append -Encoding utf8\n"
+                "  Write-Host $_ -ForegroundColor Red\n"
+                "  $__code = 1\n"
+                "}\n"
+                f"[IO.File]::WriteAllText('{exit_path.replace(chr(39), chr(39)*2)}', [string]$__code)\n"
+                "if ($__code -ne 0) { Start-Sleep -Milliseconds 900 } else { Start-Sleep -Milliseconds 350 }\n"
+                "exit $__code\n"
+            )
+            with open(script_path, "w", encoding="utf-8") as f:
+                f.write(ps_script)
+
+            flags = 0
+            if os.name == "nt":
+                flags = (
+                    getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+                    if visible
+                    else getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                )
+            ps_args = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script_path]
+            if not visible:
+                ps_args.insert(2, "-NonInteractive")
+            proc = subprocess.Popen(
+                ps_args,
+                stdin=None if visible else subprocess.DEVNULL,
+                creationflags=flags,
+            )
+
+            deadline = time.monotonic() + timeout_sec
+            last_sent = ""
+            last_emit = 0.0
+            timed_out = False
+            while True:
+                rc = proc.poll()
+                now = time.monotonic()
+                text = self._decode_ps_log(log_path)
+                if self.on_command_stream and text != last_sent and (rc is not None or (now - last_emit) >= 0.25):
+                    last_sent = text
+                    last_emit = now
+                    try:
+                        self.on_command_stream(text[-4000:], "")
+                    except Exception:
+                        pass
+                if rc is not None:
+                    break
+                if now >= deadline:
+                    timed_out = True
+                    self._kill_proc_tree(proc)
+                    break
+                time.sleep(0.18)
+
+            final_out = self._decode_ps_log(log_path)
+            if timed_out:
+                return {
+                    "ok": False,
+                    "timedOut": True,
+                    "failureReason": f"PowerShell command timed out after {timeout_sec}s.",
+                    "stdout": final_out[:4000],
+                    "stderr": "",
+                }
+
+            exit_code = proc.returncode if proc.returncode is not None else 0
+            if os.path.isfile(exit_path):
+                try:
+                    with open(exit_path, "r", encoding="utf-8") as ef:
+                        exit_code = int(ef.read().strip())
+                except Exception:
+                    pass
+            reason = ""
+            if exit_code:
+                low_out = final_out.lower()
+                conflict = "not a clean git checkout" in low_out or "already exists" in low_out
+                reason = (
+                    "An existing directory conflicts with this install."
+                    if conflict
+                    else f"PowerShell exited with code {exit_code}."
+                )
+            return {
+                "ok": exit_code == 0,
+                "failureReason": reason,
+                "exitCode": exit_code,
+                "stdout": final_out[:4000],
+                "stderr": "",
+            }
 
     def _focus_chrome_window(self) -> bool:
         active = (self.get_active_window_title() or "").lower()

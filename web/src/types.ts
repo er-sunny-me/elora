@@ -30,6 +30,7 @@ export interface TaskRun {
 export interface CommandEntry {
   id: number;
   ts: string;
+  atMs?: number;
   source: string;
   tool: string;
   command: string;
@@ -106,6 +107,7 @@ export interface AudioDevicesCatalog {
 export interface LogEntry {
   id: number;
   ts: string;
+  atMs?: number;
   who: string;
   text: string;
   kind: "chat" | "action" | "system" | "error" | "reminder";

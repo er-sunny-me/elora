@@ -1,5 +1,17 @@
 import { useState } from "react";
-import { Brain, Cpu, Database, ExternalLink, Chrome, KeyRound, LayoutDashboard, ListChecks, Mic, Settings } from "lucide-react";
+import {
+  Brain,
+  Chrome,
+  Cpu,
+  Database,
+  ExternalLink,
+  KeyRound,
+  LayoutDashboard,
+  ListChecks,
+  MessageSquare,
+  Mic,
+  Settings,
+} from "lucide-react";
 import { api } from "./api";
 import { IntelligencePanel } from "./components/IntelligencePanel";
 import { MemoryCronPanel } from "./components/MemoryCronPanel";
@@ -13,7 +25,7 @@ import type { ActiveTab, UiMode } from "./types";
 export function App() {
   const [mode, setMode] = useState<UiMode>(() => {
     const saved = window.localStorage.getItem("rose_ui_mode");
-    return saved === "normal" || saved === "jarvis" ? saved : "jarvis";
+    return saved === "normal" || saved === "jarvis" ? saved : "normal";
   });
   const [tab, setTab] = useState<ActiveTab>("voice");
 
@@ -75,6 +87,253 @@ export function App() {
   };
   const activeTaskCount = tasks.filter((t) => t.state === "running" || t.state === "queued").length;
 
+  const chromeControls = (
+    <>
+      {chromeProfiles.length > 0 && (
+        <select
+          className="select-field"
+          style={{ width: "auto", maxWidth: 170, padding: "5px 8px", fontSize: 12 }}
+          value={activeChromeProfile}
+          title="Switch active Chrome profile immediately"
+          onChange={async (e) => {
+            const nextProf = e.target.value;
+            try {
+              const res = await api.switchBrowserProfile(nextProf);
+              if (res.ok) {
+                pushToast("info", `Switched Chrome profile to ${res.profileLabel || res.profile}`);
+              } else {
+                pushToast("error", res.error || "Failed to switch Chrome profile");
+              }
+            } catch (err) {
+              pushToast("error", err instanceof Error ? err.message : String(err));
+            }
+          }}
+        >
+          {chromeProfiles.map((p) => (
+            <option key={p.id} value={p.id}>
+              {p.name ? `${p.name}${p.isMain ? " (Main)" : ""}` : p.label}
+            </option>
+          ))}
+        </select>
+      )}
+      <button
+        type="button"
+        className={`btn ${cdpChromeConnected ? "btn-primary" : "btn-ghost"}`}
+        style={{ padding: "5px 9px", fontSize: 12 }}
+        onClick={async () => {
+          try {
+            const res = await api.launchChromeCdp();
+            if (res.ok) {
+              setCdpChromeConnected(true);
+              pushToast("info", `Real Chrome CDP active (${res.profile || activeChromeProfile})`);
+            }
+          } catch (e) {
+            pushToast("error", e instanceof Error ? e.message : String(e));
+          }
+        }}
+        title="Launch selected Chrome profile with CDP port 9222 (--auto-connect)"
+      >
+        <Chrome size={13} />
+        {realChromeSyncEnabled ? "Live Chrome" : cdpChromeConnected ? "Chrome 9222 ON" : "Chrome 9222"}
+      </button>
+    </>
+  );
+
+  const mainViews = (
+    <>
+      {tab === "tasks" && <TaskPanel mode={mode} tasks={tasks} onToast={pushToast} />}
+      {tab === "voice" && (
+        <VoiceConsole
+          mode={mode}
+          liveConnected={liveConnected}
+          state={state}
+          statusText={statusText}
+          muted={muted}
+          micAmp={micAmp}
+          speakerAmp={speakerAmp}
+          activeInput={activeInput}
+          wakeAvailable={wakeAvailable}
+          wakeArmed={wakeArmed}
+          wakeBanner={wakeBanner}
+          liveVision={liveVision}
+          onToggleWake={toggleWakeArmed}
+          onStartLive={startLiveSession}
+          onStopLive={stopLiveSession}
+          logs={logs}
+          commands={commands}
+          telemetry={telemetry}
+          onToast={pushToast}
+        />
+      )}
+      {tab === "memory" && (
+        <MemoryCronPanel
+          mode={mode}
+          memories={memories}
+          cronJobs={cronJobs}
+          onRefresh={refreshData}
+          onToast={pushToast}
+        />
+      )}
+      {tab === "intelligence" && (
+        <IntelligencePanel
+          mode={mode}
+          overview={intelligenceOverview}
+          workspaceRoot={workspaceRoot}
+          goalPlans={goalPlans}
+          onRefreshGoalPlans={refreshGoalPlans}
+          onRefresh={refreshIntelligence}
+          onToast={pushToast}
+        />
+      )}
+      {tab === "vault" && (
+        <VaultPanel
+          mode={mode}
+          entries={vaultEntries}
+          onRefresh={refreshVault}
+          onToast={pushToast}
+        />
+      )}
+      {tab === "settings" && (
+        <SettingsPanel
+          mode={mode}
+          settings={settings}
+          envSources={envSources}
+          browserMics={browserMics}
+          chromeProfiles={chromeProfiles}
+          pcAgents={pcAgents}
+          onTestMic={testBrowserMic}
+          availableVoices={availableVoices}
+          languageModes={languageModes}
+          discoveredModels={discoveredModels}
+          discoveredInceptionModels={discoveredInceptionModels}
+          onSettingsSaved={setSettings}
+          onDiscoveredModels={setDiscoveredModels}
+          onDiscoveredInceptionModels={setDiscoveredInceptionModels}
+          onToast={pushToast}
+        />
+      )}
+    </>
+  );
+
+  if (mode === "normal") {
+    return (
+      <div className="app-shell mode-normal simple-shell">
+        <aside className="left-rail" aria-label="Primary Navigation">
+          <button
+            type="button"
+            className="rail-logo-btn"
+            onClick={() => setTab("voice")}
+            title={`Elora · ${state}`}
+          >
+            <span
+              className={`rail-ring ${
+                state === "acting" ? "acting" : state !== "idle" && state !== "error" ? "live" : ""
+              }`}
+            />
+          </button>
+
+          <div className="rail-nav">
+            <button
+              type="button"
+              className={`rail-btn ${tab === "voice" ? "active" : ""}`}
+              onClick={() => setTab("voice")}
+              title="Chat & Voice"
+            >
+              <MessageSquare size={18} />
+            </button>
+            <button
+              type="button"
+              className={`rail-btn ${tab === "tasks" ? "active" : ""}`}
+              onClick={() => setTab("tasks")}
+              title="Mercury Tasks"
+            >
+              <ListChecks size={18} />
+              {activeTaskCount > 0 && <span className="rail-dot" />}
+            </button>
+            <button
+              type="button"
+              className={`rail-btn ${tab === "memory" ? "active" : ""}`}
+              onClick={() => setTab("memory")}
+              title="Memory & Cron"
+            >
+              <Database size={18} />
+            </button>
+            <button
+              type="button"
+              className={`rail-btn ${tab === "intelligence" ? "active" : ""}`}
+              onClick={() => setTab("intelligence")}
+              title="Intelligence & Goals"
+            >
+              <Brain size={18} />
+            </button>
+            <button
+              type="button"
+              className={`rail-btn ${tab === "vault" ? "active" : ""}`}
+              onClick={() => setTab("vault")}
+              title="Password Vault"
+            >
+              <KeyRound size={18} />
+            </button>
+          </div>
+
+          <div className="rail-bottom">
+            <button
+              type="button"
+              className="rail-btn"
+              onClick={() => handleModeChange("jarvis")}
+              title="Switch to JARVIS HUD"
+            >
+              <Cpu size={18} />
+            </button>
+            <button
+              type="button"
+              className={`rail-btn ${tab === "settings" ? "active" : ""}`}
+              onClick={() => setTab("settings")}
+              title="Settings"
+            >
+              <Settings size={18} />
+            </button>
+          </div>
+        </aside>
+
+        <div className="simple-stage">
+          <header className="simple-topbar">
+            <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+              <span className="simple-brand">Elora</span>
+              <span className={`simple-status-dot ${wsConnected ? "online" : "offline"}`} title={wsConnected ? "Connected" : "Reconnecting"} />
+              <span className="simple-model-pill">{settings.model_id}</span>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              {chromeControls}
+              <button
+                type="button"
+                className="btn btn-ghost"
+                style={{ padding: "5px 9px", fontSize: 12 }}
+                onClick={() => handleModeChange("jarvis")}
+                title="Switch to 3-column JARVIS HUD"
+              >
+                <Cpu size={13} />
+                JARVIS
+              </button>
+            </div>
+          </header>
+
+          <main className="simple-main">{mainViews}</main>
+        </div>
+
+        {toasts.length > 0 && (
+          <div className="toast-stack" aria-live="polite">
+            {toasts.map((t) => (
+              <div key={t.id} className={`toast ${t.level}`}>
+                {t.message}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  }
+
   return (
     <div className={`app-shell mode-${mode}`}>
       {mode === "jarvis" && (
@@ -95,9 +354,7 @@ export function App() {
                 : ""
             }`}
           />
-          <div className="brand-title">
-            {mode === "jarvis" ? "R.O.S.E // JARVIS HUD" : "Rose Live Agent (PC)"}
-          </div>
+          <div className="brand-title">R.O.S.E // JARVIS HUD</div>
           <span className="pill-badge">{settings.model_id}</span>
           <span className={`pill-badge ${wsConnected ? "ws-online" : "ws-offline"}`}>
             {wsConnected ? "LINK ACTIVE" : "RECONNECTING"}
@@ -161,53 +418,7 @@ export function App() {
         </nav>
 
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          {chromeProfiles.length > 0 && (
-            <select
-              className="select-field"
-              style={{ width: "auto", maxWidth: 195, padding: "5px 8px", fontSize: 12 }}
-              value={activeChromeProfile}
-              title="Switch active Chrome profile immediately"
-              onChange={async (e) => {
-                const nextProf = e.target.value;
-                try {
-                  const res = await api.switchBrowserProfile(nextProf);
-                  if (res.ok) {
-                    pushToast("info", `Switched Chrome profile to ${res.profileLabel || res.profile}`);
-                  } else {
-                    pushToast("error", res.error || "Failed to switch Chrome profile");
-                  }
-                } catch (err) {
-                  pushToast("error", err instanceof Error ? err.message : String(err));
-                }
-              }}
-            >
-              {chromeProfiles.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name ? `${p.name}${p.isMain ? " (Main)" : ""}` : p.label}
-                </option>
-              ))}
-            </select>
-          )}
-          <button
-            type="button"
-            className={`btn ${cdpChromeConnected ? "btn-primary" : "btn-ghost"}`}
-            style={{ padding: "6px 10px", fontSize: 12 }}
-            onClick={async () => {
-              try {
-                const res = await api.launchChromeCdp();
-                if (res.ok) {
-                  setCdpChromeConnected(true);
-                  pushToast("info", `Real Chrome CDP active (${res.profile || activeChromeProfile})`);
-                }
-              } catch (e) {
-                pushToast("error", e instanceof Error ? e.message : String(e));
-              }
-            }}
-            title="Launch selected Chrome profile with CDP port 9222 (--auto-connect)"
-          >
-            <Chrome size={13} />
-            {realChromeSyncEnabled ? "Live Chrome ON" : cdpChromeConnected ? "Chrome 9222 ON" : "Chrome 9222"}
-          </button>
+          {chromeControls}
           <a
             href={browserDashboardUrl}
             target="_blank"
@@ -220,103 +431,27 @@ export function App() {
             Browser HUD
           </a>
           <div className="mode-switch" role="group" aria-label="Interface Mode">
-          <button
-            type="button"
-            className={`mode-btn ${mode === "normal" ? "active-normal" : ""}`}
-            onClick={() => handleModeChange("normal")}
-          >
-            <LayoutDashboard size={13} />
-            Normal
-          </button>
-          <button
-            type="button"
-            className={`mode-btn ${mode === "jarvis" ? "active-jarvis" : ""}`}
-            onClick={() => handleModeChange("jarvis")}
-          >
-            <Cpu size={13} />
-            JARVIS
-          </button>
+            <button
+              type="button"
+              className="mode-btn"
+              onClick={() => handleModeChange("normal")}
+            >
+              <LayoutDashboard size={13} />
+              Simple
+            </button>
+            <button
+              type="button"
+              className="mode-btn active-jarvis"
+              onClick={() => handleModeChange("jarvis")}
+            >
+              <Cpu size={13} />
+              JARVIS
+            </button>
           </div>
         </div>
       </header>
 
-      <main className="main-content">
-        {tab === "tasks" && <TaskPanel mode={mode} tasks={tasks} onToast={pushToast} />}
-        {tab === "voice" && (
-          <VoiceConsole
-            mode={mode}
-            liveConnected={liveConnected}
-            state={state}
-            statusText={statusText}
-            muted={muted}
-            micAmp={micAmp}
-            speakerAmp={speakerAmp}
-            activeInput={activeInput}
-            wakeAvailable={wakeAvailable}
-            wakeArmed={wakeArmed}
-            wakeBanner={wakeBanner}
-            liveVision={liveVision}
-            onToggleWake={toggleWakeArmed}
-            onStartLive={startLiveSession}
-            onStopLive={stopLiveSession}
-            logs={logs}
-            commands={commands}
-            telemetry={telemetry}
-            onToast={pushToast}
-          />
-        )}
-
-        {tab === "memory" && (
-          <MemoryCronPanel
-            mode={mode}
-            memories={memories}
-            cronJobs={cronJobs}
-            onRefresh={refreshData}
-            onToast={pushToast}
-          />
-        )}
-
-        {tab === "intelligence" && (
-          <IntelligencePanel
-            mode={mode}
-            overview={intelligenceOverview}
-            workspaceRoot={workspaceRoot}
-            goalPlans={goalPlans}
-            onRefreshGoalPlans={refreshGoalPlans}
-            onRefresh={refreshIntelligence}
-            onToast={pushToast}
-          />
-        )}
-
-        {tab === "vault" && (
-          <VaultPanel
-            mode={mode}
-            entries={vaultEntries}
-            onRefresh={refreshVault}
-            onToast={pushToast}
-          />
-        )}
-
-        {tab === "settings" && (
-          <SettingsPanel
-            mode={mode}
-            settings={settings}
-            envSources={envSources}
-            browserMics={browserMics}
-            chromeProfiles={chromeProfiles}
-            pcAgents={pcAgents}
-            onTestMic={testBrowserMic}
-            availableVoices={availableVoices}
-            languageModes={languageModes}
-            discoveredModels={discoveredModels}
-            discoveredInceptionModels={discoveredInceptionModels}
-            onSettingsSaved={setSettings}
-            onDiscoveredModels={setDiscoveredModels}
-            onDiscoveredInceptionModels={setDiscoveredInceptionModels}
-            onToast={pushToast}
-          />
-        )}
-      </main>
+      <main className="main-content">{mainViews}</main>
 
       {toasts.length > 0 && (
         <div className="toast-stack" aria-live="polite">

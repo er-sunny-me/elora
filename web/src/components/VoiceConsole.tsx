@@ -1,7 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
+  ArrowUp,
   Camera,
+  ChevronDown,
   Cpu,
   Globe,
   Mic,
@@ -14,6 +16,7 @@ import {
   Terminal,
   Trash2,
   Volume2,
+  X,
 } from "lucide-react";
 import { api } from "../api";
 import type { AgentState, CommandEntry, LogEntry, TelemetryData, UiMode } from "../types";
@@ -74,9 +77,11 @@ export function VoiceConsole({
   const [previewB64, setPreviewB64] = useState<string | null>(null);
   const [capturing, setCapturing] = useState(false);
   const [clearedBeforeId, setClearedBeforeId] = useState(0);
+  const [simpleFilter, setSimpleFilter] = useState<"all" | "chat" | "commands">("all");
   const [rightFeedTab, setRightFeedTab] = useState<"commands" | "logs">("commands");
   const logEndRef = useRef<HTMLDivElement | null>(null);
   const cmdEndRef = useRef<HTMLDivElement | null>(null);
+  const simpleEndRef = useRef<HTMLDivElement | null>(null);
 
   const isActive = state !== "idle" && state !== "error";
   const visibleLogs = logs.filter((l) => l.id > clearedBeforeId);
@@ -95,6 +100,32 @@ export function VoiceConsole({
   useEffect(() => {
     cmdEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [commands]);
+
+  useEffect(() => {
+    if (mode === "normal") {
+      simpleEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    }
+  }, [logs, commands, mode, simpleFilter]);
+
+  const timelineItems = useMemo(() => {
+    const items: Array<
+      | { kind: "log"; atMs: number; order: number; data: LogEntry }
+      | { kind: "cmd"; atMs: number; order: number; data: CommandEntry }
+    > = [];
+    if (simpleFilter !== "commands") {
+      visibleLogs.forEach((l, idx) => {
+        if (l.kind === "action") return;
+        items.push({ kind: "log", atMs: l.atMs ?? idx, order: idx, data: l });
+      });
+    }
+    if (simpleFilter !== "chat") {
+      commands.forEach((c, idx) => {
+        items.push({ kind: "cmd", atMs: c.atMs ?? 10_000_000 + idx, order: 100_000 + idx, data: c });
+      });
+    }
+    items.sort((a, b) => (a.atMs !== b.atMs ? a.atMs - b.atMs : a.order - b.order));
+    return items;
+  }, [visibleLogs, commands, simpleFilter]);
 
   const handleClearCommands = async () => {
     try {
@@ -305,7 +336,7 @@ export function VoiceConsole({
       ) : (
         commands.map((cmd) => {
           const hasOutput = Boolean(cmd.stdout || cmd.stderr || cmd.summary);
-          const autoOpen = cmd.status === "failed" || cmd.status === "blocked" || cmd.tool === "run_powershell";
+          const autoOpen = cmd.status === "failed" || cmd.status === "blocked" || cmd.status === "running" || cmd.tool === "run_powershell";
           return (
             <div key={cmd.id} className={`cmd-card cmd-status-${cmd.status}`}>
               <div className="cmd-head">
@@ -330,11 +361,15 @@ export function VoiceConsole({
                   {cmd.tool === "run_powershell" ? `PS> ${cmd.command}` : cmd.command}
                 </pre>
               )}
+              {cmd.summary && (
+                <div className="cmd-summary-line">
+                  {cmd.summary}
+                </div>
+              )}
               {hasOutput && (
                 <details className="cmd-details" open={autoOpen}>
                   <summary>
                     {cmd.stderr ? "Stderr / Output" : cmd.stdout ? "Output" : "Result"}
-                    {cmd.summary && !cmd.stdout && !cmd.stderr ? ` · ${cmd.summary}` : ""}
                   </summary>
                   {(cmd.stdout || cmd.stderr || cmd.summary) && (
                     <pre className="cmd-output">
@@ -376,77 +411,263 @@ export function VoiceConsole({
 
   if (mode === "normal") {
     return (
-      <div className="workspace-normal">
-        <div className="panel" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          <div className="orb-stage">
-            <JarvisOrb
-              mode="normal"
-              state={state}
-              micAmp={micAmp}
-              speakerAmp={speakerAmp}
-              onToggle={() => void handleToggleSession()}
-            />
-          </div>
-          {renderControls()}
-        </div>
-
-        <div style={{ display: "flex", flexDirection: "column", gap: 14, flex: 1, minWidth: 0 }}>
-          <div className="panel" style={{ display: "flex", flexDirection: "column", flex: 1 }}>
-            <div className="panel-header">
-              <div className="panel-title">
-                <Sparkles size={14} />
-                Voice & Action Log
-              </div>
-              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                <span style={{ fontSize: 11, color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
-                  Ctrl+Alt+G
-                </span>
-                {visibleLogs.length > 0 && (
-                  <button
-                    type="button"
-                    className="btn btn-ghost"
-                    style={{ padding: "4px 9px", fontSize: 11 }}
-                    onClick={() => setClearedBeforeId(logs[logs.length - 1]?.id ?? 0)}
-                    title="Clear log view"
-                  >
-                    <Trash2 size={12} />
-                    Clear
-                  </button>
-                )}
-              </div>
-            </div>
-            {renderLogList(visibleLogs, "Koi activity nahi hai abhi. Start Live dabaein ya neeche command likhein.")}
-            {renderInputBar()}
+      <div className="simple-chat-shell">
+        <div className="simple-status-strip">
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <span className={`simple-state-pill state-${state}`}>
+              <span className="simple-state-dot" />
+              {statusText || state}
+            </span>
+            {(liveConnected || wakeArmed) && (
+              <span className="simple-mic-pill">
+                {activeInput ? activeInput.split("(")[0].trim() : "Mic"} ·{" "}
+                {muted ? "Muted" : `${Math.round(micAmp * 100)}%`}
+              </span>
+            )}
+            {wakeBanner && (
+              <span className="simple-wake-pill">
+                ⚡ {wakeBanner.word} ({Math.round(wakeBanner.score * 100)}%)
+              </span>
+            )}
           </div>
 
-          <div className="panel" style={{ display: "flex", flexDirection: "column" }}>
-            <div className="panel-header" style={{ marginBottom: 8 }}>
-              <div className="panel-title">
-                <Terminal size={14} />
-                Live Commands & Tool Output
-              </div>
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <span className="pill-badge">{commands.length}</span>
-                {commands.length > 0 && (
-                  <button
-                    type="button"
-                    className="btn btn-ghost"
-                    style={{ padding: "4px 9px", fontSize: 11 }}
-                    onClick={() => void handleClearCommands()}
-                    title="Clear command history"
-                  >
-                    <Trash2 size={12} />
-                    Clear
-                  </button>
-                )}
-              </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <div className="simple-filter-group" role="group" aria-label="Stream filter">
+              <button
+                type="button"
+                className={`simple-filter-btn ${simpleFilter === "all" ? "active" : ""}`}
+                onClick={() => setSimpleFilter("all")}
+              >
+                All
+              </button>
+              <button
+                type="button"
+                className={`simple-filter-btn ${simpleFilter === "chat" ? "active" : ""}`}
+                onClick={() => setSimpleFilter("chat")}
+              >
+                Chat
+              </button>
+              <button
+                type="button"
+                className={`simple-filter-btn ${simpleFilter === "commands" ? "active" : ""}`}
+                onClick={() => setSimpleFilter("commands")}
+              >
+                Commands ({commands.length})
+              </button>
             </div>
-            {renderCommandFeed(
-              "Abhi koi command run nahi hui hai. Jab Elora PowerShell, apps ya tools chalayegi to yahan live dikhega.",
-              230
+            {(visibleLogs.length > 0 || commands.length > 0) && (
+              <button
+                type="button"
+                className="btn btn-ghost"
+                style={{ padding: "4px 8px", fontSize: 11 }}
+                onClick={() => {
+                  setClearedBeforeId(logs[logs.length - 1]?.id ?? 0);
+                  void handleClearCommands();
+                }}
+                title="Clear view"
+              >
+                <Trash2 size={12} />
+              </button>
             )}
           </div>
         </div>
+
+        <div className="chat-thread">
+          {timelineItems.length === 0 ? (
+            <div className="simple-empty-state">
+              <div className="simple-empty-orb" />
+              <h3>Ask Elora anything</h3>
+              <p>Type a message below or tap Live Voice. Every command &amp; result appears inline.</p>
+              <div className="chip-row" style={{ marginTop: 10 }}>
+                {QUICK_CHIPS.map(({ label, icon: Icon }) => (
+                  <button
+                    key={label}
+                    type="button"
+                    className="chip"
+                    onClick={() => void handleSend(label)}
+                  >
+                    <Icon size={12} />
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : (
+            timelineItems.map((item) => {
+              if (item.kind === "log") {
+                const l = item.data;
+                const isUser = l.who === "You";
+                const isErr = l.kind === "error";
+                const isSys = l.kind === "system" || l.kind === "reminder";
+                return (
+                  <div
+                    key={`log-${l.id}`}
+                    className={`msg-row ${isUser ? "msg-row-user" : "msg-row-assistant"}`}
+                  >
+                    <div
+                      className={`msg-bubble ${
+                        isUser
+                          ? "msg-bubble-user"
+                          : isErr
+                          ? "msg-bubble-error"
+                          : isSys
+                          ? "msg-bubble-system"
+                          : "msg-bubble-rose"
+                      }`}
+                    >
+                      {!isUser && (
+                        <div className="msg-meta">
+                          <span>{l.who}</span>
+                          <span>{l.ts}</span>
+                        </div>
+                      )}
+                      <div className="msg-text">{l.text}</div>
+                      {isUser && <div className="msg-time-user">{l.ts}</div>}
+                    </div>
+                  </div>
+                );
+              }
+
+              const cmd = item.data;
+              const statusLabel =
+                cmd.status === "running"
+                  ? "Running"
+                  : cmd.status === "ok"
+                  ? cmd.exitCode !== null
+                    ? `Done · Exit ${cmd.exitCode}`
+                    : "Done"
+                  : cmd.status === "blocked"
+                  ? "Blocked"
+                  : cmd.exitCode !== null
+                  ? `Exit ${cmd.exitCode}`
+                  : "Failed";
+              const openByDefault =
+                cmd.status === "running" || cmd.status === "failed" || cmd.status === "blocked";
+              const outputBody = [
+                cmd.stdout,
+                cmd.stderr ? `[stderr]\n${cmd.stderr}` : "",
+                !cmd.stdout && !cmd.stderr ? cmd.summary : "",
+              ]
+                .filter(Boolean)
+                .join("\n");
+
+              return (
+                <div key={`cmd-${cmd.id}`} className="msg-row msg-row-assistant">
+                  <details className={`inline-cmd-card status-${cmd.status}`} open={openByDefault}>
+                    <summary className="inline-cmd-summary">
+                      <span className={`inline-cmd-status status-${cmd.status}`}>{statusLabel}</span>
+                      <span className="inline-cmd-title">
+                        <strong>{cmd.tool}</strong>
+                        {cmd.summary ? ` — ${cmd.summary}` : cmd.command ? ` — ${cmd.command}` : ""}
+                      </span>
+                      <span className="inline-cmd-right">
+                        {cmd.durationMs !== null && <span>{cmd.durationMs}ms</span>}
+                        <span className="inline-cmd-toggle">
+                          See output <ChevronDown size={13} />
+                        </span>
+                      </span>
+                    </summary>
+
+                    <div className="inline-cmd-body">
+                      {cmd.command && (
+                        <pre className="cmd-code">
+                          {cmd.tool === "run_powershell" ? `PS> ${cmd.command}` : cmd.command}
+                        </pre>
+                      )}
+                      {outputBody ? (
+                        <pre className="cmd-output">{outputBody}</pre>
+                      ) : (
+                        <div style={{ fontSize: 12, color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
+                          {cmd.status === "running" ? "Waiting for output..." : "No output returned."}
+                        </div>
+                      )}
+                    </div>
+                  </details>
+                </div>
+              );
+            })
+          )}
+          <div ref={simpleEndRef} />
+        </div>
+
+        {(previewB64 || liveVision?.imageBase64) && previewB64 && (
+          <div className="simple-preview-strip">
+            <img
+              src={`data:image/jpeg;base64,${previewB64}`}
+              alt="Screen capture preview"
+            />
+            <button
+              type="button"
+              className="btn btn-ghost"
+              style={{ padding: "3px 6px" }}
+              onClick={() => setPreviewB64(null)}
+              title="Close preview"
+            >
+              <X size={13} />
+            </button>
+          </div>
+        )}
+
+        <form
+          className="composer-pill"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void handleSend();
+          }}
+        >
+          <input
+            className="composer-input"
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            placeholder="Message Elora... (runs Voice if live, else Mercury)"
+          />
+          <div className="composer-actions">
+            <button
+              type="button"
+              className="composer-icon-btn"
+              onClick={() => void handleCapturePreview()}
+              disabled={capturing}
+              title="Capture screen preview"
+            >
+              <Camera size={16} />
+            </button>
+            {wakeAvailable && (
+              <button
+                type="button"
+                className={`composer-icon-btn ${wakeArmed ? "active-cyan" : ""}`}
+                onClick={() => void onToggleWake()}
+                title={wakeArmed ? "Wake word ON (Hey Rose / Hey Jarvis)" : "Wake word OFF"}
+              >
+                <Sparkles size={16} />
+              </button>
+            )}
+            <button
+              type="button"
+              className={`composer-icon-btn ${muted ? "active-red" : ""}`}
+              onClick={() => void handleMute()}
+              title={muted ? "Unmute mic" : "Mute mic"}
+            >
+              {muted ? <MicOff size={16} /> : <Mic size={16} />}
+            </button>
+            <button
+              type="button"
+              className={`composer-live-btn ${isActive ? "live" : ""}`}
+              onClick={() => void handleToggleSession()}
+              title={isActive ? "Stop session" : "Start Gemini Live Voice"}
+            >
+              {isActive ? <Square size={13} /> : <Play size={13} />}
+              <span>{isActive ? "Stop" : "Live"}</span>
+            </button>
+            <button
+              type="submit"
+              className="composer-send-btn"
+              disabled={busy || !input.trim()}
+              title="Send message"
+            >
+              <ArrowUp size={16} />
+            </button>
+          </div>
+        </form>
       </div>
     );
   }

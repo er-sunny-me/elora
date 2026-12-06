@@ -112,22 +112,149 @@ def _extract_command_output(name: str, res: Optional[Dict[str, Any]]) -> Tuple[s
     exit_code = int(exit_raw) if isinstance(exit_raw, (int, float)) and not isinstance(exit_raw, bool) else None
     stdout = str(res.get("stdout") or "")[:4000]
     stderr = str(res.get("stderr") or "")[:2000]
-    if not stdout and name == "call_pc_agent":
-        inner = res.get("result")
-        if isinstance(inner, dict):
-            stdout = str(inner.get("output") or inner.get("answer") or "")[:4000]
-            stderr = str(inner.get("stderr") or inner.get("error") or "")[:2000]
-        elif res.get("output"):
-            stdout = str(res.get("output") or "")[:4000]
+
+    # Build rich human-readable output ("kya hua") for non-shell tools
+    if not stdout:
+        if name == "call_pc_agent":
+            inner = res.get("result")
+            if isinstance(inner, dict):
+                stdout = str(inner.get("output") or inner.get("answer") or "")[:4000]
+                stderr = stderr or str(inner.get("stderr") or inner.get("error") or "")[:2000]
+            elif res.get("output"):
+                stdout = str(res.get("output") or "")[:4000]
+        elif name in ("browser_open", "open_url"):
+            parts = []
+            if res.get("url"):
+                parts.append(f"URL: {res['url']}")
+            if res.get("title"):
+                parts.append(f"Title: {res['title']}")
+            if res.get("mode"):
+                parts.append(f"Mode: {res['mode']}")
+            if res.get("observedWindow"):
+                parts.append(f"Window: {res['observedWindow']}")
+            if isinstance(res.get("elements"), list):
+                parts.append(f"Elements: {len(res['elements'])}")
+            if res.get("text"):
+                parts.append(str(res["text"])[:800])
+            stdout = "\n".join(parts)[:4000]
+        elif name in ("browser_snapshot", "browser_get_text"):
+            parts = []
+            if res.get("title"):
+                parts.append(f"Title: {res['title']}")
+            if res.get("url"):
+                parts.append(f"URL: {res['url']}")
+            elems = res.get("elements")
+            if isinstance(elems, list) and elems:
+                lines = [
+                    f"{e.get('id', '')} [{e.get('role', e.get('type', ''))}] {e.get('name', e.get('text', ''))}"
+                    for e in elems[:15]
+                    if isinstance(e, dict)
+                ]
+                if lines:
+                    parts.append("Interactive elements:\n" + "\n".join(lines))
+            text_val = res.get("text") or res.get("content") or res.get("snapshot")
+            if text_val:
+                parts.append(str(text_val)[:2500])
+            stdout = "\n".join(parts)[:4000]
+        elif name == "get_screen_state":
+            parts = [f"Active window: {res.get('activeWindow') or '(unknown)'}"]
+            if res.get("screenWidth") and res.get("screenHeight"):
+                parts.append(f"Resolution: {res['screenWidth']}x{res['screenHeight']}")
+            wins = res.get("openWindows")
+            if isinstance(wins, list) and wins:
+                parts.append("Open windows: " + ", ".join(str(w) for w in wins[:8]))
+            elems = res.get("elements")
+            if isinstance(elems, list):
+                parts.append(f"Detected UI elements: {len(elems)}")
+                sample = [
+                    f"  {e.get('id', '')} ({e.get('type', '')}) {e.get('name', '')}"
+                    for e in elems[:10]
+                    if isinstance(e, dict) and e.get("name")
+                ]
+                if sample:
+                    parts.extend(sample)
+            stdout = "\n".join(parts)[:4000]
+        elif name == "open_app":
+            parts = []
+            if res.get("launched"):
+                parts.append(f"Launched: {res['launched']}")
+            if res.get("observedWindow"):
+                parts.append(f"Observed window: {res['observedWindow']}")
+            if res.get("suggestions"):
+                parts.append("Suggestions: " + ", ".join(str(s) for s in res["suggestions"]))
+            stdout = "\n".join(parts)[:4000]
+        elif name in ("web_search", "research_brief", "fetch_webpage"):
+            if res.get("answer"):
+                stdout = str(res["answer"])[:2500]
+            elif isinstance(res.get("results"), list):
+                lines = []
+                for idx, item in enumerate(res["results"][:6], 1):
+                    if isinstance(item, dict):
+                        lines.append(f"{idx}. {item.get('title', '')} — {item.get('url', '')}")
+                        if item.get("snippet"):
+                            lines.append(f"   {str(item['snippet'])[:160]}")
+                stdout = "\n".join(lines)[:4000]
+            elif res.get("content") or res.get("text"):
+                stdout = str(res.get("content") or res.get("text"))[:3000]
+        elif name == "discover_pc_agents":
+            parts = [f"Recommended: {res.get('recommendedPrimary', '')}"]
+            hd = res.get("hermesDiagnostics")
+            if isinstance(hd, dict):
+                parts.append(f"Hermes: {hd.get('state')} ({hd.get('agentDirectoryPath') or hd.get('cliPath') or 'none'})")
+            all_det = res.get("allDetected")
+            if isinstance(all_det, list):
+                names = [f"{a.get('id')}{'*' if a.get('currentlyOpen') else ''}" for a in all_det if isinstance(a, dict) and a.get("installed")]
+                if names:
+                    parts.append("Installed: " + ", ".join(names))
+            stdout = "\n".join(parts)[:4000]
+        elif name == "read_file":
+            stdout = str(res.get("content") or "")[:3500]
+        elif name == "list_directory":
+            entries = res.get("entries") or res.get("items")
+            if isinstance(entries, list):
+                stdout = "\n".join(str(x) for x in entries[:40])[:3500]
+        elif name == "write_file":
+            stdout = f"Path: {res.get('path', '')} | Bytes: {res.get('bytes', '')} | Verified: {res.get('verified', False)}"
+        else:
+            safe_kv = []
+            for k, v in res.items():
+                if k in ("ok", "base64", "screenshot", "verificationNote", "verificationHint", "doNotClaimDone", "verificationRequired", "actionCompleted"):
+                    continue
+                if v in (None, "", [], {}):
+                    continue
+                txt = json.dumps(v, ensure_ascii=False, default=str) if isinstance(v, (dict, list)) else str(v)
+                safe_kv.append(f"{k}: {txt[:300]}")
+            stdout = "\n".join(safe_kv)[:3000]
+
     summary = str(
         res.get("failureReason")
         or res.get("error")
         or res.get("verificationNote")
         or res.get("message")
-        or ("verified" if res.get("verified") else "")
+        or ""
     )[:320]
-    if not summary and res.get("ok") and name == "run_powershell":
-        summary = f"Exit {exit_code if exit_code is not None else 0}"
+    if not summary:
+        if res.get("ok"):
+            if name == "run_powershell":
+                summary = f"Exit {exit_code if exit_code is not None else 0}"
+            elif res.get("observedWindow"):
+                summary = f"Verified: {res['observedWindow']}"
+            elif res.get("launched"):
+                summary = f"Launched: {res['launched']}"
+            elif res.get("activeWindow"):
+                summary = f"Screen: {res['activeWindow']}"
+            elif res.get("title"):
+                summary = f"Page: {res['title']}"
+            elif res.get("url"):
+                summary = f"Opened: {res['url']}"
+            elif res.get("verified"):
+                summary = "Verified"
+            elif stdout:
+                summary = stdout.splitlines()[0][:160]
+            else:
+                summary = "Completed"
+        else:
+            summary = f"Exit {exit_code}" if exit_code is not None else "Failed"
     return stdout, stderr, exit_code, summary
 
 
@@ -291,6 +418,8 @@ class RosePcBackend:
             confirm_sensitive=lambda: self.settings.confirm_sensitive,
             approval_level=lambda: self.settings.approval_level,
             on_progress=self._tool_progress,
+            on_command_stream=self._on_command_stream,
+            visible_shell=True,
             browser_provider=self.browser_provider,
             on_profile_change=self.set_chrome_profile,
             intelligence_engine=self.intelligence,
@@ -1510,6 +1639,7 @@ class RosePcBackend:
                 entry = {
                     "id": self._log_seq,
                     "ts": _now_label(),
+                    "atMs": int(time.time() * 1000),
                     "who": who,
                     "text": clean_chunk.lstrip(),
                     "kind": "chat",
@@ -1533,6 +1663,25 @@ class RosePcBackend:
             self._commands = deque(maxlen=120)
         if not hasattr(self, "_command_seq"):
             self._command_seq = 0
+        if not hasattr(self, "_stream_tls"):
+            self._stream_tls = threading.local()
+
+    def _on_command_stream(self, stdout: str, stderr: str) -> None:
+        self._ensure_commands()
+        cmd_id = getattr(self._stream_tls, "cmd_id", None)
+        if cmd_id is None:
+            return
+        lock = getattr(self, "_lock", None) or nullcontext()
+        updated: Optional[Dict[str, Any]] = None
+        with lock:
+            for item in reversed(self._commands):
+                if item["id"] == cmd_id and item["status"] == "running":
+                    item["stdout"] = (stdout or "")[:4000]
+                    item["stderr"] = (stderr or "")[:2000]
+                    updated = dict(item)
+                    break
+        if updated is not None and getattr(self, "_ws_loop", None) is not None:
+            self._broadcast({"type": "command", "command": updated})
 
     def _record_command_start(self, source: str, name: str, command: str) -> Dict[str, Any]:
         self._ensure_commands()
@@ -1542,6 +1691,7 @@ class RosePcBackend:
             entry: Dict[str, Any] = {
                 "id": self._command_seq,
                 "ts": _now_label(),
+                "atMs": int(time.time() * 1000),
                 "source": source,
                 "tool": name,
                 "command": command,
@@ -1606,8 +1756,12 @@ class RosePcBackend:
         else:
             self._append_log("Action", f"▶ {name}{src_tag}", kind="action")
         cmd_entry = self._record_command_start(source, name, cmd_preview)
+        self._stream_tls.cmd_id = cmd_entry["id"]
         started = time.monotonic()
-        res = self.controller.execute(name, args or {})
+        try:
+            res = self.controller.execute(name, args or {})
+        finally:
+            self._stream_tls.cmd_id = None
         res = _annotate_tool_result(name, args, res)
         duration_ms = max(0, int((time.monotonic() - started) * 1000))
         stdout, stderr, exit_code, _ = self._record_command_finish(cmd_entry["id"], res, duration_ms)
@@ -1625,6 +1779,7 @@ class RosePcBackend:
             entry = {
                 "id": self._log_seq,
                 "ts": _now_label(),
+                "atMs": int(time.time() * 1000),
                 "who": who,
                 "text": text,
                 "kind": kind,

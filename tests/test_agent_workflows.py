@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app import RosePcBackend, _annotate_tool_result, _format_command_preview, public_settings
+from app import RosePcBackend, _annotate_tool_result, _extract_command_output, _format_command_preview, public_settings
 from desktop_provider import DesktopProvider
 from pc_controller import PcController, _check_unsafe_powershell
 from gemini_live import GeminiLivePcClient, PcSettings
@@ -254,3 +254,46 @@ $form.Add_Shown({ [Console]::WriteLine($form.Handle.ToInt64()); [Console]::Out.F
         self.assertIn("PLAN BEFORE CHANGING ANYTHING", prompt)
         self.assertIn("VERIFY EVERY CHANGE", prompt)
         self.assertIn("ZERO HALLUCINATION", prompt)
+
+    def test_extract_command_output_explains_non_shell_tools(self):
+        out_b, _, _, sum_b = _extract_command_output(
+            "browser_open",
+            {"ok": True, "url": "https://example.com", "title": "Example", "mode": "chrome"},
+        )
+        self.assertIn("https://example.com", out_b)
+        self.assertIn("Example", sum_b)
+
+        out_s, _, _, sum_s = _extract_command_output(
+            "get_screen_state",
+            {"ok": True, "activeWindow": "Chrome", "screenWidth": 1920, "screenHeight": 1080, "elements": [{"id": "e1", "type": "Button", "name": "OK"}]},
+        )
+        self.assertIn("Chrome", out_s)
+        self.assertIn("1920x1080", out_s)
+        self.assertIn("Chrome", sum_s)
+
+        out_a, _, _, sum_a = _extract_command_output(
+            "open_app",
+            {"ok": True, "launched": "notepad.exe", "verified": True, "observedWindow": "Untitled - Notepad"},
+        )
+        self.assertIn("notepad.exe", out_a)
+        self.assertIn("Notepad", sum_a)
+
+    def test_powershell_live_streaming_and_nonzero_exit(self):
+        chunks = []
+        ctrl = PcController(
+            lambda: False,
+            lambda _: None,
+            on_command_stream=lambda out, err: chunks.append(out),
+            visible_shell=False,
+        )
+        res = ctrl.execute("run_powershell", {"command": "Write-Output 'line1'; Write-Output 'line2'"})
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["exitCode"], 0)
+        self.assertIn("line1", res["stdout"])
+        self.assertIn("line2", res["stdout"])
+        self.assertTrue(len(chunks) >= 1)
+
+        fail = ctrl.execute("run_powershell", {"command": "Write-Output 'oops'; exit 7"})
+        self.assertFalse(fail["ok"])
+        self.assertEqual(fail["exitCode"], 7)
+        self.assertIn("oops", fail["stdout"])
