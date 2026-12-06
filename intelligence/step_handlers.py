@@ -40,12 +40,14 @@ lookup, so every handler is also usable on its own.
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import urllib.parse
 import urllib.request
 from typing import Any, Callable, Dict, List, Optional
 
+from memory_store import compute_local_vector, cosine_similarity
 from workspace_manager import get_workspace_paths, get_workspace_root
 
 logger = logging.getLogger(__name__)
@@ -198,11 +200,16 @@ _COMPARE_PRONOUNS = (
 )
 
 
-def _fact_side(fact: str, a: str, b: str, source: str = "") -> str:
-    """Which side a fact belongs to: "a", "b", or "shared" (mentions both,
-    or neither — a fact about the comparison itself, e.g. "both support
-    long context", belongs to neither side alone). Precedence, strongest
-    signal first:
+def _fact_side_detail(fact: str, a: str, b: str, source: str = "") -> "tuple[str, str]":
+    """Which side a fact belongs to, and *why*: ("a"/"b"/"shared", reason).
+
+    Reason is one of "named" (the fact's own words name one side),
+    "both" (it names both sides, or carries both comparative pronouns —
+    genuinely about both, never re-examined by a weaker signal),
+    "pronoun" (one comparative pronoun), "source" (the source title/URL
+    names one side), or "unattributed" (levels 1–3 all silent — the only
+    facts the semantic pass in ``_compare_items`` may re-examine).
+    Precedence, strongest signal first:
 
     1. The fact's own words — full-name containment wins, distinctive
        tokens are the fallback (word-boundary based, so a one-letter
@@ -239,21 +246,111 @@ def _fact_side(fact: str, a: str, b: str, source: str = "") -> str:
 
     named = _named(text)
     if named in ("a", "b"):
-        return named
+        return named, "named"
     if named == "both":
-        return "shared"
+        return "shared", "both"
 
     pronoun_sides = {side for pattern, side in _COMPARE_PRONOUNS if re.search(pattern, text)}
     if len(pronoun_sides) == 1:
-        return pronoun_sides.pop()
+        return pronoun_sides.pop(), "pronoun"
     if len(pronoun_sides) > 1:
-        return "shared"
+        return "shared", "both"
 
     if source:
         sourced = _named(str(source).lower())
         if sourced in ("a", "b"):
-            return sourced
-    return "shared"
+            return sourced, "source"
+    return "shared", "unattributed"
+
+
+def _fact_side(fact: str, a: str, b: str, source: str = "") -> str:
+    """Which side a fact belongs to: "a", "b", or "shared" — see
+    ``_fact_side_detail`` for the precedence. Kept as the thin wrapper
+    the unit tests and older callers use; the semantic pass needs the
+    reason too, so it calls ``_fact_side_detail`` directly."""
+    return _fact_side_detail(fact, a, b, source)[0]
+
+
+# Semantic side-matching (Run 36): the fourth and weakest level, for
+# facts levels 1–3 could not attribute at all. A fact's local vector
+# (memory_store.compute_local_vector — the same offline hashed vector
+# recall/dedup already use, no API key, no network) is compared against
+# each side's profile: the mean vector of that side's already-attributed
+# facts. The side NAME is deliberately not in the profile — names are
+# level 1's job, and the name vector only dilutes the facts (measured:
+# with the name included, "It is fast and cheap." scores 0.41 vs 0.73
+# without it, while the noise floor barely moves).
+#
+# Calibrated on the canned compare vocabulary (thresholds measured, not
+# guessed): true wins score sim 0.24–0.73 with margin 0.20–0.68 (1–4
+# facts per side); unrelated facts score margin ≤ 0.18 — but similarity
+# alone does NOT separate them ("It costs less than the other one."
+# reaches sim 0.29 on hash collisions, "Both models handle large files."
+# 0.20 against a 4-fact profile), which is why the margin gate and the
+# grounded-token guard do the real work and the sim floor only rejects
+# near-zero evidence; genuinely ambiguous facts (vocabulary of both
+# sides) score margin ≤ 0.08. The two gates sit in those gaps, and the
+# guard blocks the remaining failure mode — a high cosine from hash
+# collisions alone, with no real shared word ("It costs less..." scores
+# 0.29/0.16 against side A on collisions + the "and" trigram inside
+# "handle").
+# A fact that passes the gates but shares no distinctive word with the
+# winner stays shared: a wrong attribution is worse than a shared
+# bucket. Stem-only evidence ("carefully" vs "careful") does not pass
+# the guard — documented limit, not a fix.
+_SEMANTIC_MARGIN = 0.18
+_SEMANTIC_MIN_SIM = 0.20
+
+
+def _side_profile(fact_texts: List[str]) -> Optional[List[float]]:
+    """Mean local vector of a side's attributed facts, unit-normalised;
+    None when the side has no attributed facts yet (no evidence, so the
+    semantic pass must not attribute anything to it)."""
+    vecs = [compute_local_vector(t) for t in fact_texts if (t or "").strip()]
+    if not vecs:
+        return None
+    dim = len(vecs[0])
+    mean = [sum(v[i] for v in vecs) / len(vecs) for i in range(dim)]
+    norm = math.sqrt(sum(x * x for x in mean))
+    if norm <= 1e-9:
+        return None
+    return [x / norm for x in mean]
+
+
+def _profile_tokens(fact_texts: List[str]) -> set:
+    """Distinctive words (len >= 4, same cut as ``_side_tokens``) of a
+    side's attributed facts — the grounding vocabulary the semantic
+    pass must share at least one word with."""
+    tokens: set = set()
+    for text in fact_texts:
+        tokens.update(t for t in re.split(r"[^a-z0-9]+", (text or "").lower()) if len(t) >= 4)
+    return tokens
+
+
+def _semantic_side(
+    fact: str,
+    profile_a: Optional[List[float]],
+    profile_b: Optional[List[float]],
+    tokens_a: set,
+    tokens_b: set,
+) -> str:
+    """Semantic attribution for an unattributed fact: "a", "b", or
+    "shared". Assigns to the nearer profile only when all three hold —
+    the winner's similarity clears ``_SEMANTIC_MIN_SIM``, it beats the
+    loser by at least ``_SEMANTIC_MARGIN``, and the fact shares at
+    least one distinctive word with the winner's facts (the guard
+    against hash-collision similarity). A missing profile scores 0.0,
+    so a side with no attributed facts can never win."""
+    vec = compute_local_vector(fact)
+    sim_a = cosine_similarity(vec, profile_a) if profile_a else 0.0
+    sim_b = cosine_similarity(vec, profile_b) if profile_b else 0.0
+    winner, winner_sim, loser_sim = ("a", sim_a, sim_b) if sim_a >= sim_b else ("b", sim_b, sim_a)
+    if winner_sim < _SEMANTIC_MIN_SIM or winner_sim - loser_sim < _SEMANTIC_MARGIN:
+        return "shared"
+    fact_tokens = {t for t in re.split(r"[^a-z0-9]+", (fact or "").lower()) if len(t) >= 4}
+    if not fact_tokens & (tokens_a if winner == "a" else tokens_b):
+        return "shared"
+    return winner
 
 
 def _safe_filename_from_url(url: str) -> str:
@@ -541,8 +638,14 @@ class StepHandlerRegistry:
         """Sort the gathered facts by side: each fact from ``extract_facts``
         goes to side A, side B, or "shared" — see ``_fact_side`` for the
         precedence (the fact's own words, then comparative pronouns, then
-        the source title it was extracted from). Standalone (no prior
-        facts) it gathers the facts itself, like ``_extract_facts`` does.
+        the source title it was extracted from), plus a fourth, semantic
+        level (Run 36): a fact none of those could attribute is compared
+        by local vector against each side's already-attributed facts —
+        so "It is fast and cheap." from a neutral source lands on side A
+        because it shares side A's vocabulary, while a fact naming both
+        sides, or sharing nothing distinctive, honestly stays shared.
+        Standalone (no prior facts) it gathers the facts itself, like
+        ``_extract_facts`` does.
         Confidence is lower when one side has nothing to say — a one-sided
         comparison is a weak result and the plan report should flag it."""
         a, b = _compare_sides(text)
@@ -553,13 +656,28 @@ class StepHandlerRegistry:
         side_a: List[Dict[str, Any]] = []
         side_b: List[Dict[str, Any]] = []
         shared: List[Dict[str, Any]] = []
+        unattributed: List[Dict[str, Any]] = []
         for item in facts:
             if not isinstance(item, dict) or not item.get("fact"):
                 continue
-            bucket = {"a": side_a, "b": side_b, "shared": shared}[
-                _fact_side(str(item["fact"]), a, b, str(item.get("source") or ""))
-            ]
-            bucket.append({"fact": str(item["fact"]), "source": str(item.get("source") or "")[:180]})
+            record = {"fact": str(item["fact"]), "source": str(item.get("source") or "")[:180]}
+            side, reason = _fact_side_detail(record["fact"], a, b, record["source"])
+            if reason == "unattributed":
+                unattributed.append(record)
+            else:
+                {"a": side_a, "b": side_b, "shared": shared}[side].append(record)
+        if unattributed:
+            # Profiles are built from the facts levels 1–3 already
+            # attributed — the semantic pass only runs when there is
+            # evidence to match against, and a fact both levels named
+            # ("both") never reaches this pass.
+            profile_a = _side_profile([f["fact"] for f in side_a])
+            profile_b = _side_profile([f["fact"] for f in side_b])
+            tokens_a = _profile_tokens([f["fact"] for f in side_a])
+            tokens_b = _profile_tokens([f["fact"] for f in side_b])
+            for record in unattributed:
+                side = _semantic_side(record["fact"], profile_a, profile_b, tokens_a, tokens_b)
+                {"a": side_a, "b": side_b, "shared": shared}[side].append(record)
         return {
             "confidence": 0.7 if side_a and side_b else 0.5,
             "topic": f"{a} vs {b}",

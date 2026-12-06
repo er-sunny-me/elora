@@ -14,6 +14,11 @@ Covered here, all offline (stub search/fetch, temp workspace):
   side-by-side comparison; one-sided results are flagged low-confidence.
   Run 35: comparative pronouns ("the former"/"the latter") and the fact's
   source title also attribute a fact — a bare "it" still stays shared.
+  Run 36: a fourth, semantic level — a fact levels 1–3 could not
+  attribute is matched by local vector against each side's
+  already-attributed facts, with a margin + similarity floor and a
+  shared-word guard, so hash-collision similarity and ambiguous facts
+  honestly stay shared.
 - Unknown steps fail honestly, naming the step, with earlier results kept.
 - Write shape: a real file lands under the workspace notes folder, and
   the draft is flagged low-confidence (skeleton, escalates to LLM).
@@ -37,7 +42,17 @@ import unittest
 
 from intelligence.orchestrator import IntelligenceModelOrchestrator
 from intelligence.planner import TaskPlanner
-from intelligence.step_handlers import CONTEXT_MARKER, StepHandlerRegistry, _fact_side, _prior_results, _topic_of
+from intelligence.step_handlers import (
+    CONTEXT_MARKER,
+    StepHandlerRegistry,
+    _fact_side,
+    _fact_side_detail,
+    _prior_results,
+    _profile_tokens,
+    _semantic_side,
+    _side_profile,
+    _topic_of,
+)
 from memory_store import MemoryVectorStore
 
 
@@ -116,6 +131,40 @@ _CANNED_COMPARE_PRONOUNS = [
         "title": "Both support long context",
         "url": "https://example.com/b1",
         "content": "Both Gemini 4 and Claude Opus support long context. Both models handle large files.",
+    },
+]
+
+
+# Run 36: the last three sources name neither side in their title, so
+# levels 1–3 stay silent and only the semantic pass can place them —
+# "It is fast and cheap." shares side A's vocabulary, "It writes
+# careful code." side B's, and "It does something." shares nothing
+# distinctive with either side, so it honestly stays shared.
+_CANNED_COMPARE_SEMANTIC = [
+    {
+        "title": "Gemini 4 speed",
+        "url": "https://example.com/g1",
+        "content": "Gemini 4 is fast and cheap.",
+    },
+    {
+        "title": "Claude Opus coding",
+        "url": "https://example.com/c1",
+        "content": "Claude Opus writes careful code.",
+    },
+    {
+        "title": "AI benchmark notes",
+        "url": "https://example.com/n1",
+        "content": "It is fast and cheap.",
+    },
+    {
+        "title": "AI benchmark notes",
+        "url": "https://example.com/n2",
+        "content": "It writes careful code.",
+    },
+    {
+        "title": "AI benchmark notes",
+        "url": "https://example.com/n3",
+        "content": "It does something.",
     },
 ]
 
@@ -452,6 +501,175 @@ class TestCompareHandlers(unittest.TestCase):
         self.assertEqual(report["status"], "completed")
         self.assertEqual(report["results"]["compare_items"]["sideA"], "Gemini 4")
         self.assertEqual(report["results"]["compare_items"]["sideB"], "Claude Opus")
+
+    def test_fact_side_detail_reasons(self):
+        # The reason is what decides whether the semantic pass may ever
+        # look at a fact: only "unattributed" facts reach it.
+        self.assertEqual(
+            _fact_side_detail("Gemini 4 is fast.", "Gemini 4", "Claude Opus"), ("a", "named")
+        )
+        self.assertEqual(
+            _fact_side_detail("Gemini 4 beats Claude Opus.", "Gemini 4", "Claude Opus"),
+            ("shared", "both"),
+        )
+        self.assertEqual(
+            _fact_side_detail("The latter is faster.", "Gemini 4", "Claude Opus"), ("b", "pronoun")
+        )
+        self.assertEqual(
+            _fact_side_detail("The former is faster than the latter.", "Gemini 4", "Claude Opus"),
+            ("shared", "both"),
+        )
+        self.assertEqual(
+            _fact_side_detail("It is fast.", "Gemini 4", "Claude Opus", "Gemini 4 speed"),
+            ("a", "source"),
+        )
+        self.assertEqual(
+            _fact_side_detail("It is fast.", "Gemini 4", "Claude Opus", "AI news roundup"),
+            ("shared", "unattributed"),
+        )
+
+    def _semantic_profiles(self):
+        prof_a = _side_profile(["Gemini 4 is fast and cheap."])
+        prof_b = _side_profile(["Claude Opus writes careful code."])
+        tok_a = _profile_tokens(["Gemini 4 is fast and cheap."])
+        tok_b = _profile_tokens(["Claude Opus writes careful code."])
+        return prof_a, prof_b, tok_a, tok_b
+
+    def test_semantic_side_units(self):
+        prof_a, prof_b, tok_a, tok_b = self._semantic_profiles()
+        self.assertIsNotNone(prof_a)
+        self.assertIsNotNone(prof_b)
+        # Shares side A's vocabulary (fast/cheap), nothing of B's.
+        self.assertEqual(_semantic_side("It is fast and cheap.", prof_a, prof_b, tok_a, tok_b), "a")
+        self.assertEqual(
+            _semantic_side("It writes careful code.", prof_a, prof_b, tok_a, tok_b), "b"
+        )
+        # Shares nothing distinctive with either side.
+        self.assertEqual(_semantic_side("It does something.", prof_a, prof_b, tok_a, tok_b), "shared")
+        self.assertEqual(
+            _semantic_side("It answers in milliseconds.", prof_a, prof_b, tok_a, tok_b), "shared"
+        )
+        # Vocabulary of both sides: genuinely ambiguous, stays shared
+        # even though the token guard would pass for side B.
+        self.assertEqual(
+            _semantic_side("It is fast and writes careful code.", prof_a, prof_b, tok_a, tok_b),
+            "shared",
+        )
+        # High cosine from hash collisions alone, no shared word: the
+        # grounded-token guard holds it back (calibration: sim 0.29).
+        self.assertEqual(
+            _semantic_side("It costs less than the other one.", prof_a, prof_b, tok_a, tok_b),
+            "shared",
+        )
+        # Stem-only evidence ("carefully" vs "careful") passes the
+        # vector gates but not the guard — documented limit, stays shared.
+        self.assertEqual(
+            _semantic_side(
+                "It reviews its own output carefully.", prof_a, prof_b, tok_a, tok_b
+            ),
+            "shared",
+        )
+        # No profile at all means no evidence: nothing is attributed.
+        self.assertEqual(_semantic_side("It is fast and cheap.", None, None, set(), set()), "shared")
+        self.assertIsNone(_side_profile([]))
+        self.assertIsNone(_side_profile(["   "]))
+
+    def test_compare_items_sorts_semantic_facts(self):
+        facts = {
+            "facts": [
+                {"fact": "Gemini 4 is fast and cheap.", "source": "Gemini 4 speed"},
+                {"fact": "Claude Opus writes careful code.", "source": "Claude Opus coding"},
+                {"fact": "It is fast and cheap.", "source": "AI benchmark notes"},
+                {"fact": "It writes careful code.", "source": "AI benchmark notes"},
+                {"fact": "It does something.", "source": "AI benchmark notes"},
+                {"fact": "Both models handle large files.", "source": "AI benchmark notes"},
+                {"fact": "It is fast and writes careful code.", "source": "AI benchmark notes"},
+            ],
+            "factCount": 7,
+        }
+        out = self.registry.default_handler(
+            "compare_items",
+            _threaded_input(
+                "Compare Gemini 4 with Claude Opus — sort the gathered facts by side",
+                {"extract_facts": facts},
+            ),
+        )
+        self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (2, 2, 3))
+        self.assertEqual(out["sideAFacts"][0]["fact"], "Gemini 4 is fast and cheap.")
+        self.assertEqual(out["sideAFacts"][1]["fact"], "It is fast and cheap.")
+        self.assertEqual(out["sideBFacts"][0]["fact"], "Claude Opus writes careful code.")
+        self.assertEqual(out["sideBFacts"][1]["fact"], "It writes careful code.")
+        self.assertEqual(out["sharedFacts"][0]["fact"], "It does something.")
+        self.assertEqual(out["sharedFacts"][1]["fact"], "Both models handle large files.")
+        self.assertEqual(out["sharedFacts"][2]["fact"], "It is fast and writes careful code.")
+        self.assertEqual(out["confidence"], 0.7)
+
+    def test_compare_items_semantic_needs_profile(self):
+        # Every fact unattributed and no side has an attributed fact to
+        # build a profile from: nothing is attributed, however close the
+        # wording looks — there is no evidence to match against.
+        facts = {
+            "facts": [
+                {"fact": "It is fast and cheap.", "source": "AI benchmark notes"},
+                {"fact": "It writes careful code.", "source": "AI benchmark notes"},
+            ],
+            "factCount": 2,
+        }
+        out = self.registry.default_handler(
+            "compare_items",
+            _threaded_input(
+                "Compare Gemini 4 with Claude Opus — sort the gathered facts by side",
+                {"extract_facts": facts},
+            ),
+        )
+        self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (0, 0, 2))
+        self.assertEqual(out["confidence"], 0.5)
+
+    def test_compare_items_semantic_richer_profile(self):
+        # The profile grows with every attributed fact: "It answers in
+        # milliseconds." shares nothing with a one-fact side A, but once
+        # side A also has "Gemini 4 answers in milliseconds." it lands
+        # there — the semantic pass reads the whole side, not one fact.
+        facts = {
+            "facts": [
+                {"fact": "Gemini 4 is fast and cheap.", "source": "Gemini 4 speed"},
+                {"fact": "Gemini 4 answers in milliseconds.", "source": "Gemini 4 speed"},
+                {"fact": "Claude Opus writes careful code.", "source": "Claude Opus coding"},
+                {"fact": "Claude Opus reviews its own output.", "source": "Claude Opus coding"},
+                {"fact": "It answers in milliseconds.", "source": "AI benchmark notes"},
+                {"fact": "It reviews its own output.", "source": "AI benchmark notes"},
+            ],
+            "factCount": 6,
+        }
+        out = self.registry.default_handler(
+            "compare_items",
+            _threaded_input(
+                "Compare Gemini 4 with Claude Opus — sort the gathered facts by side",
+                {"extract_facts": facts},
+            ),
+        )
+        self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (3, 3, 0))
+        self.assertEqual(out["sideAFacts"][2]["fact"], "It answers in milliseconds.")
+        self.assertEqual(out["sideBFacts"][2]["fact"], "It reviews its own output.")
+        self.assertEqual(out["confidence"], 0.7)
+
+    def test_compare_goal_semantic_facts_end_to_end(self):
+        semantic_registry = _make_registry(
+            self.tmp.name, search_fn=_canned_search(_CANNED_COMPARE_SEMANTIC)
+        )
+        planner = _make_planner()
+        report = planner.plan_goal(
+            "compare Gemini 4 with Claude Opus", default_handler=semantic_registry.default_handler
+        )
+        self.assertEqual(report["status"], "completed")
+        compared = report["results"]["compare_items"]
+        self.assertEqual((compared["sideACount"], compared["sideBCount"], compared["sharedCount"]), (2, 2, 1))
+        self.assertEqual(compared["sideAFacts"][1]["fact"], "It is fast and cheap.")
+        self.assertEqual(compared["sideBFacts"][1]["fact"], "It writes careful code.")
+        self.assertEqual(compared["sharedFacts"][0]["fact"], "It does something.")
+        summary = report["results"]["present_comparison"]["summary"]
+        self.assertIn("It is fast and cheap.", summary)
+        self.assertIn("It writes careful code.", summary)
 
 
 class TestContextThreading(unittest.TestCase):
