@@ -100,6 +100,8 @@ KNOWN_EVENTS = frozenset(
     {
         "session:start",
         "session:end",
+        "session:compact:before",
+        "session:compact:after",
         "message:received",
         "message:replied",
         "wake:detected",

@@ -66,6 +66,7 @@ from src.core.workspace_manager import (
 )
 
 from src.core.paths import AVATAR_2D_DIR, REPO_ROOT, WEB_DIST_DIR
+from src.intelligence.compaction import TranscriptCompactor
 from src.intelligence.hooks import HookRegistry
 
 logger = logging.getLogger(__name__)
@@ -493,6 +494,10 @@ class RosePcBackend:
             self.hooks.discover()
         except Exception:
             logger.exception("Hook discovery failed at boot")
+        # Context compaction (Run 72, OpenClaw session compaction): the
+        # rolling checkpoint for _text_history. Created here (not lazily)
+        # so get_snapshot() always has stats to report.
+        self._compactor = TranscriptCompactor()
         self.memory_store.intelligence_engine = self.intelligence
         self.consolidator = MemoryConsolidatorAgent(
             memory_store=self.memory_store,
@@ -2144,6 +2149,7 @@ class RosePcBackend:
                 "activeOutput": self.audio_engine.active_output_label,
                 "logs": list(self._logs),
                 "commands": list(getattr(self, "_commands", ())),
+                "compaction": self._compactor.get_stats(),
                 "tasks": self.memory_store.list_tasks(),
                 "telemetry": self.get_telemetry(),
                 "memories": self.memory_store.list_recent_memories(40),
@@ -2225,6 +2231,97 @@ class RosePcBackend:
             "errors": dict(self.hooks.errors),
             "stats": self.hooks.get_stats(),
         }
+
+    # -- text-history context compaction (Run 72, OpenClaw) -----------
+    def _summarize_history(self, previous_summary: str, messages: List[Dict[str, str]]) -> str:
+        """Summarizer for the compactor: one short call on the session's
+        own Mercury/Inception model (OpenClaw's rule — compaction runs on
+        the session's own model and account), no tools, low reasoning
+        effort so it stays cheap. Raises on any failure; the compactor
+        catches that and falls back to the degraded extractive summary."""
+        transcript = []
+        if previous_summary.strip():
+            transcript.append(f"[Previous summary — update it in place, keep what is still true]\n{previous_summary.strip()}")
+        for message in messages:
+            role = "User" if message.get("role") == "user" else "Rose"
+            transcript.append(f"{role}: {message.get('content') or ''}")
+        prompt = (
+            "Summarize this earlier conversation into a compact checkpoint (max ~1500 characters) "
+            "that lets a future turn continue without the full transcript. Keep, in fixed order: "
+            "(1) decisions made, (2) pending/open tasks, (3) facts about the user, their PC and "
+            "projects, (4) the user's key requests, quoted briefly in their own words. "
+            "Drop greetings and chit-chat. Write plainly, no preamble.\n\n"
+            + "\n\n".join(transcript)
+        )
+        return self.inception_client.run_task(
+            api_key=self.settings.inception_api_key,
+            model_id=self.settings.inception_model_id,
+            language_mode=self.settings.language_mode,
+            user_prompt=prompt,
+            on_tool_call=lambda name, args: (_ for _ in ()).throw(
+                RuntimeError("Compaction must not run tools")
+            ),
+            memory_context="",
+            prior_history=[],
+            max_steps=2,
+            reasoning_effort="low",
+            declarations=[],
+        )
+
+    def _compacted_history(self) -> List[Dict[str, str]]:
+        """``prior_history`` for the next text-mode request: compact first
+        (at most once per call — OpenClaw's request-boundary rule), then
+        replay the checkpoint pair + the kept tail. Never raises — a
+        compaction fault leaves the history untouched and the turn goes on.
+        """
+        compactor = getattr(self, "_compactor", None)
+        if compactor is None:
+            return list(self._text_history)
+        try:
+            if compactor.needs_compaction(self._text_history):
+                tokens_before = compactor.history_tokens(self._text_history)
+                self._dispatch_hook(
+                    "session:compact:before",
+                    {"tokensBefore": tokens_before, "messages": len(self._text_history)},
+                )
+                outcome = compactor.compact(self._text_history, self._summarize_history)
+                if outcome["compacted"]:
+                    self._text_history = outcome["history"]
+                    logger.info(
+                        "Compacted text history: %d messages -> %d kept, %d tokens -> %d (%s)",
+                        outcome["droppedMessages"] + outcome["keptMessages"],
+                        outcome["keptMessages"],
+                        outcome["tokensBefore"],
+                        outcome["tokensAfter"],
+                        outcome["reason"],
+                    )
+                self._dispatch_hook(
+                    "session:compact:after",
+                    {
+                        "compacted": outcome["compacted"],
+                        "tokensBefore": outcome["tokensBefore"],
+                        "tokensAfter": outcome["tokensAfter"],
+                        "tokensSaved": outcome["tokensSaved"],
+                        "droppedMessages": outcome["droppedMessages"],
+                        "keptMessages": outcome["keptMessages"],
+                        "qualityDegraded": outcome["qualityDegraded"],
+                        "reason": outcome["reason"],
+                    },
+                )
+            return compactor.replay_messages(self._text_history)
+        except Exception:
+            logger.exception("Text-history compaction failed; continuing with full history")
+            return list(self._text_history)
+
+    def _append_text_history(self, user_text: str, reply: str) -> None:
+        """Append one exchange to the text history. The hard cap (24
+        messages) is only a safety net — compaction at the next request
+        boundary is the normal way history shrinks, so old turns become
+        a summary instead of silently vanishing (the old ``[-8:]`` cut)."""
+        self._text_history.append({"role": "user", "content": user_text})
+        self._text_history.append({"role": "assistant", "content": reply})
+        if len(self._text_history) > 24:
+            self._text_history = self._text_history[-24:]
 
     def start_session(self, client_id=None, allow_pc_audio: bool = False) -> Dict[str, Any]:
         with self._lock:
@@ -2490,17 +2587,15 @@ class RosePcBackend:
                     user_prompt=text,
                     on_tool_call=on_tool,
                     memory_context=mem_ctx,
-                    prior_history=self._text_history[-8:],
+                    prior_history=self._compacted_history(),
                     reasoning_effort=self.settings.mercury_reasoning_effort,
                     cancelled=cancel.is_set,
                     declarations=self.controller.get_tool_declarations(),
                 )
                 if cancel.is_set():
                     raise InterruptedError("Task stopped")
-                self._text_history.append({"role": "user", "content": text})
-                self._text_history.append({"role": "assistant", "content": reply})
+                self._append_text_history(text, reply)
                 self._append_log("Rose (Mercury)", reply, kind="chat")
-                self._text_history = self._text_history[-8:]
                 self._dispatch_hook("message:replied", {"reply": reply, "mode": "mercury"})
                 self.memory_store.update_task(run_id, "answered", reply)
                 if getattr(self, "intelligence", None) is not None:
@@ -2606,7 +2701,7 @@ class RosePcBackend:
                 user_prompt=prompt,
                 on_tool_call=lambda name, args: self._run_tracked_tool("Telegram", name, args)[0],
                 memory_context=mem_ctx,
-                prior_history=self._text_history[-6:],
+                prior_history=self._compacted_history(),
                 reasoning_effort=self.settings.mercury_reasoning_effort,
                 declarations=self.controller.get_tool_declarations(),
             )
