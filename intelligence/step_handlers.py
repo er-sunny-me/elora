@@ -442,6 +442,99 @@ _POINTER_DISCOURSE_ADVERBIALS = frozenset({
     "generally", "typically",
 })
 
+# Multi-word sentence discourse markers (Run 60): the phrases that
+# head a clause the way the single words above do — "In fact the
+# former wins.", "On the other hand the latter wins.", "For example
+# the former wins." A one-word set cannot cover these, and the last
+# word of the phrase reads as the verb before "the <pointer>":
+# "fact" is a noun, "turn" / "end" / "run" / "return" / "last" are
+# listed verbs — so the direct-object backward rule read every one
+# of them as the pointer's verb and the fact stayed shared, pinned
+# as the Run 59 residual. The check is a tail match on the clause's
+# words (see ``_clause_ends_with_discourse_marker``), so the phrase
+# must sit immediately before "the <pointer>". A discourse marker
+# never sits between a verb and its direct object in real English,
+# so the exclusion cannot steal a genuine object — the same argument
+# as Run 59 ("The former beats the latter wins the prize." still
+# reads "beats"); garbled input ("The former beats in fact the
+# latter wins the prize.") reads both subjects and lands
+# shared-"both", the safe direction, pinned by test. Three phrases
+# are deliberately NOT in this set: "in contrast" / "by contrast"
+# — their last word "contrast" is already a preceder, so the
+# boolean below already returns False for them; what blocked them
+# was the two-word preceder lookback above, fixed separately — and
+# "at first", whose last word "first" is already a pointer word
+# (probe-measured: it worked before this run). Every phrase's last
+# word was verified programmatically to be in no complement-verb
+# set; the listed-verb last words are the point of the fix, not a
+# collision — the boolean treats any non-excluded word as a
+# possible verb, which is exactly the misread being fixed.
+_POINTER_DISCOURSE_MARKERS = frozenset({
+    ("in", "fact"),
+    ("in", "other", "words"),
+    ("in", "addition"),
+    ("in", "conclusion"),
+    ("in", "summary"),
+    ("in", "short"),
+    ("in", "brief"),
+    ("in", "essence"),
+    ("in", "practice"),
+    ("in", "theory"),
+    ("in", "reality"),
+    ("in", "truth"),
+    ("in", "effect"),
+    ("in", "turn"),
+    ("in", "comparison"),
+    ("by", "comparison"),
+    ("in", "response"),
+    ("in", "return"),
+    ("in", "exchange"),
+    ("in", "the", "end"),
+    ("in", "the", "long", "run"),
+    ("in", "the", "short", "term"),
+    ("in", "the", "long", "term"),
+    ("in", "general"),
+    ("in", "particular"),
+    ("in", "any", "case"),
+    ("in", "any", "event"),
+    ("in", "the", "meantime"),
+    ("in", "the", "first", "place"),
+    ("in", "the", "second", "place"),
+    ("in", "the", "main"),
+    ("in", "the", "final", "analysis"),
+    ("in", "the", "first", "instance"),
+    ("on", "the", "other", "hand"),
+    ("on", "the", "contrary"),
+    ("on", "balance"),
+    ("on", "average"),
+    ("on", "the", "whole"),
+    ("on", "reflection"),
+    ("at", "the", "same", "time"),
+    ("at", "last"),
+    ("at", "least"),
+    ("at", "most"),
+    ("at", "best"),
+    ("at", "worst"),
+    ("by", "the", "way"),
+    ("by", "the", "same", "token"),
+    ("for", "example"),
+    ("for", "instance"),
+    ("for", "starters"),
+    ("for", "one", "thing"),
+    ("as", "a", "result"),
+    ("as", "a", "matter", "of", "fact"),
+    ("as", "it", "happens"),
+    ("as", "it", "turns", "out"),
+    ("as", "a", "rule"),
+    ("to", "be", "fair"),
+    ("to", "be", "honest"),
+    ("to", "be", "sure"),
+    ("to", "be", "frank"),
+    ("all", "in", "all"),
+    ("after", "all"),
+    ("above", "all"),
+})
+
 # Words that can follow a fronted-accompaniment verb as a single bare
 # word but are NOT its object (Run 55): time/place adverbials ("comes
 # home", "comes today", "goes well" — "well" is a leader, covered by
@@ -960,6 +1053,22 @@ def _has_verbless_pointer_subject(text_before: str) -> bool:
     return False
 
 
+def _clause_ends_with_discourse_marker(words: "list[str]") -> bool:
+    """True when a clause's words end in a multi-word discourse
+    marker (Run 60): the phrase sits immediately before "the
+    <pointer>", so the pointer heads its own clause and is not the
+    direct object of the clause before it. The match is an exact
+    tail match, so a marker phrase in the middle of the clause
+    never fires — "The former, in the end, gave the prize to the
+    latter." still reads the latter as the object, because "in the
+    end" is not at the tail. No phrase in the set is a suffix of
+    another, so the longest match never hides a shorter one."""
+    return any(
+        len(words) >= len(marker) and words[-len(marker):] == list(marker)
+        for marker in _POINTER_DISCOURSE_MARKERS
+    )
+
+
 def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
     """How a comparative pointer ("the former"/"the latter"/"the first"/
     "the second") is used in a (lowercased) fact: "verb" (followed by a
@@ -1356,6 +1465,17 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
     the latter wins." — the no-comma form, "Instead the former
     wins.", stays shared: no boundary to read, pinned residual).
 
+    Run 59: the no-comma form reads the word instead of the
+    punctuation — a discourse adverbial ("Instead", "Therefore",
+    "Clearly", ...) can never be a verb, so the Run 58 residual
+    above no longer holds: "Instead the former wins." is side A
+    now. Run 60: the same exclusion, one phrase further out — a
+    multi-word discourse marker ("in fact", "on the other hand",
+    "for example", ...) can never be a verb either, so "In fact
+    the former wins." is side A too; bare "in contrast" / "by
+    contrast" read the same way (the real contrast phrase always
+    carries "to" / "with").
+
     A parenthetical contrast is skipped: in "The latter, unlike the
     former, is faster." the word after "the latter" is "unlike", but the
     pointer's real follower is the verb after the parenthetical closes
@@ -1366,7 +1486,22 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
     read at all, the words before the pointer are checked for a
     contrast preceder — see the Run 45 paragraph above."""
     words_before = re.findall(r"[a-z0-9]+", text[: match.start()])
-    if any(w in _POINTER_PRECEDERS for w in words_before[-2:]):
+    # Run 60: bare "in contrast" / "by contrast" is a sentence
+    # discourse marker, not the contrast phrase — the real phrase
+    # always carries "to" / "with" ("in contrast to the latter",
+    # caught by the three-word list below), so a pointer right after
+    # bare "in contrast" is the subject of its own clause ("In
+    # contrast the former wins." is side A). Without this the
+    # two-word lookback reads "contrast" as the preceder and the
+    # fact stays shared — the same misread the multi-word markers
+    # below fix in the backward rule. The exclusion is scoped to
+    # the exact pair, so "in contrast to" / "in contrast with"
+    # still read the pointer as the object (their last two words
+    # are ["contrast", "to"] / ["contrast", "with"]).
+    if (
+        any(w in _POINTER_PRECEDERS for w in words_before[-2:])
+        and words_before[-2:] not in (["in", "contrast"], ["by", "contrast"])
+    ):
         return "preceded"
     # "instead of" is a contrast phrase too, but neither word is a
     # preceder on its own — "of" is far too common, and bare "instead"
@@ -1670,6 +1805,22 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
     # latter fails." reads both subjects now, shared-"both") and the
     # complement-clause form ("The guide said instead the latter
     # wins." is side B) — probe-measured, /tmp/probe_run59_discourse.py.
+    # Run 60: the same exclusion, one phrase further out — a
+    # multi-word discourse marker ("in fact", "on the other hand",
+    # "for example", ...) can never be a verb either, so
+    # ``_clause_ends_with_discourse_marker`` excludes the phrase
+    # the way the single words are excluded above ("In fact the
+    # former wins." is side A now; the Run 59 residual pin flips).
+    # The exclusion lives in this shared boolean on purpose, so the
+    # direct-object rule, both shape rules and the parenthetical
+    # skip all inherit it at once — and it repairs the same two
+    # forms ("The former wins, in fact the latter fails." reads
+    # both subjects now, shared-"both"; "The guide said in fact
+    # the latter wins." is side B) — probe-measured,
+    # /tmp/probe_run60_markers.py. "in contrast" / "by contrast"
+    # need no entry here: "contrast" is already a preceder, so the
+    # boolean already returns False for them — what blocked them
+    # was the two-word preceder lookback above.
     _clause_before = re.split(r"[.!?;:]", text[: match.start()])[-1]
     _words_in_clause = re.findall(r"[a-z0-9]+", _clause_before)
     _pointer_is_prior_object = (
@@ -1683,6 +1834,7 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
         and not (_word_stems(_words_in_clause[-1]) & _POINTER_COMPLEMENT_VERBS)
         and not re.search(r",\s*$", text[: match.start()])
         and _words_in_clause[-1] != "the"
+        and not _clause_ends_with_discourse_marker(_words_in_clause)
     )
     # Run 58: the direct object — a pointer immediately after [verb,
     # "the"] is the object of the clause before it ("beats the

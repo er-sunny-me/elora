@@ -86,6 +86,7 @@ from intelligence.step_handlers import (
     _API_SEMANTIC_MARGIN,
     _API_SEMANTIC_MIN_SIM,
     _MIN_PROFILE_TOKENS,
+    _POINTER_DISCOURSE_MARKERS,
     _fact_side,
     _fact_side_detail,
     _has_subject,
@@ -4005,6 +4006,448 @@ class TestCompareHandlers(unittest.TestCase):
             "b",
         )
 
+    def test_fact_side_multi_word_discourse_marker(self):
+        # Run 60: Run 59 limitation (9) — a multi-word discourse
+        # marker stayed shared ("In fact the former wins."): the
+        # single-word set cannot cover a phrase, and the phrase's
+        # last word ("fact" is a noun, "turn"/"end"/"run"/"return"
+        # are verbs) read as the verb before "the <pointer>". The
+        # phrase is the signal now — a discourse marker can never
+        # be a verb — so all 63 phrases in
+        # ``_POINTER_DISCOURSE_MARKERS`` read their pointer's verb.
+        # Probe-measured before the change
+        # (/tmp/probe_run60_markers.py): every headline case shared.
+        markers = (
+            "in fact", "in other words", "in addition", "in conclusion",
+            "in summary", "in short", "in brief", "in essence",
+            "in practice", "in theory", "in reality", "in truth",
+            "in effect", "in turn", "in comparison", "by comparison",
+            "in response", "in return", "in exchange", "in the end",
+            "in the long run", "in the short term", "in the long term",
+            "in general", "in particular", "in any case", "in any event",
+            "in the meantime", "in the first place", "in the second place",
+            "in the main", "in the final analysis", "in the first instance",
+            "on the other hand", "on the contrary", "on balance",
+            "on average", "on the whole", "on reflection",
+            "at the same time", "at last", "at least", "at most",
+            "at best", "at worst", "by the way", "by the same token",
+            "for example", "for instance", "for starters", "for one thing",
+            "as a result", "as a matter of fact", "as it happens",
+            "as it turns out", "as a rule", "to be fair", "to be honest",
+            "to be sure", "to be frank", "all in all", "after all",
+            "above all",
+        )
+        # The test pins the exact list — the set must not drift
+        # from it silently.
+        self.assertEqual(len(markers), len(_POINTER_DISCOURSE_MARKERS))
+        self.assertEqual(
+            set(tuple(m.split()) for m in markers), set(_POINTER_DISCOURSE_MARKERS)
+        )
+        for marker in markers:
+            lead_in = marker[0].upper() + marker[1:]
+            self.assertEqual(
+                _fact_side(
+                    f"{lead_in} the former wins.", "Gemini 4", "Claude Opus"
+                ),
+                "a",
+                marker,
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"{lead_in} the latter wins.", "Gemini 4", "Claude Opus"
+                ),
+                "b",
+                marker,
+            )
+        # "in contrast" / "by contrast" are not in the set — their
+        # last word is already a preceder — but the two-word
+        # preceder lookback read it as the contrast phrase, so they
+        # need the lookback exclusion instead. "at first" needs
+        # neither: "first" is already a pointer word.
+        for lead_in in ("In contrast", "By contrast", "At first"):
+            self.assertEqual(
+                _fact_side(
+                    f"{lead_in} the former wins.", "Gemini 4", "Claude Opus"
+                ),
+                "a",
+                lead_in,
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"{lead_in} the latter wins.", "Gemini 4", "Claude Opus"
+                ),
+                "b",
+                lead_in,
+            )
+        # Detail pins: the pointer is a subject, not a preceded object.
+        self.assertEqual(
+            _fact_side_detail(
+                "In fact the former wins.", "Gemini 4", "Claude Opus"
+            ),
+            ("a", "pronoun"),
+        )
+        self.assertEqual(
+            _fact_side_detail(
+                "In contrast the latter wins.", "Gemini 4", "Claude Opus"
+            ),
+            ("b", "pronoun"),
+        )
+        self.assertEqual(
+            _fact_side_detail(
+                "On the other hand the former wins.", "Gemini 4", "Claude Opus"
+            ),
+            ("a", "pronoun"),
+        )
+        # The shape rules inherit the exclusion too — an unknown verb
+        # after the marker still proves the pointer is the subject.
+        self.assertEqual(
+            _fact_side(
+                "In fact the former outshines the other.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "In contrast the latter contrasts with the former.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "On the other hand the former eclipses the latter.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        # Ordinals: "wins" / "is faster" are comparative, so the
+        # ordinal gate opens; "runs" with a non-marker phrase has no
+        # comparative vocabulary at all, so the Run 38 gate holds it
+        # shared — but "contrast" / "comparison" / "least" / "most" /
+        # "best" / "worst" ARE markers, so their "runs" cases land.
+        for lead_in in (
+            "In fact", "In the end", "On the other hand", "For example",
+            "As a result", "In turn", "In general", "After all",
+        ):
+            self.assertEqual(
+                _fact_side(
+                    f"{lead_in} the first wins.", "Gemini 4", "Claude Opus"
+                ),
+                "a",
+                lead_in,
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"{lead_in} the second wins.", "Gemini 4", "Claude Opus"
+                ),
+                "b",
+                lead_in,
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"{lead_in} the second is faster.", "Gemini 4", "Claude Opus"
+                ),
+                "b",
+                lead_in,
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"{lead_in} the first runs.", "Gemini 4", "Claude Opus"
+                ),
+                "shared",
+                lead_in,
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"{lead_in} the second runs.", "Gemini 4", "Claude Opus"
+                ),
+                "shared",
+                lead_in,
+            )
+        for lead_in in (
+            "In contrast", "By contrast", "In comparison", "By comparison",
+            "At least", "At most", "At best", "At worst",
+        ):
+            self.assertEqual(
+                _fact_side(
+                    f"{lead_in} the first runs.", "Gemini 4", "Claude Opus"
+                ),
+                "a",
+                lead_in,
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"{lead_in} the second runs.", "Gemini 4", "Claude Opus"
+                ),
+                "b",
+                lead_in,
+            )
+        # A two-clause fact reads both its subjects now — the
+        # mid-sentence marker no longer hides the second one. Before
+        # this run both of these landed on the wrong single side
+        # (probe-measured: A and A).
+        self.assertEqual(
+            _fact_side(
+                "The former wins, in fact the latter fails.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side_detail(
+                "The former wins, in fact the latter fails.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            ("shared", "both"),
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former won at the same time the latter failed.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "In fact the former wins, the latter fails.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "In contrast the former wins, the latter fails.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former wins, by contrast the latter fails.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        # An unattributed first clause does not stop the second:
+        self.assertEqual(
+            _fact_side(
+                "It is cheap, in fact the latter wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        # A complement-taking verb still takes its clause, marker
+        # or not — the pointer after one is that clause's subject.
+        self.assertEqual(
+            _fact_side(
+                "The guide said in fact the latter wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The guide said on the other hand the latter wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "Everyone knows in contrast the latter wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        # Adversarial: a discourse marker between a verb and its
+        # object is ungrammatical English. When the earlier subject
+        # has a verb of its own, both subjects read it and the fact
+        # goes shared (safe direction, the Run 59 way); when it has
+        # none, the pointer's claim stands alone — "The former in
+        # fact the latter wins the prize." is B because the former
+        # reads nothing ("in" is no verb), while "The former gave
+        # in fact the latter the prize." is A because the latter
+        # reads nothing after the marker.
+        self.assertEqual(
+            _fact_side(
+                "The former beats in fact the latter wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side_detail(
+                "The former beats in fact the latter wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            ("shared", "both"),
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former beat at least the latter wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former in fact the latter wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former gave in fact the latter the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        # The non-idiomatic "put in effect" collision, pinned: both
+        # pointers read a verb ("put" for the former, "plan" for
+        # the latter), so the garbled fact goes shared — the safe
+        # direction for input that is not real English ("put into
+        # effect" is the idiom).
+        self.assertEqual(
+            _fact_side(
+                "The former put in effect the latter plan and won.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        # A marker inside a parenthetical: the verb after it belongs
+        # to the nearest subject, so this garden-path fact is B.
+        self.assertEqual(
+            _fact_side(
+                "The former, in fact the latter, wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        # The Run 59 / Run 58 controls still hold: a genuine object,
+        # a complement verb, a subordinator, the comma form, and the
+        # contrast phrases with "to" / "with" — which are NOT
+        # discourse markers and still read the pointer as an object.
+        self.assertEqual(
+            _fact_side(
+                "The former beats the latter wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The guide beats the latter wins the award.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former said that the latter wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former wins before the latter starts.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side("In fact, the former wins.", "Gemini 4", "Claude Opus"),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side("For example, the latter wins.", "Gemini 4", "Claude Opus"),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former in contrast to the latter wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The latter in contrast with the former wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "In contrast to the former, the latter wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former in comparison to the latter wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        # The tail match only fires at the tail: a marker in the
+        # middle of the clause never rescues a genuine object.
+        self.assertEqual(
+            _fact_side(
+                "The former, in the end, gave the prize to the latter.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "In place of the former, the latter wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former in place of the latter wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+
     def test_fact_side_fronted_dative_comma_lead_in(self):
         # Run 54, second half: Run 53 limitation (9) — a fronted
         # dative behind a prepositional lead-in stayed shared:
@@ -5242,6 +5685,50 @@ class TestCompareHandlers(unittest.TestCase):
                 kind(f"{lead_in} the latter wins.", "latter"), "verb", lead_in
             )
         self.assertEqual(kind("Clearly the first wins.", "first"), "verb")
+        # Run 60: a multi-word discourse marker before the pointer
+        # heads a new clause — the pointer is that clause's subject
+        # and reads its verb, the way the single words do above.
+        # "in contrast" / "by contrast" read "verb" through the
+        # lookback exclusion, not the phrase set (their last word
+        # is already a preceder); "at first" through the pointer
+        # words. The Run 59 residual ("In fact the former wins."
+        # was "preceded") flips to "verb".
+        for lead_in in (
+            "In fact", "In other words", "In addition", "In conclusion",
+            "In summary", "In short", "In brief", "In essence",
+            "In practice", "In theory", "In reality", "In truth",
+            "In effect", "In turn", "In comparison", "By comparison",
+            "In response", "In return", "In exchange", "In the end",
+            "In the long run", "In the short term", "In the long term",
+            "In general", "In particular", "In any case", "In any event",
+            "In the meantime", "In the first place", "In the second place",
+            "In the main", "In the final analysis", "In the first instance",
+            "On the other hand", "On the contrary", "On balance",
+            "On average", "On the whole", "On reflection",
+            "At the same time", "At last", "At least", "At most",
+            "At best", "At worst", "By the way", "By the same token",
+            "For example", "For instance", "For starters", "For one thing",
+            "As a result", "As a matter of fact", "As it happens",
+            "As it turns out", "As a rule", "To be fair", "To be honest",
+            "To be sure", "To be frank", "All in all", "After all",
+            "Above all", "In contrast", "By contrast", "At first",
+        ):
+            self.assertEqual(
+                kind(f"{lead_in} the former wins.", "former"), "verb", lead_in
+            )
+            self.assertEqual(
+                kind(f"{lead_in} the latter wins.", "latter"), "verb", lead_in
+            )
+        # The garbled two-claim form reads its second subject now —
+        # a deliberate change from "preceded" (probe-measured).
+        self.assertEqual(
+            kind("The former beats in fact the latter wins the prize.", "latter"),
+            "verb",
+        )
+        self.assertEqual(
+            kind("The former beats in fact the latter wins the prize.", "former"),
+            "verb",
+        )
         # The garbled two-claim form reads its second subject now —
         # a deliberate change from "preceded" (probe-measured).
         self.assertEqual(
@@ -6854,6 +7341,46 @@ class TestCompareHandlers(unittest.TestCase):
         self.assertEqual(
             out["sideBFacts"][1]["fact"],
             "Therefore the latter wins.",
+        )
+        self.assertEqual(out["sharedFacts"][0]["fact"], "It does something.")
+        self.assertEqual(out["confidence"], 0.7)
+
+    def test_compare_items_multi_word_discourse_pointer_facts(self):
+        # Run 60, end to end: a multi-word discourse marker fact
+        # lands on its pointer's side through level 2, no embedder
+        # needed. Before Run 60 both facts landed shared
+        # (probe-measured, /tmp/probe_run60_markers.py).
+        facts = {
+            "facts": [
+                {"fact": "Gemini 4 is fast and cheap.", "source": "Gemini 4 speed"},
+                {"fact": "Claude Opus writes careful code.", "source": "Claude Opus coding"},
+                {
+                    "fact": "In fact the former wins.",
+                    "source": "AI news roundup",
+                },
+                {
+                    "fact": "On the other hand the latter wins.",
+                    "source": "AI news roundup",
+                },
+                {"fact": "It does something.", "source": "AI news roundup"},
+            ],
+            "factCount": 5,
+        }
+        out = self.registry.default_handler(
+            "compare_items",
+            _threaded_input(
+                "Compare Gemini 4 with Claude Opus — sort the gathered facts by side",
+                {"extract_facts": facts},
+            ),
+        )
+        self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (2, 2, 1))
+        self.assertEqual(
+            out["sideAFacts"][1]["fact"],
+            "In fact the former wins.",
+        )
+        self.assertEqual(
+            out["sideBFacts"][1]["fact"],
+            "On the other hand the latter wins.",
         )
         self.assertEqual(out["sharedFacts"][0]["fact"], "It does something.")
         self.assertEqual(out["confidence"], 0.7)
