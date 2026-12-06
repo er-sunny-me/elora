@@ -11,6 +11,8 @@ import {
   MessageSquare,
   Mic,
   Settings,
+  SlidersHorizontal,
+  X,
 } from "lucide-react";
 import { api } from "./api";
 import { IntelligencePanel } from "./components/IntelligencePanel";
@@ -19,6 +21,7 @@ import { VaultPanel } from "./components/VaultPanel";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { VoiceConsole } from "./components/VoiceConsole";
 import { TaskPanel } from "./components/TaskPanel";
+import { ProviderSelector } from "./components/ProviderSelector";
 import { countActiveWorkers } from "./components/AgentSwarmView";
 import { useAgentSocket } from "./hooks/useAgentSocket";
 import type { ActiveTab, UiMode } from "./types";
@@ -35,6 +38,7 @@ export function App() {
     return saved === "normal" || saved === "jarvis" ? saved : "normal";
   });
   const [tab, setTab] = useState<ActiveTab>("voice");
+  const [showProviderDrawer, setShowProviderDrawer] = useState(false);
 
   const {
     wsConnected,
@@ -176,6 +180,9 @@ export function App() {
           pcAgents={pcAgents}
           settings={settings}
           providerStatus={providerStatus}
+          discoveredModels={discoveredModels}
+          discoveredInceptionModels={discoveredInceptionModels}
+          onProviderStatus={setProviderStatus}
           onSettingsSaved={setSettings}
           onToast={pushToast}
         />
@@ -353,14 +360,15 @@ export function App() {
             <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
               <span className="simple-brand">Elora</span>
               <span className={`simple-status-dot ${wsConnected ? "online" : "offline"}`} title={wsConnected ? "Connected" : "Reconnecting"} />
-              <span
-                className="simple-model-pill"
-                style={{ cursor: "pointer" }}
-                onClick={() => setTab("settings")}
-                title="Change Voice & External Provider models in Settings"
+              <button
+                type="button"
+                className={`simple-agents-pill ${showProviderDrawer ? "is-live" : ""}`}
+                onClick={() => setShowProviderDrawer((v) => !v)}
+                title="Switch Judge, Coding, Research, Review & Chat providers/models"
               >
-                {settings.model_id} · {activeJudgeLabel}
-              </span>
+                <SlidersHorizontal size={12} />
+                <span>{settings.model_id} · {activeJudgeLabel}</span>
+              </button>
               <span
                 className={`simple-model-pill ${liveConnected ? "is-live-pill" : ""}`}
                 title={liveConnected ? "Gemini Live voice ON — fast tasks answered here" : wakeArmed ? "Wake word armed — bolo 'Hey Rose'" : "Live voice off — Chat/Auto se message bhejo"}
@@ -393,6 +401,45 @@ export function App() {
               </button>
             </div>
           </header>
+
+          {showProviderDrawer && (
+            <div className="provider-drawer">
+              <div className="provider-drawer-top">
+                <span>Quick Provider &amp; Model Switcher (auto-saves instantly)</span>
+                <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    style={{ padding: "3px 8px", fontSize: 11 }}
+                    onClick={() => {
+                      setShowProviderDrawer(false);
+                      setTab("settings");
+                    }}
+                  >
+                    API Keys &amp; Settings
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    style={{ padding: "3px 6px" }}
+                    onClick={() => setShowProviderDrawer(false)}
+                    title="Close"
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
+              </div>
+              <ProviderSelector
+                settings={settings}
+                providerStatus={providerStatus}
+                discoveredModels={discoveredModels}
+                discoveredInceptionModels={discoveredInceptionModels}
+                onSettingsSaved={setSettings}
+                onProviderStatus={setProviderStatus}
+                onToast={pushToast}
+              />
+            </div>
+          )}
 
           <main className="simple-main">{mainViews}</main>
         </div>
@@ -431,14 +478,15 @@ export function App() {
             }`}
           />
           <div className="brand-title">R.O.S.E // JARVIS HUD</div>
-          <span
+          <button
+            type="button"
             className="pill-badge"
-            style={{ cursor: "pointer" }}
-            onClick={() => setTab("settings")}
-            title="Change Voice & External Provider models in Settings"
+            style={{ cursor: "pointer", background: showProviderDrawer ? "rgba(56,189,248,0.18)" : undefined }}
+            onClick={() => setShowProviderDrawer((v) => !v)}
+            title="Switch Judge, Coding, Research, Review & Chat providers/models"
           >
             {settings.model_id} · {activeJudgeLabel}
-          </span>
+          </button>
           <span className={`pill-badge ${wsConnected ? "ws-online" : "ws-offline"}`}>
             {wsConnected ? "LINK ACTIVE" : "RECONNECTING"}
           </span>
@@ -533,6 +581,45 @@ export function App() {
           </div>
         </div>
       </header>
+
+      {showProviderDrawer && (
+        <div className="provider-drawer">
+          <div className="provider-drawer-top">
+            <span>Quick Provider &amp; Model Switcher (auto-saves instantly)</span>
+            <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                style={{ padding: "3px 8px", fontSize: 11 }}
+                onClick={() => {
+                  setShowProviderDrawer(false);
+                  setTab("settings");
+                }}
+              >
+                API Keys &amp; Settings
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                style={{ padding: "3px 6px" }}
+                onClick={() => setShowProviderDrawer(false)}
+                title="Close"
+              >
+                <X size={13} />
+              </button>
+            </div>
+          </div>
+          <ProviderSelector
+            settings={settings}
+            providerStatus={providerStatus}
+            discoveredModels={discoveredModels}
+            discoveredInceptionModels={discoveredInceptionModels}
+            onSettingsSaved={setSettings}
+            onProviderStatus={setProviderStatus}
+            onToast={pushToast}
+          />
+        </div>
+      )}
 
       <main className="main-content">{mainViews}</main>
 

@@ -149,6 +149,10 @@ def get_env_overrides(env_path: str = ENV_PATH) -> Dict[str, str]:
         ("ELORA_OPENCODE_MODEL", "opencode_model"),
         ("ELORA_OPENCODE_CLI_MODEL", "opencode_cli_model"),
         ("ELORA_CODEX_CLI_MODEL", "codex_cli_model"),
+        ("ELORA_CODING_MODEL", "coding_model"),
+        ("ELORA_RESEARCH_MODEL", "research_model"),
+        ("ELORA_REVIEW_MODEL", "review_model"),
+        ("ELORA_NON_VOICE_PROVIDER", "non_voice_provider"),
     ):
         val = pick(env_name)
         if val:
@@ -200,8 +204,12 @@ class PcSettings:
     openrouter_api_key: str = ""
     openai_api_key: str = ""
     opencode_api_key: str = ""
-    # Which external provider Judge prefers: auto|openrouter|opencode|openai|opencode_cli|codex_cli|gemini_flash|local_heuristic
+    # Per-role provider routing: auto|openrouter|opencode_cli|codex_cli|opencode|openai|mercury|hermes|gemini_flash|local_heuristic
     judge_model: str = "auto"
+    coding_model: str = "auto"
+    research_model: str = "auto"
+    review_model: str = "auto"
+    non_voice_provider: str = "mercury"
     openrouter_model: str = "openai/gpt-5-mini"
     openai_model: str = "gpt-5-mini"
     opencode_model: str = "gpt-5-codex"
@@ -269,6 +277,10 @@ class PcSettings:
             openai_api_key=str(data.get("openai_api_key", "")),
             opencode_api_key=str(data.get("opencode_api_key", "")),
             judge_model=str(data.get("judge_model", "auto") or "auto"),
+            coding_model=str(data.get("coding_model", "auto") or "auto"),
+            research_model=str(data.get("research_model", "auto") or "auto"),
+            review_model=str(data.get("review_model", "auto") or "auto"),
+            non_voice_provider=str(data.get("non_voice_provider", "mercury") or "mercury"),
             openrouter_model=str(data.get("openrouter_model", "openai/gpt-5-mini") or "openai/gpt-5-mini"),
             openai_model=str(data.get("openai_model", "gpt-5-mini") or "gpt-5-mini"),
             opencode_model=str(data.get("opencode_model", "gpt-5-codex") or "gpt-5-codex"),

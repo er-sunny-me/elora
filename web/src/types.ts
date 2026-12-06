@@ -140,6 +140,10 @@ export interface PcSettings {
   openai_api_key?: string;
   opencode_api_key?: string;
   judge_model?: string;
+  coding_model?: string;
+  research_model?: string;
+  review_model?: string;
+  non_voice_provider?: string;
   openrouter_model?: string;
   openai_model?: string;
   opencode_model?: string;

@@ -474,6 +474,34 @@ class ModelManager:
             if ext is not None:
                 return ext
 
+        # Explicit user per-role provider preference (coding_model / research_model / review_model)
+        keys: Dict[str, Any] = {}
+        avail_map: Dict[str, Any] = {}
+        if self.orchestrator is not None and hasattr(self.orchestrator, "_get_keys"):
+            try:
+                keys = self.orchestrator._get_keys() or {}
+            except Exception:
+                keys = {}
+        if self.orchestrator is not None and hasattr(self.orchestrator, "get_routing_matrix"):
+            try:
+                avail_map = self.orchestrator.get_routing_matrix().get("availableProviders", {}) or {}
+            except Exception:
+                avail_map = {}
+
+        pref_key = str(keys.get(f"{role}_model", "") or "").strip().lower()
+        if pref_key and pref_key != "auto":
+            with self._lock:
+                pref_spec = self.registry.get(pref_key)
+            if pref_spec is not None:
+                prov = str(pref_spec.get("provider", pref_key)).lower()
+                is_up = bool(pref_spec.get("healthy", True))
+                if prov != "local_heuristic":
+                    is_up = is_up and bool(avail_map.get(prov, prov in ("gemini", "mercury", "hermes")))
+                pricing = str(pref_spec.get("pricing", "unknown")).lower()
+                explicit_ok = (not free_only) or (pricing in ("free", "local")) or (prov in EXTERNAL_JUDGE_PROVIDERS)
+                if is_up and explicit_ok:
+                    return {**pref_spec, "key": pref_key, "modelId": self._resolved_model_id(pref_key, pref_spec)}
+
         candidates = self.available_models(free_only=free_only)
         filtered = [
             c for c in candidates
@@ -1098,6 +1126,28 @@ class MultiAgentCoordinator:
         work_dir = str((task.get("input") or {}).get("workingDir") or "").strip()
 
         if role == "research" and self.controller is not None:
+            explicit_res = ""
+            if self.orchestrator is not None and hasattr(self.orchestrator, "_get_keys"):
+                try:
+                    explicit_res = str((self.orchestrator._get_keys() or {}).get("research_model", "auto") or "auto").strip().lower()
+                except Exception:
+                    explicit_res = "auto"
+            if explicit_res in ("opencode_cli", "codex_cli", "openrouter", "opencode", "openai", "mercury", "gemini_flash") and self.orchestrator is not None:
+                pref = "gemini" if model_key == "gemini_flash" else model_key
+                sub = self.orchestrator.run_subtask(
+                    "deep_analysis",
+                    prompt_text,
+                    lambda txt: {"summary": f"[research] analyzed: {txt[:140]}", "confidence": 0.75},
+                    use_llm=True,
+                    retries=min(1, self.config.max_retries_per_task),
+                    preferred_provider=pref,
+                )
+                return {
+                    "ok": bool(sub.get("ok", True)),
+                    "provider": sub.get("provider", model_key),
+                    "data": sub.get("result"),
+                    "summary": str((sub.get("result") or {}).get("text") or (sub.get("result") or {}).get("summary") or "Research complete")[:240],
+                }
             res = self.execute_tool_guarded(role, "discover_pc_agents", {"taskType": "research"})
             if res.get("hermesInstalled"):
                 agent_res = self.execute_tool_guarded(
@@ -1194,11 +1244,35 @@ class MultiAgentCoordinator:
             from intelligence.schema import SENSITIVE_TEXT_RE
             raw_dump = json.dumps(dep_outputs, ensure_ascii=False, default=str)
             leaked = bool(SENSITIVE_TEXT_RE.search(raw_dump))
+            if leaked:
+                return {
+                    "ok": False,
+                    "verified": False,
+                    "provider": "local_heuristic",
+                    "summary": "Review blocked: sensitive pattern detected in output.",
+                }
+            if self.orchestrator is not None and model_key != "local_heuristic":
+                pref = "gemini" if model_key == "gemini_flash" else model_key
+                sub = self.orchestrator.run_subtask(
+                    "deep_analysis",
+                    f"Audit & review for regressions or missing evidence:\n{prompt_text}",
+                    lambda txt: {"summary": "Review passed (no credential patterns detected).", "confidence": 0.8},
+                    use_llm=(model_key in ("mercury", "gemini_flash", "hermes", "openrouter", "opencode", "openai", "opencode_cli", "codex_cli")),
+                    retries=min(1, self.config.max_retries_per_task),
+                    preferred_provider=pref,
+                )
+                return {
+                    "ok": bool(sub.get("ok", True)),
+                    "verified": bool(sub.get("ok", True)),
+                    "provider": sub.get("provider", model_key),
+                    "summary": str((sub.get("result") or {}).get("text") or (sub.get("result") or {}).get("summary") or "Review passed.")[:240],
+                    "data": sub.get("result"),
+                }
             return {
-                "ok": not leaked,
-                "verified": not leaked,
+                "ok": True,
+                "verified": True,
                 "provider": "local_heuristic",
-                "summary": "Review passed (no credential patterns detected)." if not leaked else "Review blocked: sensitive pattern detected in output.",
+                "summary": "Review passed (no credential patterns detected).",
             }
 
         if role == "judge":
@@ -1631,6 +1705,7 @@ class MultiAgentCoordinator:
             },
             "availableModels": self.model_manager.available_models(free_only=self.config.free_only),
             "judgeModel": matrix.get("judgeModel", "auto"),
+            "roleProviders": matrix.get("roleProviders", {}),
             "configuredModels": matrix.get("configuredModels", {}),
             "availableProviders": matrix.get("availableProviders", {}),
             "modelUsage": self.model_manager.get_usage(),

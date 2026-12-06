@@ -177,6 +177,19 @@ class IntelligenceModelOrchestrator:
             str(getattr(s, "judge_model", "") or "").strip().lower()
             if s is not None else ""
         ) or os.environ.get("ELORA_JUDGE_MODEL", "").strip().lower() or "auto"
+        for role_field, env_name in (
+            ("coding_model", "ELORA_CODING_MODEL"),
+            ("research_model", "ELORA_RESEARCH_MODEL"),
+            ("review_model", "ELORA_REVIEW_MODEL"),
+        ):
+            base[role_field] = (
+                str(getattr(s, role_field, "") or "").strip().lower()
+                if s is not None else ""
+            ) or os.environ.get(env_name, "").strip().lower() or "auto"
+        base["non_voice_provider"] = (
+            str(getattr(s, "non_voice_provider", "") or "").strip().lower()
+            if s is not None else ""
+        ) or os.environ.get("ELORA_NON_VOICE_PROVIDER", "").strip().lower() or "mercury"
         for provider, (_ep, attr, env_key, env_model, model_attr, default_model) in OPENAI_COMPATIBLE_PROVIDERS.items():
             key = str(getattr(s, attr, "") or "").strip() if s is not None else ""
             if not key:
@@ -220,6 +233,13 @@ class IntelligenceModelOrchestrator:
         return {
             "availableProviders": available,
             "judgeModel": keys.get("judge_model", "auto"),
+            "roleProviders": {
+                "judge": keys.get("judge_model", "auto"),
+                "coding": keys.get("coding_model", "auto"),
+                "research": keys.get("research_model", "auto"),
+                "review": keys.get("review_model", "auto"),
+                "non_voice": keys.get("non_voice_provider", "mercury"),
+            },
             "configuredModels": {
                 "mercury": keys.get("mercury_model", "mercury-3"),
                 "openrouter": keys.get("openrouter_model", "openai/gpt-5-mini"),

@@ -2152,9 +2152,59 @@ class RosePcBackend:
             return {"ok": True, "mode": "gemini_live"}
         if self.state == "connecting":
             return {"ok": False, "error": "Wait for the live session to connect before sending text."}
+        non_voice = str(getattr(self.settings, "non_voice_provider", "mercury") or "mercury").strip().lower()
+        if non_voice and non_voice != "mercury":
+            return self._run_provider_chat_task(clean, non_voice)
         if not self.settings.use_inception_for_non_voice or not self.settings.inception_api_key.strip():
-            return {"ok": False, "error": "Enable Mercury and configure its API key for text tasks."}
+            return {"ok": False, "error": "Enable Mercury or choose another Non-Voice provider (OpenCode CLI, Codex Auth, OpenRouter, Gemini) in Providers."}
         return self._run_inception_task(clean)
+
+    def _run_provider_chat_task(self, text: str, provider_key: str) -> Dict[str, Any]:
+        self._refresh_env_settings()
+        pref = "gemini" if provider_key == "gemini_flash" else provider_key
+        with self._lock:
+            if self._audio_owner is not None:
+                return {"ok": False, "error": "A voice session owns the desktop."}
+            task_id = self.memory_store.create_task(text)
+            self._append_log("You", text, kind="chat")
+            self._publish_tasks()
+            self._set_state("acting", f"Running via {provider_key}...")
+
+        def run_bg():
+            try:
+                self.memory_store.update_task(task_id, "running")
+                self._publish_tasks()
+                mem_ctx = self.memory_store.build_context_snapshot(text)
+                prompt = f"{text}\n\nMemory context:\n{mem_ctx}" if mem_ctx else text
+                sub = self.intelligence.orchestrator.run_subtask(
+                    "deep_analysis",
+                    prompt,
+                    lambda t: {"text": "", "confidence": 0.0},
+                    use_llm=True,
+                    retries=1,
+                    preferred_provider=pref,
+                    system_msg="You are Rose, a concise helpful AI PC assistant. Answer clearly in Hinglish/English matching the user.",
+                )
+                used = str(sub.get("provider") or provider_key)
+                res_obj = sub.get("result") if isinstance(sub.get("result"), dict) else {}
+                reply = str(res_obj.get("text") or res_obj.get("output") or res_obj.get("summary") or "").strip()
+                if not sub.get("ok") or not reply or used.startswith("local_heuristic"):
+                    err = sub.get("error") or f"Provider '{provider_key}' returned no response (check key/CLI auth)."
+                    self.memory_store.update_task(task_id, "failed", str(err))
+                    self._append_log("System", str(err), kind="error")
+                else:
+                    self.memory_store.update_task(task_id, "answered", reply[:1000])
+                    self._append_log(f"Rose ({used})", reply, kind="chat")
+            except Exception as exc:
+                self.memory_store.update_task(task_id, "failed", str(exc))
+                self._append_log("System", f"{provider_key} error: {exc}", kind="error")
+            finally:
+                self._publish_tasks()
+                if self._audio_owner is None:
+                    self._set_state("idle", "Ready")
+
+        threading.Thread(target=run_bg, daemon=True, name=f"RoseProviderChat-{task_id}").start()
+        return {"ok": True, "mode": provider_key, "id": task_id}
 
     def _publish_tasks(self):
         self._broadcast({"type": "tasks", "tasks": self.memory_store.list_tasks()})

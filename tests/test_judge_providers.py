@@ -272,6 +272,49 @@ class TestProviderModelSyncAndCliFlags(unittest.TestCase):
         self.assertIn("gpt-6.2-sol", calls[1][0])
         self.assertIs(calls[1][1]["stdin"], subprocess.DEVNULL)
 
+    def test_per_role_provider_selectors_for_coding_research_review(self):
+        orch = IntelligenceModelOrchestrator(
+            settings_getter=lambda: _settings(
+                openrouter_api_key="rk-123",
+                openrouter_model="openai/gpt-5",
+                coding_model="codex_cli",
+                research_model="opencode_cli",
+                review_model="openrouter",
+                judge_model="codex_cli",
+                codex_cli_model="gpt-6.2-sol",
+                opencode_cli_model="opencode/mimo-v2.6-flash-free",
+            )
+        )
+        coord = MultiAgentCoordinator(orchestrator=orch)
+        with patch.dict(os.environ, _clean_env()):
+            with patch.object(
+                __import__("agent_caller"),
+                "discover_pc_agents",
+                return_value={
+                    "hermesInstalled": False,
+                    "allDetected": [
+                        {"id": "opencode", "cliPath": "opencode.cmd"},
+                        {"id": "codex", "cliPath": "codex.exe"},
+                    ],
+                },
+            ):
+                mm = coord.model_manager
+                c_sel = mm.select_model("coding", free_only=True)
+                r_sel = mm.select_model("research", free_only=True)
+                v_sel = mm.select_model("review", free_only=True)
+                j_sel = mm.select_model("judge", free_only=True)
+                self.assertEqual(c_sel["key"], "codex_cli")
+                self.assertEqual(c_sel["modelId"], "gpt-6.2-sol")
+                self.assertEqual(r_sel["key"], "opencode_cli")
+                self.assertEqual(r_sel["modelId"], "opencode/mimo-v2.6-flash-free")
+                self.assertEqual(v_sel["key"], "openrouter")
+                self.assertEqual(v_sel["modelId"], "openai/gpt-5")
+                self.assertEqual(j_sel["key"], "codex_cli")
+                ov = coord.get_overview()
+                self.assertEqual(ov["roleProviders"]["coding"], "codex_cli")
+                self.assertEqual(ov["roleProviders"]["research"], "opencode_cli")
+                self.assertEqual(ov["roleProviders"]["review"], "openrouter")
+
 
 if __name__ == "__main__":
     unittest.main()

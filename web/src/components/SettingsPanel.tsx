@@ -623,26 +623,98 @@ export function SettingsPanel({
             </button>
           </div>
 
-          <div className="form-group" style={{ marginBottom: 0 }}>
-            <label className="form-label">Preferred Judge / Swarm Brain Provider</label>
-            <select
-              className="select-field"
-              value={draft.judge_model || "auto"}
-              onChange={(e) => setDraft({ ...draft, judge_model: e.target.value })}
-            >
-              <option value="auto">Auto (Best Authed: OpenRouter -&gt; OpenCode -&gt; OpenAI -&gt; CLIs)</option>
-              <option value="openrouter">OpenRouter API ({draft.openrouter_model || "openai/gpt-5-mini"})</option>
-              <option value="opencode_cli">
-                OpenCode CLI Local Login ({providerStatus?.opencode_cli?.installed ? "Ready" : "Not Found"})
-              </option>
-              <option value="codex_cli">
-                ChatGPT Codex Auth CLI ({providerStatus?.codex_cli?.installed && providerStatus?.codex_cli?.authFound ? "Auth Ready" : providerStatus?.codex_cli?.installed ? "CLI Ready" : "Not Found"})
-              </option>
-              <option value="opencode">OpenCode Zen API ({draft.opencode_model || "gpt-5-codex"})</option>
-              <option value="openai">OpenAI API ({draft.openai_model || "gpt-5-mini"})</option>
-              <option value="gemini_flash">Gemini 2.5 Flash (Free)</option>
-              <option value="local_heuristic">Local Heuristic Only</option>
-            </select>
+          <div className="grid-2" style={{ gap: 10 }}>
+            <div className="form-group" style={{ marginBottom: 0 }}>
+              <label className="form-label">Judge / Verifier Provider</label>
+              <select
+                className="select-field"
+                value={draft.judge_model || "auto"}
+                onChange={(e) => setDraft({ ...draft, judge_model: e.target.value })}
+              >
+                <option value="auto">Auto (Best Authed)</option>
+                <option value="openrouter">OpenRouter ({draft.openrouter_model || "openai/gpt-5-mini"})</option>
+                <option value="opencode_cli">OpenCode CLI ({providerStatus?.opencode_cli?.installed ? "Ready" : "Off"})</option>
+                <option value="codex_cli">Codex Auth CLI ({providerStatus?.codex_cli?.installed && providerStatus?.codex_cli?.authFound ? "Ready" : "Off"})</option>
+                <option value="opencode">OpenCode Zen ({draft.opencode_model || "gpt-5-codex"})</option>
+                <option value="openai">OpenAI ({draft.openai_model || "gpt-5-mini"})</option>
+                <option value="gemini_flash">Gemini 2.5 Flash</option>
+                <option value="local_heuristic">Local Heuristic</option>
+              </select>
+            </div>
+
+            <div className="form-group" style={{ marginBottom: 0 }}>
+              <label className="form-label">Non-Voice Chat Provider</label>
+              <select
+                className="select-field"
+                value={draft.non_voice_provider || "mercury"}
+                onChange={(e) => setDraft({ ...draft, non_voice_provider: e.target.value })}
+              >
+                <option value="mercury">Mercury ({draft.inception_model_id || "mercury-3"})</option>
+                <option value="opencode_cli">OpenCode CLI</option>
+                <option value="codex_cli">ChatGPT Codex Auth CLI</option>
+                <option value="openrouter">OpenRouter ({draft.openrouter_model || "openai/gpt-5-mini"})</option>
+                <option value="opencode">OpenCode Zen API</option>
+                <option value="openai">OpenAI API</option>
+                <option value="gemini_flash">Gemini 2.5 Flash</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="grid-3" style={{ gap: 10 }}>
+            <div className="form-group" style={{ marginBottom: 0 }}>
+              <label className="form-label">Coding Agent Provider</label>
+              <select
+                className="select-field"
+                value={draft.coding_model || "auto"}
+                onChange={(e) => setDraft({ ...draft, coding_model: e.target.value })}
+              >
+                <option value="auto">Auto (Free/CLI)</option>
+                <option value="opencode_cli">OpenCode CLI</option>
+                <option value="codex_cli">Codex Auth CLI</option>
+                <option value="openrouter">OpenRouter</option>
+                <option value="mercury">Mercury</option>
+                <option value="hermes">Hermes Agent</option>
+                <option value="opencode">OpenCode Zen</option>
+                <option value="openai">OpenAI</option>
+                <option value="gemini_flash">Gemini 2.5 Flash</option>
+              </select>
+            </div>
+
+            <div className="form-group" style={{ marginBottom: 0 }}>
+              <label className="form-label">Research Agent Provider</label>
+              <select
+                className="select-field"
+                value={draft.research_model || "auto"}
+                onChange={(e) => setDraft({ ...draft, research_model: e.target.value })}
+              >
+                <option value="auto">Auto (Hermes / Web)</option>
+                <option value="hermes">Hermes Agent</option>
+                <option value="opencode_cli">OpenCode CLI</option>
+                <option value="codex_cli">Codex Auth CLI</option>
+                <option value="openrouter">OpenRouter</option>
+                <option value="mercury">Mercury</option>
+                <option value="gemini_flash">Gemini 2.5 Flash</option>
+              </select>
+            </div>
+
+            <div className="form-group" style={{ marginBottom: 0 }}>
+              <label className="form-label">Review Agent Provider</label>
+              <select
+                className="select-field"
+                value={draft.review_model || "auto"}
+                onChange={(e) => setDraft({ ...draft, review_model: e.target.value })}
+              >
+                <option value="auto">Auto (Mercury / Free)</option>
+                <option value="opencode_cli">OpenCode CLI</option>
+                <option value="codex_cli">Codex Auth CLI</option>
+                <option value="openrouter">OpenRouter</option>
+                <option value="mercury">Mercury</option>
+                <option value="opencode">OpenCode Zen</option>
+                <option value="openai">OpenAI</option>
+                <option value="gemini_flash">Gemini 2.5 Flash</option>
+                <option value="local_heuristic">Local Heuristic</option>
+              </select>
+            </div>
           </div>
 
           {/* OpenCode CLI (Free local login) */}
