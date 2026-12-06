@@ -3490,18 +3490,271 @@ class TestCompareHandlers(unittest.TestCase):
             ),
             "shared",
         )
-        # Residual edge, pinned (safe direction): the listed-verb
-        # path has no such guard — "beats the latter wins" still
-        # reads the dangling verb as the latter's own subject. A
-        # direct-object backward rule is a separate run's job, not
-        # this one's.
+        # Run 58: the direct-object backward rule fixes the residual
+        # above — "beats the latter wins" no longer reads the dangling
+        # verb as the latter's own subject. The latter is the direct
+        # object of "beats", so the fact lands on the former's side.
         self.assertEqual(
             _fact_side(
                 "The former beats the latter wins the prize.",
                 "Gemini 4",
                 "Claude Opus",
             ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side_detail(
+                "The former beats the latter wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            ("a", "pronoun"),
+        )
+
+    def test_fact_side_direct_object_backward_rule(self):
+        # Run 58: the direct-object backward rule (Run 57 limitation
+        # (9)) — a pointer immediately after [verb, "the"] is the
+        # object of the clause before it, so the verb after it belongs
+        # to the earlier subject, not to this pointer. Before this run
+        # the whole headline family landed shared-"both"
+        # (probe-measured, /tmp/probe_run58_direct_object.py).
+        for verb in ("beats", "trounces", "eclipses", "outshines"):
+            self.assertEqual(
+                _fact_side(
+                    f"The former {verb} the latter wins the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "a",
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"The latter {verb} the former wins the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "b",
+            )
+        # The dangling verb can be any listed verb, and an adverb or
+        # a comma may sit between the object and it.
+        self.assertEqual(
+            _fact_side("The former beats the latter takes the crown.", "Gemini 4", "Claude Opus"),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side("The former beats the latter is faster.", "Gemini 4", "Claude Opus"),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former beats the latter clearly wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former beats the latter, wins the prize.", "Gemini 4", "Claude Opus"
+            ),
+            "a",
+        )
+        # A parenthetical contrast after the object does not rescue
+        # it — the latter is still the object of "beats".
+        self.assertEqual(
+            _fact_side(
+                "The former beats the latter, unlike the former, wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        # Ordinals read the same way (the verbs supply the context).
+        self.assertEqual(
+            _fact_side("The first beats the second wins the prize.", "Gemini 4", "Claude Opus"),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side("The second beats the first wins the prize.", "Gemini 4", "Claude Opus"),
+            "b",
+        )
+        # A noun follower after the object pointer reads as the
+        # object too — "the latter model" is what the former beats.
+        self.assertEqual(
+            _fact_side("The former beats the latter model.", "Gemini 4", "Claude Opus"),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side("The former beats the latter model wins.", "Gemini 4", "Claude Opus"),
+            "a",
+        )
+        # No subject pointer at all: the fact is about the guide, not
+        # about B — shared, and the semantic pass may still exclude B.
+        self.assertEqual(
+            _fact_side("The guide beats the latter wins the award.", "Gemini 4", "Claude Opus"),
             "shared",
+        )
+        self.assertEqual(
+            _fact_side_detail(
+                "The guide beats the latter wins the award.", "Gemini 4", "Claude Opus"
+            ),
+            ("shared", "unattributed"),
+        )
+        # A subordinator before the pointer heads a new clause, so the
+        # pointer is that clause's subject — the rule never fires on
+        # one (probe-measured, /tmp/probe_run58c_subordinators.py).
+        for sub in (
+            "that",
+            "whether",
+            "if",
+            "when",
+            "while",
+            "before",
+            "after",
+            "because",
+            "although",
+            "though",
+            "unless",
+            "until",
+            "since",
+            "as",
+            "whereas",
+            "once",
+        ):
+            self.assertEqual(
+                _fact_side(
+                    f"The former wins {sub} the latter starts.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "shared",
+                sub,
+            )
+        self.assertEqual(
+            _fact_side("The former said that the latter wins.", "Gemini 4", "Claude Opus"),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side("The latter said that the former wins.", "Gemini 4", "Claude Opus"),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side("Everyone knows that the latter wins.", "Gemini 4", "Claude Opus"),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side("I doubt whether the latter wins.", "Gemini 4", "Claude Opus"),
+            "b",
+        )
+        # A complement-taking verb takes a clause, not a direct object
+        # — the pointer after one is that clause's subject, with or
+        # without "that" (probe-measured, /tmp/probe_run58b_that.py).
+        self.assertEqual(
+            _fact_side("Everyone knows the latter wins.", "Gemini 4", "Claude Opus"),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side("The guide said the latter wins the award.", "Gemini 4", "Claude Opus"),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side("The former said the latter wins.", "Gemini 4", "Claude Opus"),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side("The former claims the latter is faster.", "Gemini 4", "Claude Opus"),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side("The former claims that the latter is faster.", "Gemini 4", "Claude Opus"),
+            "shared",
+        )
+        # A comma right before "the <pointer>" ends the previous
+        # clause, so the pointer opens a new one — a sentence-initial
+        # discourse adverbial never counts as its verb
+        # (probe-measured, /tmp/probe_run58d_discourse.py).
+        for lead_in in (
+            "Instead,",
+            "Meanwhile,",
+            "However,",
+            "Thus,",
+            "Hence,",
+            "Perhaps,",
+            "Maybe,",
+            "Surely,",
+            "Certainly,",
+            "Indeed,",
+            "Anyway,",
+            "Finally,",
+            "Clearly,",
+            "Obviously,",
+            "Frankly,",
+            "Actually,",
+            "Unfortunately,",
+        ):
+            self.assertEqual(
+                _fact_side(f"{lead_in} the former wins.", "Gemini 4", "Claude Opus"),
+                "a",
+                lead_in,
+            )
+        self.assertEqual(
+            _fact_side("It is cheap, the latter wins.", "Gemini 4", "Claude Opus"),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side("The winner, the former, wins.", "Gemini 4", "Claude Opus"),
+            "a",
+        )
+        # Residual, pinned (safe direction): without the comma there
+        # is no boundary to read, so "Instead the former wins."
+        # stays shared — the ungrammatical no-comma form.
+        self.assertEqual(
+            _fact_side("Instead the former wins.", "Gemini 4", "Claude Opus"),
+            "shared",
+        )
+        # The Run 57 controls still hold: a leader joins, a clause
+        # boundary cuts, a fronted dative reads its verb.
+        self.assertEqual(
+            _fact_side(
+                "It is cheap, and the latter contrasts with the former.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side("X beats Y. The latter outshines the other.", "Gemini 4", "Claude Opus"),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former beats the latter, and with the former comes the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former beats the latter and the former wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side("The former and the latter win the prize.", "Gemini 4", "Claude Opus"),
+            "shared",
+        )
+        # A bare prepositional use reads the same either way — no verb
+        # follows the pointer, so the exclusion never matters there.
+        self.assertEqual(
+            _fact_side("The former wins before the latter.", "Gemini 4", "Claude Opus"),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side("The former wins after the latter.", "Gemini 4", "Claude Opus"),
+            "a",
         )
 
     def test_fact_side_fronted_dative_comma_lead_in(self):
@@ -4639,7 +4892,13 @@ class TestCompareHandlers(unittest.TestCase):
         self.assertEqual(kind("The latter, unlike the former, is faster.", "latter"), "verb")
         self.assertEqual(kind("The former, unlike the latter, is faster.", "former"), "verb")
         # No follower at all (pointer ends the fact) is not a pointer.
-        self.assertEqual(kind("Compare the former.", "former"), "")
+        # Run 58: except when it is already the direct object — the
+        # backward rule fires before any follower is read, so
+        # "Compare the former." reads "preceded" now (the former IS
+        # the object of "compare"). The fact still lands shared either
+        # way (no subject pointer), and the semantic pass may now use
+        # the object side as an exclusion, the Run 40 design.
+        self.assertEqual(kind("Compare the former.", "former"), "preceded")
         # Run 57: the shape rules' verb slot is validated. A pointer
         # that is already the direct object of the clause before it
         # is not resurrected as a subject by a following shape — the
@@ -4649,8 +4908,14 @@ class TestCompareHandlers(unittest.TestCase):
         # phrase. The adverb leaders reach the direct-object rule
         # instead (they are skipped first), and the same guard
         # catches them there.
+        # Run 58: the kind pins above now read "preceded", not "" —
+        # the latter IS the direct object of "beats"/"trounces"
+        # there, so the direct-object backward rule fires before any
+        # follower is read. The facts still land on A (the former
+        # reads its verb), only the kind is now honest.
         self.assertEqual(
-            kind("The former beats the latter, and with the former comes the prize.", "latter"), ""
+            kind("The former beats the latter, and with the former comes the prize.", "latter"),
+            "preceded",
         )
         self.assertEqual(
             kind("The former beats the latter, and with the former comes the prize.", "former"),
@@ -4658,18 +4923,54 @@ class TestCompareHandlers(unittest.TestCase):
         )
         self.assertEqual(
             kind("The former beats the latter, still with the former comes the prize.", "latter"),
-            "",
+            "preceded",
         )
         self.assertEqual(
             kind("The former trounces the latter, and with the former comes the prize.", "latter"),
-            "",
+            "preceded",
         )
         self.assertEqual(
-            kind("The former beats the latter and the former wins.", "latter"), ""
+            kind("The former beats the latter and the former wins.", "latter"), "preceded"
         )
         self.assertEqual(
-            kind("The former beats the latter, and with the other comes the prize.", "latter"), ""
+            kind("The former beats the latter, and with the other comes the prize.", "latter"),
+            "preceded",
         )
+        # Run 58: the direct-object backward rule at kind level. A
+        # listed verb ("beats") and an unknown one ("trounces")
+        # before "the <pointer>" both make it the object, so the
+        # dangling verb after it is never read as its own subject —
+        # and a noun follower reads as the object too.
+        self.assertEqual(
+            kind("The former beats the latter wins the prize.", "latter"), "preceded"
+        )
+        self.assertEqual(
+            kind("The former beats the latter wins the prize.", "former"), "verb"
+        )
+        self.assertEqual(
+            kind("The latter trounces the former wins the prize.", "former"), "preceded"
+        )
+        self.assertEqual(
+            kind("The former beats the latter clearly wins the prize.", "latter"), "preceded"
+        )
+        self.assertEqual(
+            kind("The former beats the latter, wins the prize.", "latter"), "preceded"
+        )
+        self.assertEqual(kind("The former beats the latter model.", "latter"), "preceded")
+        self.assertEqual(kind("The former beats the latter model wins.", "latter"), "preceded")
+        self.assertEqual(kind("The guide beats the latter wins the award.", "latter"), "preceded")
+        # A subordinator before the pointer heads a new clause — the
+        # pointer is that clause's subject and reads its verb.
+        self.assertEqual(kind("The former said that the latter wins.", "latter"), "verb")
+        self.assertEqual(kind("The former wins before the latter starts.", "latter"), "verb")
+        self.assertEqual(kind("The former wins because the latter fails.", "latter"), "verb")
+        self.assertEqual(kind("I doubt whether the latter wins.", "latter"), "verb")
+        # A complement-taking verb takes a clause, not a direct
+        # object — the pointer after one reads its verb too.
+        self.assertEqual(kind("Everyone knows the latter wins.", "latter"), "verb")
+        self.assertEqual(kind("The guide said the latter wins the award.", "latter"), "verb")
+        self.assertEqual(kind("The former said the latter wins.", "latter"), "verb")
+        self.assertEqual(kind("The former claims the latter is faster.", "latter"), "verb")
         # The parenthetical skip: a subject-waiting pointer reads
         # the verb after "[leader] with the <pointer>" closes.
         self.assertEqual(
@@ -6192,6 +6493,46 @@ class TestCompareHandlers(unittest.TestCase):
         self.assertEqual(
             out["sideBFacts"][1]["fact"],
             "The latter beats the former, and with the latter comes the prize.",
+        )
+        self.assertEqual(out["sharedFacts"][0]["fact"], "It does something.")
+        self.assertEqual(out["confidence"], 0.7)
+
+    def test_compare_items_direct_object_backward_rule_pointer_facts(self):
+        # Run 58, end to end: a dangling-verb fact whose pointer is
+        # already the direct object lands on the subject's side
+        # through level 2, no embedder needed. Before Run 58 both
+        # facts landed shared-"both" (probe-measured).
+        facts = {
+            "facts": [
+                {"fact": "Gemini 4 is fast and cheap.", "source": "Gemini 4 speed"},
+                {"fact": "Claude Opus writes careful code.", "source": "Claude Opus coding"},
+                {
+                    "fact": "The former beats the latter wins the prize.",
+                    "source": "AI news roundup",
+                },
+                {
+                    "fact": "The latter beats the former wins the prize.",
+                    "source": "AI news roundup",
+                },
+                {"fact": "It does something.", "source": "AI news roundup"},
+            ],
+            "factCount": 5,
+        }
+        out = self.registry.default_handler(
+            "compare_items",
+            _threaded_input(
+                "Compare Gemini 4 with Claude Opus — sort the gathered facts by side",
+                {"extract_facts": facts},
+            ),
+        )
+        self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (2, 2, 1))
+        self.assertEqual(
+            out["sideAFacts"][1]["fact"],
+            "The former beats the latter wins the prize.",
+        )
+        self.assertEqual(
+            out["sideBFacts"][1]["fact"],
+            "The latter beats the former wins the prize.",
         )
         self.assertEqual(out["sharedFacts"][0]["fact"], "It does something.")
         self.assertEqual(out["confidence"], 0.7)

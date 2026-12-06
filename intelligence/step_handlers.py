@@ -355,6 +355,60 @@ _FRONTED_DATIVE_LEADERS = frozenset({
     "now", "well", "even", "just", "only",
 })
 
+# Words that head a subordinate clause before a comparative pointer
+# (Run 58): "that the latter wins", "before the latter starts",
+# "because the latter fails", "whether the latter wins". A
+# complementizer or subordinating conjunction can never be a verb, so
+# [subordinator, "the", pointer] is never the direct object of the
+# clause before it — the pointer is the subject of its own clause
+# and reads its verb ("The former said that the latter wins." stays
+# side B; "The former wins before the latter starts." stays
+# shared-"both", the two-clause reading). The same "a word that
+# cannot be a verb can never be the verb slot" idea as the Run 57
+# guards, extended to the clause-heads the probe measured
+# (/tmp/probe_run58b_that.py, /tmp/probe_run58c_subordinators.py).
+# A bare prepositional use reads the same either way — "The former
+# wins before the latter." has no verb after the pointer, so the
+# pointer reads nothing with or without the exclusion — the
+# exclusion only ever matters when a verb follows the pointer,
+# which is exactly the clause case. "than" is not repeated here:
+# it is already a preceder.
+_POINTER_SUBORDINATORS = frozenset({
+    "that", "whether", "if", "when", "while", "before", "after",
+    "because", "although", "though", "unless", "until", "since",
+    "as", "whereas", "once",
+})
+
+# Verbs that take a finite ("that"-)clause as their complement (Run
+# 58): "knows the latter wins", "said the latter wins", "claims the
+# latter is faster". After one of these, [verb, "the", pointer] is a
+# complement clause, not a direct object — the pointer is the subject
+# of its own clause ("Everyone knows the latter wins." stays side B),
+# so the direct-object rule must not fire on them. Base forms and
+# irregular pasts both, the way ``_POINTER_VERBS`` lists them
+# (``_word_stems`` derives no irregular: "said" never stems to
+# "say"). The set is deliberately verbs of saying / knowing /
+# believing / showing — the class that takes a "that"-clause. A verb
+# that takes both ("tells the latter" = informs it, or "tells [me]
+# that the latter wins") fails closed to the old behaviour (shared),
+# which is the safe direction. "beats"/"trounces" take no clause,
+# so the headline rule is untouched by this set.
+_POINTER_COMPLEMENT_VERBS = frozenset({
+    # saying
+    "say", "said", "tell", "told", "claim", "report", "note",
+    "mention", "suggest", "recommend", "explain", "describe",
+    "admit", "agree", "argue", "announce", "state", "promise",
+    "warn", "insist", "deny",
+    # knowing / believing
+    "know", "knew", "think", "thought", "believe", "expect",
+    "hope", "feel", "felt", "find", "found", "assume", "suppose",
+    "realize", "recognize", "understand", "understood",
+    "remember", "forget", "decide", "doubt", "guess", "learn",
+    # perceiving / showing
+    "hear", "heard", "see", "saw", "show", "showed", "prove",
+    "mean", "meant", "imply", "indicate",
+})
+
 # Words that can follow a fronted-accompaniment verb as a single bare
 # word but are NOT its object (Run 55): time/place adverbials ("comes
 # home", "comes today", "goes well" — "well" is a leader, covered by
@@ -1238,6 +1292,37 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
     guard inside its own sentence, so "X beats Y. The latter
     outshines the other." still lands on B.
 
+    Run 58: the direct-object backward rule (Run 57 limitation (9))
+    — "The former beats the latter wins the prize." landed
+    shared-"both" instead of side A: the listed-verb check read the
+    dangling "wins" as the latter's own subject, although the latter
+    is already the direct object of "beats". The fix reuses the
+    Run 57 boolean: a pointer that is already the direct object of
+    the clause before it ([verb, "the", pointer]) returns
+    "preceded" before any follower is read, so the listed-verb and
+    noun checks can never resurrect it as a subject. The same
+    boolean already gated the shape rules, so the two halves agree
+    by construction — and the kind pins Run 57 left at "" for such
+    pointers ("The former beats the latter, and with the former
+    comes the prize." — the latter) now read "preceded", the fact
+    still landing on A. A subordinator before the pointer is NOT
+    the verb slot: "that", "whether", "if", "when", "while",
+    "before", "after", "because", "although", "though", "unless",
+    "until", "since", "as", "whereas" and "once" head a new clause,
+    so the pointer after one is that clause's subject ("The former
+    said that the latter wins." stays B; "The former wins before
+    the latter starts." stays shared-"both"). A complement-taking
+    verb is excluded the same way: "knows"/"said"/"claims" take a
+    clause, not a direct object, so "Everyone knows the latter
+    wins." stays B and "The former said the latter wins." stays
+    shared (the no-"that" report has no clause boundary, but the
+    verb's class says clause — the safe reading, not a leak). A
+    comma right before "the <pointer>" is a boundary too: it ends
+    the previous clause, so the pointer opens a new one ("Instead,
+    the former wins.", "Meanwhile, the former wins.", "It is cheap,
+    the latter wins." — the no-comma form, "Instead the former
+    wins.", stays shared: no boundary to read, pinned residual).
+
     A parenthetical contrast is skipped: in "The latter, unlike the
     former, is faster." the word after "the latter" is "unlike", but the
     pointer's real follower is the verb after the parenthetical closes
@@ -1512,9 +1597,38 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
     # sentence ("X beats Y. The latter outshines the other.")
     # or a label ("Note: the latter contrasts with the
     # former.") never counts as the verb before this pointer.
-    # The one boolean gates the parenthetical skip below and both
-    # shape rules, so they can never disagree about what the
-    # pointer is.
+    # The one boolean gates the direct-object rule below, the
+    # parenthetical skip and both shape rules, so they can never
+    # disagree about what the pointer is.
+    # Run 58: the clause-heads above are excluded too — a
+    # subordinator ("that", "before", "because", ...) can never be a
+    # verb, so a pointer after one is the subject of its own clause,
+    # not the object of the clause before it. Without this the
+    # direct-object rule below would newly misread "The former said
+    # that the latter wins." (B -> shared) and "The former wins
+    # before the latter starts." (shared -> A) — probe-measured.
+    # Run 58: a complement-taking verb is excluded the same way —
+    # "knows"/"said"/"claims" take a clause, not a direct object,
+    # so the pointer after one is the subject of that clause
+    # ("Everyone knows the latter wins." stays B). The exclusion
+    # lives in this shared boolean on purpose: the shape rules
+    # inherit the correction too, so a complement clause's shape
+    # ("The former knows the latter outshines the other.") reads
+    # the latter as a subject, the honest two-clause reading.
+    # Run 58: a comma right before "the <pointer>" ends the
+    # previous clause, so the pointer opens a new one — the word
+    # before the comma cannot be its verb. Without this every
+    # sentence-initial discourse adverbial broke ("Instead, the
+    # former wins.", "Meanwhile, the former wins.", "Clearly, the
+    # former wins." — probe-measured, /tmp/probe_run58d_discourse.py:
+    # 19 of 22 missed, all the same shape). The comma is read off
+    # the raw text, not the word list: it anchors at the end, so a
+    # comma anywhere earlier never matters, and a comma AFTER the
+    # pointer ("The former beats the latter, wins the prize.")
+    # still leaves the latter its object — the comma there is not
+    # before "the". The no-comma form ("Instead the former wins.")
+    # stays shared: without the comma there is no boundary to read,
+    # pinned as the residual.
     _clause_before = re.split(r"[.!?;:]", text[: match.start()])[-1]
     _words_in_clause = re.findall(r"[a-z0-9]+", _clause_before)
     _pointer_is_prior_object = (
@@ -1523,8 +1637,32 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
         and _words_in_clause[-1] not in _POINTER_PREPOSITIONS
         and _words_in_clause[-1] not in _POINTER_PRECEDERS
         and _words_in_clause[-1] not in _POINTER_WORDS
+        and _words_in_clause[-1] not in _POINTER_SUBORDINATORS
+        and not (_word_stems(_words_in_clause[-1]) & _POINTER_COMPLEMENT_VERBS)
+        and not re.search(r",\s*$", text[: match.start()])
         and _words_in_clause[-1] != "the"
     )
+    # Run 58: the direct object — a pointer immediately after [verb,
+    # "the"] is the object of the clause before it ("beats the
+    # latter"), so the verb after it belongs to the earlier subject,
+    # not to this pointer: "The former beats the latter wins the
+    # prize." is side A, not shared-"both". The Run 52 prepositional
+    # rule's sibling — its docstring already named this shape — and
+    # it reuses the same ``_pointer_is_prior_object`` boolean the
+    # Run 57 shape rules already share, so the listed-verb and noun
+    # checks below can never disagree with them about what the
+    # pointer is. A noun follower reads as the object too ("The
+    # former beats the latter model." is side A), and a pointer
+    # with no subject before it falls through to unattributed, so
+    # "The guide beats the latter wins the award." is shared and
+    # the semantic pass may still exclude B (the Run 40 design).
+    # A complement-taking verb never fires the rule — "knows" /
+    # "said" / "claims" take a clause, so the pointer after one is
+    # that clause's subject ("Everyone knows the latter wins."
+    # stays B; "The former said the latter wins." stays shared) —
+    # see ``_POINTER_COMPLEMENT_VERBS`` and the guard above.
+    if _pointer_is_prior_object:
+        return "preceded"
     # Run 57: a parenthetical "[leader] <preposition> the
     # <pointer>" after the pointer is skipped the way the contrast
     # phrases above are — the pointer's real follower is the verb
