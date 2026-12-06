@@ -328,6 +328,62 @@ export const api = {
       `/api/mcp/servers?id=${encodeURIComponent(id)}`,
       { method: "DELETE" }
     ),
+  toggleDesktopHud: (action: "toggle" | "show" | "hide" = "toggle") =>
+    requestJson<{ ok: boolean; open?: boolean; url?: string; error?: string }>("/api/desktop-hud/toggle", {
+      method: "POST",
+      body: JSON.stringify({ action }),
+    }),
+  listMacros: () => requestJson<import("./types").MacrosOverview & { ok: boolean }>("/api/macros"),
+  startMacroRecording: (name: string, description = "") =>
+    requestJson<{ ok: boolean; error?: string }>("/api/macros/start", {
+      method: "POST",
+      body: JSON.stringify({ name, description }),
+    }),
+  stopMacroRecording: (save = true) =>
+    requestJson<{ ok: boolean; macro?: import("./types").MacroItem; overview?: import("./types").MacrosOverview; error?: string }>(
+      "/api/macros/stop",
+      { method: "POST", body: JSON.stringify({ save }) }
+    ),
+  replayMacro: (id: string) =>
+    requestJson<{ ok: boolean; executed?: number; errors?: string[]; error?: string }>("/api/macros/replay", {
+      method: "POST",
+      body: JSON.stringify({ id }),
+    }),
+  promoteMacroToCron: (payload: { id: string; scheduleType?: string; scheduleValue?: string; title?: string }) =>
+    requestJson<{ ok: boolean; error?: string }>("/api/macros/to-cron", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  deleteMacro: (id: string) =>
+    requestJson<{ ok: boolean; overview?: import("./types").MacrosOverview }>(
+      `/api/macros?id=${encodeURIComponent(id)}`,
+      { method: "DELETE" }
+    ),
+  getRagStatus: () => requestJson<import("./types").RagStatus>("/api/rag/status"),
+  setRagRoots: (roots: string[]) =>
+    requestJson<import("./types").RagStatus>("/api/rag/roots", {
+      method: "POST",
+      body: JSON.stringify({ roots }),
+    }),
+  indexRagRoots: (force = false) =>
+    requestJson<{ ok: boolean; indexedFiles: number; totalFiles: number; totalChunks: number; elapsedMs: number; status?: import("./types").RagStatus }>(
+      "/api/rag/index",
+      { method: "POST", body: JSON.stringify({ force }) }
+    ),
+  searchRag: (q: string, root = "") =>
+    requestJson<{ ok: boolean; query: string; elapsedMs: number; hits: import("./types").RagHit[] }>(
+      `/api/rag/search?q=${encodeURIComponent(q)}&root=${encodeURIComponent(root)}`
+    ),
+  testTelegram: () =>
+    requestJson<{ ok: boolean; username?: string; firstName?: string; error?: string }>("/api/telegram/test", {
+      method: "POST",
+      body: "{}",
+    }),
+  detectTelegramChatId: () =>
+    requestJson<{ ok: boolean; chatId?: string; chats?: { chatId: string; name: string; username: string }[]; error?: string }>(
+      "/api/telegram/detect-chat",
+      { method: "POST", body: "{}" }
+    ),
   testAudio: (inputDevice: string, outputDevice: string) =>
     requestJson<{
       ok: boolean;

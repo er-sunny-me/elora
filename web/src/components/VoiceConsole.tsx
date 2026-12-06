@@ -39,6 +39,7 @@ import {
   SpawnedWorkerStrip,
   countActiveWorkers,
 } from "./AgentSwarmView";
+import { EloraAvatar } from "./EloraAvatar";
 import { JarvisOrb } from "./JarvisOrb";
 
 interface VoiceConsoleProps {
@@ -99,6 +100,7 @@ export function VoiceConsole({
   onToast,
 }: VoiceConsoleProps) {
   const [input, setInput] = useState("");
+  const [use2dAvatar, setUse2dAvatar] = useState(true);
   const [composerMode, setComposerMode] = useState<"chat" | "multi_agent" | "multi_task" | "multi_model">("chat");
   const [battleContenders, setBattleContenders] = useState<string[]>([
     "codex_cli",
@@ -511,6 +513,12 @@ export function VoiceConsole({
       <div className="simple-chat-shell">
         <div className="simple-status-strip">
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <EloraAvatar
+              state={state}
+              speakerAmp={speakerAmp}
+              activeWorkers={activeWorkerCount}
+              size={46}
+            />
             <span className={`simple-state-pill state-${state}`}>
               <span className="simple-state-dot" />
               {statusText || state}
@@ -1000,19 +1008,39 @@ export function VoiceConsole({
             <Activity size={14} />
             MARK-IV NEURAL CORE
           </div>
-          <span style={{ fontFamily: "var(--font-mono)", fontSize: 11, color: "#67e8f9" }}>
-            HOTKEY: CTRL+ALT+G
-          </span>
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              style={{ padding: "2px 8px", fontSize: 10 }}
+              onClick={() => setUse2dAvatar((v) => !v)}
+              title="Switch between interactive 2D Elora Puppet and Arc Orb"
+            >
+              {use2dAvatar ? "2D Elora" : "HUD Orb"}
+            </button>
+            <span style={{ fontFamily: "var(--font-mono)", fontSize: 11, color: "#67e8f9" }}>
+              CTRL+ALT+G
+            </span>
+          </div>
         </div>
 
         <div className="orb-stage">
-          <JarvisOrb
-            mode="jarvis"
-            state={state}
-            micAmp={micAmp}
-            speakerAmp={speakerAmp}
-            onToggle={() => void handleToggleSession()}
-          />
+          {use2dAvatar ? (
+            <EloraAvatar
+              state={state}
+              speakerAmp={speakerAmp}
+              activeWorkers={activeWorkerCount}
+              size={196}
+            />
+          ) : (
+            <JarvisOrb
+              mode="jarvis"
+              state={state}
+              micAmp={micAmp}
+              speakerAmp={speakerAmp}
+              onToggle={() => void handleToggleSession()}
+            />
+          )}
         </div>
 
         {renderControls()}

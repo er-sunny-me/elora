@@ -2511,3 +2511,29 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
   flex-shrink: 0;
   color: #34d399;
 }
+
+.elora-avatar-shell {
+  position: relative;
+  border-radius: 50%;
+  overflow: hidden;
+  border: 2px solid rgba(56, 189, 248, 0.36);
+  background: radial-gradient(circle at 50% 42%, rgba(248, 245, 238, 0.2), rgba(15, 23, 42, 0.72));
+  box-shadow: 0 0 22px rgba(56, 189, 248, 0.18);
+  flex-shrink: 0;
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.elora-avatar-shell.is-live {
+  border-color: rgba(56, 189, 248, 0.72);
+  box-shadow: 0 0 26px rgba(56, 189, 248, 0.35);
+}
+
+.elora-avatar-shell.is-speaking {
+  border-color: #34d399;
+  box-shadow: 0 0 28px rgba(52, 211, 153, 0.48);
+}
+
+.elora-avatar-shell.is-acting {
+  border-color: #f43f5e;
+  box-shadow: 0 0 28px rgba(244, 63, 94, 0.45);
+}

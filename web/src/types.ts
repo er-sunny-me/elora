@@ -176,6 +176,78 @@ export interface PcSettings {
   local_speaker_playback: boolean;
   local_mic_input: boolean;
   click_overlay_enabled?: boolean;
+  telegram_enabled?: boolean;
+  telegram_bot_token?: string;
+  telegram_allowed_chat_ids?: string;
+  floating_hud_on_start?: boolean;
+}
+
+export interface MacroStep {
+  kind: string;
+  x?: number;
+  y?: number;
+  button?: string;
+  text?: string;
+  keys?: string;
+  url?: string;
+  windowTitle?: string;
+  delayMs?: number;
+}
+
+export interface MacroItem {
+  id: string;
+  name: string;
+  description: string;
+  steps: MacroStep[];
+  stepCount: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface MacrosOverview {
+  recording: boolean;
+  activeName: string;
+  macrosDir: string;
+  macros: MacroItem[];
+}
+
+export interface RagHit {
+  path: string;
+  root: string;
+  relPath: string;
+  startLine: number;
+  endLine: number;
+  symbolHint: string;
+  snippet: string;
+  score: number;
+}
+
+export interface RagStatus {
+  ok: boolean;
+  dbPath: string;
+  roots: string[];
+  suggestedRoots: { label: string; path: string }[];
+  fileCount: number;
+  chunkCount: number;
+  lastIndexedAt?: number | null;
+  indexing: boolean;
+}
+
+export interface TelegramStatus {
+  enabled: boolean;
+  running: boolean;
+  hasToken: boolean;
+  botUsername: string;
+  allowedChatIds: string[];
+  lastError: string;
+  lastMessageAt?: number | null;
+  messagesHandled: number;
+}
+
+export interface DesktopHudStatus {
+  open: boolean;
+  url: string;
+  chromiumAvailable: boolean;
 }
 
 export interface McpToolSummary {
@@ -525,6 +597,10 @@ export interface SnapshotPayload {
   intelligenceOverview?: IntelligenceOverview;
   multiAgent?: MultiAgentOverview;
   mcpServers?: McpServersOverview;
+  macros?: MacrosOverview;
+  ragStatus?: RagStatus;
+  telegramStatus?: TelegramStatus;
+  desktopHud?: DesktopHudStatus;
   providerStatus?: ProviderModelsStatus;
   activeInput?: string;
   activeOutput?: string;

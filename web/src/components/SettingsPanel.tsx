@@ -10,6 +10,7 @@ import type {
   PcAgentInfo,
   PcSettings,
   ProviderModelsStatus,
+  TelegramStatus,
   UiMode,
 } from "../types";
 
@@ -21,6 +22,7 @@ interface SettingsPanelProps {
   onProviderStatus?: (ps: ProviderModelsStatus) => void;
   mcpServers?: McpServersOverview | null;
   onMcpUpdated?: (ov: McpServersOverview) => void;
+  telegramStatus?: TelegramStatus | null;
   browserMics: BrowserMicDevice[];
   chromeProfiles: ChromeProfileInfo[];
   pcAgents: PcAgentInfo[];
@@ -43,6 +45,7 @@ export function SettingsPanel({
   onProviderStatus,
   mcpServers,
   onMcpUpdated,
+  telegramStatus,
   browserMics,
   chromeProfiles,
   pcAgents,
@@ -488,6 +491,14 @@ export function SettingsPanel({
             />
             Click Highlight Ring (On-screen cyan/rose target flash at mouse clicks)
           </label>
+          <label className="toggle-row">
+            <input
+              type="checkbox"
+              checked={Boolean(draft.floating_hud_on_start)}
+              onChange={(e) => setDraft({ ...draft, floating_hud_on_start: e.target.checked })}
+            />
+            Auto-Launch Floating 2D Elora HUD Pill on startup
+          </label>
           <label className="form-group">
             Approval level
             <select className="select-field" value={draft.approval_level}
@@ -914,6 +925,94 @@ export function SettingsPanel({
           onMcpUpdated={onMcpUpdated || (() => {})}
           onToast={onToast}
         />
+
+        {/* Telegram Remote PC Bridge */}
+        <div
+          style={{
+            border: "1px solid rgba(56, 189, 248, 0.22)",
+            borderRadius: 12,
+            padding: "10px 12px",
+            marginBottom: 14,
+            background: "rgba(15, 23, 42, 0.45)",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 8 }}>
+            <div style={{ fontSize: 12, fontWeight: 700, color: "#bae6fd" }}>
+              Telegram Remote PC Bridge (Phone Control)
+            </div>
+            <span className="pill-badge" style={{ fontSize: 10 }}>
+              {telegramStatus?.running
+                ? `LIVE @${telegramStatus.botUsername || "bot"}`
+                : telegramStatus?.enabled
+                ? "Configured (stopped)"
+                : "Disabled"}
+            </span>
+          </div>
+          <label className="toggle-row" style={{ marginBottom: 8 }}>
+            <input
+              type="checkbox"
+              checked={Boolean(draft.telegram_enabled)}
+              onChange={(e) => setDraft({ ...draft, telegram_enabled: e.target.checked })}
+            />
+            Enable Telegram Remote PC Control (DPAPI token + strict Chat ID whitelist)
+          </label>
+          <div className="grid-2" style={{ gap: 8 }}>
+            <input
+              type="password"
+              className="field"
+              value={draft.telegram_bot_token || ""}
+              onChange={(e) => setDraft({ ...draft, telegram_bot_token: e.target.value })}
+              placeholder="Bot Token from @BotFather"
+            />
+            <input
+              className="field"
+              value={draft.telegram_allowed_chat_ids || ""}
+              onChange={(e) => setDraft({ ...draft, telegram_allowed_chat_ids: e.target.value })}
+              placeholder="Allowed Chat IDs (e.g. 123456789)"
+            />
+          </div>
+          <div style={{ display: "flex", gap: 8, marginTop: 8, flexWrap: "wrap" }}>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              style={{ padding: "4px 10px", fontSize: 11 }}
+              onClick={async () => {
+                try {
+                  const res = await api.detectTelegramChatId();
+                  if (res.ok && res.chatId) {
+                    setDraft((d) => ({ ...d, telegram_allowed_chat_ids: res.chatId }));
+                    onToast("info", `Detected Chat ID: ${res.chatId} (click Save Settings to apply)`);
+                  } else {
+                    onToast("warn", res.error || "Send /start to your bot first.");
+                  }
+                } catch (e) {
+                  onToast("error", e instanceof Error ? e.message : String(e));
+                }
+              }}
+            >
+              Detect My Chat ID
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              style={{ padding: "4px 10px", fontSize: 11 }}
+              onClick={async () => {
+                try {
+                  const res = await api.testTelegram();
+                  if (res.ok) onToast("info", `Connected to @${res.username || "bot"}!`);
+                  else onToast("error", res.error || "Telegram test failed.");
+                } catch (e) {
+                  onToast("error", e instanceof Error ? e.message : String(e));
+                }
+              }}
+            >
+              Test Bot Connection
+            </button>
+          </div>
+          {telegramStatus?.lastError && (
+            <div style={{ fontSize: 11, color: "#fca5a5", marginTop: 6 }}>{telegramStatus.lastError}</div>
+          )}
+        </div>
 
         <button
           type="button"

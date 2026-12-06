@@ -45,10 +45,14 @@ from inception_client import (
     fetch_inception_models,
 )
 from click_overlay import ClickHighlightOverlay
+from desktop_hud import DesktopHudController, build_desktop_hud_html
+from macro_recorder import MacroRecorder
 from mcp_client import McpClientManager
 from memory_store import MemoryVectorStore
 from pc_controller import PcController
+from telegram_bridge import TelegramRemoteBridge
 from vault_manager import BlindPasswordVault, decrypt_secret_at_rest, encrypt_secret_at_rest
+from workspace_rag import WorkspaceRagIndex
 from wake_word import WakeWordDetector
 from workspace_manager import (
     append_agent_log_file,
@@ -63,6 +67,7 @@ LEGACY_SETTINGS_PATH = os.path.join(os.path.expanduser("~"), ".gema_pc", "settin
 LEGACY_ROSE_SETTINGS_PATH = os.path.join(os.path.expanduser("~"), ".rose_pc", "settings.json")
 SETTINGS_PATH = get_workspace_paths()["settings_path"]
 WEB_DIST_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web", "dist")
+AVATAR_2D_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "avatar-2d")
 
 DEFAULT_HTTP_PORT = 8765
 DEFAULT_WS_PORT = 8766
@@ -337,7 +342,7 @@ def _annotate_tool_result(name: str, args: Optional[Dict[str, Any]], res: Dict[s
     return res
 
 
-SECRET_FIELDS = ("api_key", "inception_api_key", "tavily_api_key", "openrouter_api_key", "openai_api_key", "opencode_api_key")
+SECRET_FIELDS = ("api_key", "inception_api_key", "tavily_api_key", "openrouter_api_key", "openai_api_key", "opencode_api_key", "telegram_bot_token")
 SAVED_KEY = "••••••••"
 
 
@@ -483,6 +488,7 @@ class RosePcBackend:
             on_update=self._on_multi_agent_update,
         )
         self.vault = BlindPasswordVault(self.memory_store)
+        self.rag_index = WorkspaceRagIndex()
         self.click_overlay = ClickHighlightOverlay(
             enabled_getter=lambda: getattr(self.settings, "click_overlay_enabled", True),
         )
@@ -510,8 +516,24 @@ class RosePcBackend:
             vault_manager=self.vault,
             mcp_manager=self.mcp_manager,
             click_overlay=self.click_overlay,
+            rag_index=self.rag_index,
         )
         self.multi_agent.controller = self.controller
+        self.macro_recorder = MacroRecorder(
+            controller=self.controller,
+            on_change=lambda: self._broadcast({"type": "macros_changed", "macros": self.macro_recorder.list_macros()}),
+        )
+        self.desktop_hud = DesktopHudController(http_port=self.http_port)
+        self.telegram_bridge = TelegramRemoteBridge(
+            token_getter=lambda: self.settings.telegram_bot_token,
+            enabled_getter=lambda: bool(self.settings.telegram_enabled),
+            allowed_chat_ids_getter=lambda: self.settings.telegram_allowed_chat_ids,
+            on_prompt=self._telegram_execute_prompt,
+            on_status=self._telegram_status_summary,
+            on_screenshot=self._telegram_screenshot_bytes,
+            on_battle=self._telegram_execute_battle,
+            on_log=lambda who, msg: self._append_log(who, msg, kind="chat"),
+        )
         self.cron_scheduler = PcCronScheduler(
             store=self.memory_store,
             on_trigger=self._on_cron_triggered,
@@ -640,6 +662,8 @@ class RosePcBackend:
         try:
             self._broadcast({"type": "multi_agent_overview", "overview": self.multi_agent.get_overview()})
             self._broadcast({"type": "provider_status", "providerStatus": self.get_provider_models_status(force=False)})
+            self.telegram_bridge.sync_with_settings()
+            self._broadcast({"type": "telegram_status", "telegramStatus": self.telegram_bridge.status()})
         except Exception:
             pass
 
@@ -1544,6 +1568,10 @@ class RosePcBackend:
         threading.Thread(target=self._vision_loop, daemon=True, name="RoseVisionLoop").start()
         threading.Thread(target=self._start_browser_dashboard_bg, daemon=True, name="RoseBrowserDash").start()
         threading.Thread(target=self.mcp_manager.connect_enabled, daemon=True, name="RoseMcpConnect").start()
+        threading.Thread(target=self.rag_index.index_roots, daemon=True, name="RoseRagIndex").start()
+        self.telegram_bridge.sync_with_settings()
+        if getattr(self.settings, "floating_hud_on_start", False):
+            threading.Thread(target=self.desktop_hud.show, daemon=True, name="RoseHudBoot").start()
         # Idle wake listening on the PC mic (mic mode only) — no
         # browser tab needed to wake Rose. A mic that won't open just
         # logs it; browser-mic wake still works.
@@ -1602,6 +1630,10 @@ class RosePcBackend:
         self._running = False
         if getattr(self, "execution", None):
             self.execution.close()
+        if getattr(self, "telegram_bridge", None):
+            self.telegram_bridge.stop()
+        if getattr(self, "desktop_hud", None):
+            self.desktop_hud.close()
         self.cron_scheduler.stop()
         self.stop_session()
         if getattr(self, "intelligence", None) is not None:
@@ -2054,6 +2086,10 @@ class RosePcBackend:
                 "intelligenceOverview": self.intelligence.get_overview(),
                 "multiAgent": self.multi_agent.get_overview(),
                 "mcpServers": self.mcp_manager.list_servers(),
+                "macros": self.macro_recorder.list_macros(),
+                "ragStatus": self.rag_index.status(),
+                "telegramStatus": self.telegram_bridge.status(),
+                "desktopHud": self.desktop_hud.status(),
                 "vaultEntries": self.vault.list_entries_blind(),
                 "activeInput": self.audio_engine.active_input_label,
                 "activeOutput": self.audio_engine.active_output_label,
@@ -2189,6 +2225,16 @@ class RosePcBackend:
                 self.memory_store.update_task(task_id, "running")
                 self._publish_tasks()
                 mem_ctx = self.memory_store.build_context_snapshot(text)
+                try:
+                    rag_hits = self.rag_index.search(text, top_k=3).get("hits") or []
+                    if rag_hits:
+                        rag_lines = [
+                            f"- {h['relPath']}:{h['startLine']}-{h['endLine']} ({h['symbolHint'] or 'match'})"
+                            for h in rag_hits
+                        ]
+                        mem_ctx = (mem_ctx + "\n\nLocal Indexed Code/Docs Matches:\n" + "\n".join(rag_lines)).strip()
+                except Exception:
+                    pass
                 prompt = f"{text}\n\nMemory context:\n{mem_ctx}" if mem_ctx else text
                 sub = self.intelligence.orchestrator.run_subtask(
                     "deep_analysis",
@@ -2264,6 +2310,16 @@ class RosePcBackend:
                 self.memory_store.update_task(run_id, "running")
                 self._publish_tasks()
                 mem_ctx = self.memory_store.build_context_snapshot(text)
+                try:
+                    rag_hits = self.rag_index.search(text, top_k=3).get("hits") or []
+                    if rag_hits:
+                        rag_lines = [
+                            f"- {h['relPath']}:{h['startLine']}-{h['endLine']} ({h['symbolHint'] or 'match'})"
+                            for h in rag_hits
+                        ]
+                        mem_ctx = (mem_ctx + "\n\nLocal Indexed Code/Docs Matches:\n" + "\n".join(rag_lines)).strip()
+                except Exception:
+                    pass
 
                 def on_tool(name: str, args: dict):
                     if cancel.is_set():
@@ -2350,6 +2406,9 @@ class RosePcBackend:
         if not auto_exec:
             self._broadcast({"type": "toast", "level": "info", "message": f"Reminder — {title}: {instr}"})
             outcome = "Reminder triggered"
+        elif action_type == "macro" and action_target:
+            result = self.macro_recorder.replay_macro(action_target)
+            outcome = "Macro executed" if result.get("ok") else f"Macro failed ({'; '.join(result.get('errors') or [])[:80]})"
         elif action_type in ("open_app", "open_url", "control_volume", "media_control"):
             if action_type == "open_app":
                 arg_key = "app"
@@ -2377,6 +2436,60 @@ class RosePcBackend:
         )
         self._append_log("Reminder/Cron", f"{title}: {instr} ({outcome})", kind="reminder")
         self._broadcast({"type": "data_changed"})
+
+    def _telegram_status_summary(self) -> str:
+        t = self.get_telemetry()
+        ov = self.multi_agent.get_overview()
+        active_runs = sum(1 for r in (ov.get("runs") or []) if r.get("status") in ("RUNNING", "QUEUED"))
+        return (
+            f"Elora PC Status ({self.state}):\n"
+            f"• CPU: {t.get('cpuPercent', 0)}% | RAM: {t.get('ramUsedGB', 0)}/{t.get('ramTotalGB', 0)} GB ({t.get('ramPercent', 0)}%)\n"
+            f"• Window: {t.get('activeWindow', 'Desktop')}\n"
+            f"• Active Agent Swarms: {active_runs}\n"
+            f"• MCP Tools: {self.mcp_manager.list_servers().get('totalTools', 0)}"
+        )
+
+    def _telegram_screenshot_bytes(self) -> Optional[bytes]:
+        b64 = self.controller.capture_screenshot_base64(max_width=1440, quality=80)
+        if not b64:
+            return None
+        try:
+            import base64 as _b64
+            return _b64.b64decode(b64)
+        except Exception:
+            return None
+
+    def _telegram_execute_prompt(self, prompt: str) -> str:
+        if not self.settings.inception_api_key.strip():
+            res = self.multi_agent.run(prompt, mode="auto", background=False)
+            return str((res.get("result") or {}).get("voiceSummary") or f"Status: {res.get('status')}")
+        try:
+            mem_ctx = self.memory_store.build_context_snapshot(prompt)
+            reply = self.inception_client.run_task(
+                api_key=self.settings.inception_api_key,
+                model_id=self.settings.inception_model_id,
+                language_mode=self.settings.language_mode,
+                user_prompt=prompt,
+                on_tool_call=lambda name, args: self._run_tracked_tool("Telegram", name, args)[0],
+                memory_context=mem_ctx,
+                prior_history=self._text_history[-6:],
+                reasoning_effort=self.settings.mercury_reasoning_effort,
+                declarations=self.controller.get_tool_declarations(),
+            )
+            self._append_log("Rose (Telegram)", reply, kind="chat")
+            return reply
+        except Exception as exc:
+            return f"Error executing task: {exc}"
+
+    def _telegram_execute_battle(self, goal: str) -> str:
+        try:
+            rec = self.multi_agent.run(goal, mode="multi_model", background=False)
+            battle = (rec.get("result") or {}).get("battle") or {}
+            winner = battle.get("winnerProvider") or "N/A"
+            summary = battle.get("summary") or (rec.get("result") or {}).get("voiceSummary") or rec.get("status")
+            return f"Provider Battle Winner: {winner}\n{summary}"
+        except Exception as exc:
+            return f"Battle error: {exc}"
 
 
 def make_http_handler(backend: RosePcBackend):
@@ -2561,6 +2674,57 @@ def make_http_handler(backend: RosePcBackend):
                 return
             if path == "/api/mcp/servers":
                 self._send_json(200, {"ok": True, **backend.mcp_manager.list_servers()})
+                return
+            if path == "/api/macros":
+                self._send_json(200, {"ok": True, **backend.macro_recorder.list_macros()})
+                return
+            if path == "/api/rag/status":
+                self._send_json(200, backend.rag_index.status())
+                return
+            if path == "/api/rag/search":
+                qs = urllib.parse.parse_qs(parsed.query)
+                q = (qs.get("q") or [""])[0]
+                root = (qs.get("root") or [""])[0] or None
+                self._send_json(200, backend.rag_index.search(q, root=root))
+                return
+            if path == "/api/telegram/status":
+                self._send_json(200, {"ok": True, **backend.telegram_bridge.status()})
+                return
+            if path == "/desktop-hud":
+                html = build_desktop_hud_html(backend.http_port, backend.ws_port).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(html)))
+                self.end_headers()
+                self.wfile.write(html)
+                return
+            if path.startswith("/avatar-2d/"):
+                rel = urllib.parse.unquote(path[len("/avatar-2d/"):].lstrip("/")) or "Elora.html"
+                cand = os.path.abspath(os.path.join(AVATAR_2D_DIR, rel))
+                root_abs = os.path.abspath(AVATAR_2D_DIR)
+                try:
+                    inside = os.path.commonpath([cand, root_abs]) == root_abs
+                except ValueError:
+                    inside = False
+                if not inside or not os.path.isfile(cand):
+                    self.send_error(404, "Not found")
+                    return
+                ctype, _ = mimetypes.guess_type(cand)
+                if cand.endswith(".html"):
+                    ctype = "text/html; charset=utf-8"
+                elif cand.endswith(".webp"):
+                    ctype = "image/webp"
+                elif not ctype:
+                    ctype = "application/octet-stream"
+                with open(cand, "rb") as f:
+                    data = f.read()
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Cache-Control", "no-store" if cand.endswith(".html") else "public, max-age=3600")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
                 return
 
             self._serve_static(path)
@@ -2773,6 +2937,72 @@ def make_http_handler(backend: RosePcBackend):
                     res = backend.mcp_manager.disconnect_server(sid)
                 else:
                     res = backend.mcp_manager.connect_server(sid)
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+
+            if path == "/api/desktop-hud/toggle":
+                action = str(body.get("action") or "toggle").strip().lower()
+                if action == "show":
+                    res = backend.desktop_hud.show()
+                elif action in ("hide", "close"):
+                    res = backend.desktop_hud.close()
+                else:
+                    res = backend.desktop_hud.toggle()
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+
+            if path == "/api/macros/start":
+                res = backend.macro_recorder.start_recording(
+                    name=str(body.get("name") or ""),
+                    description=str(body.get("description") or ""),
+                )
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+
+            if path == "/api/macros/stop":
+                res = backend.macro_recorder.stop_recording(save=bool(body.get("save", True)))
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+
+            if path == "/api/macros/replay":
+                mid = str(body.get("id") or "").strip()
+                res = backend.macro_recorder.replay_macro(mid)
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+
+            if path == "/api/macros/to-cron":
+                mid = str(body.get("id") or "").strip()
+                res = backend.macro_recorder.promote_to_cron(
+                    mid,
+                    backend.memory_store,
+                    schedule_type=str(body.get("scheduleType") or "daily"),
+                    schedule_value=str(body.get("scheduleValue") or "09:00"),
+                    title=body.get("title"),
+                )
+                if res.get("ok"):
+                    backend._broadcast({"type": "data_changed"})
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+
+            if path == "/api/rag/roots":
+                roots = body.get("roots") if isinstance(body.get("roots"), list) else []
+                st = backend.rag_index.set_roots(roots)
+                self._send_json(200, st)
+                return
+
+            if path == "/api/rag/index":
+                roots = body.get("roots") if isinstance(body.get("roots"), list) else None
+                res = backend.rag_index.index_roots(roots=roots, force=bool(body.get("force", False)))
+                self._send_json(200, {**res, "status": backend.rag_index.status()})
+                return
+
+            if path == "/api/telegram/test":
+                res = backend.telegram_bridge.test_connection()
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+
+            if path == "/api/telegram/detect-chat":
+                res = backend.telegram_bridge.detect_recent_chat_id()
                 self._send_json(200 if res.get("ok") else 400, res)
                 return
 
@@ -3051,6 +3281,14 @@ def make_http_handler(backend: RosePcBackend):
             if path == "/api/commands":
                 backend.clear_commands()
                 self._send_json(200, {"ok": True})
+                return
+            if path == "/api/macros" or path.startswith("/api/macros/"):
+                qs = urllib.parse.parse_qs(parsed.query)
+                mid = (qs.get("id") or [""])[0].strip()
+                if not mid and path.startswith("/api/macros/"):
+                    mid = path.rsplit("/", 1)[-1].strip()
+                res = backend.macro_recorder.delete_macro(mid)
+                self._send_json(200 if res.get("ok") else 404, res)
                 return
             if path == "/api/mcp/servers" or path.startswith("/api/mcp/servers/"):
                 qs = urllib.parse.parse_qs(parsed.query)

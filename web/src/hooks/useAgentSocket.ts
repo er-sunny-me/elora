@@ -61,6 +61,10 @@ const DEFAULT_SETTINGS: PcSettings = {
   local_speaker_playback: true,
   local_mic_input: false,
   click_overlay_enabled: true,
+  telegram_enabled: false,
+  telegram_bot_token: "",
+  telegram_allowed_chat_ids: "",
+  floating_hud_on_start: false,
 };
 
 const DEFAULT_TELEMETRY: TelemetryData = {
@@ -146,6 +150,10 @@ export function useAgentSocket() {
   const [intelligenceOverview, setIntelligenceOverview] = useState<import("../types").IntelligenceOverview | null>(null);
   const [multiAgent, setMultiAgent] = useState<import("../types").MultiAgentOverview | null>(null);
   const [mcpServers, setMcpServers] = useState<import("../types").McpServersOverview | null>(null);
+  const [macros, setMacros] = useState<import("../types").MacrosOverview | null>(null);
+  const [ragStatus, setRagStatus] = useState<import("../types").RagStatus | null>(null);
+  const [telegramStatus, setTelegramStatus] = useState<import("../types").TelegramStatus | null>(null);
+  const [desktopHud, setDesktopHud] = useState<import("../types").DesktopHudStatus | null>(null);
   const [goalPlans, setGoalPlans] = useState<import("../types").GoalPlan[]>([]);
   const [vaultEntries, setVaultEntries] = useState<import("../types").VaultEntryMeta[]>([]);
   const [liveVision, setLiveVision] = useState<{
@@ -221,6 +229,10 @@ export function useAgentSocket() {
     if (snap.intelligenceOverview) setIntelligenceOverview(snap.intelligenceOverview);
     if (snap.multiAgent) setMultiAgent(snap.multiAgent);
     if (snap.mcpServers) setMcpServers(snap.mcpServers);
+    if (snap.macros) setMacros(snap.macros);
+    if (snap.ragStatus) setRagStatus(snap.ragStatus);
+    if (snap.telegramStatus) setTelegramStatus(snap.telegramStatus);
+    if (snap.desktopHud) setDesktopHud(snap.desktopHud);
     if (snap.providerStatus) setProviderStatus(snap.providerStatus);
     if (snap.vaultEntries) setVaultEntries(snap.vaultEntries);
     if (snap.activeInput) setActiveInput(snap.activeInput);
@@ -709,6 +721,20 @@ export function useAgentSocket() {
               }
               break;
             }
+            case "macros_changed": {
+              const mo = msg.macros as import("../types").MacrosOverview;
+              if (mo) {
+                setMacros(mo);
+              }
+              break;
+            }
+            case "telegram_status": {
+              const ts = msg.telegramStatus as import("../types").TelegramStatus;
+              if (ts) {
+                setTelegramStatus(ts);
+              }
+              break;
+            }
             case "data_changed":
               void refreshData();
               break;
@@ -796,6 +822,14 @@ export function useAgentSocket() {
     multiAgent,
     mcpServers,
     setMcpServers,
+    macros,
+    setMacros,
+    ragStatus,
+    setRagStatus,
+    telegramStatus,
+    setTelegramStatus,
+    desktopHud,
+    setDesktopHud,
     providerStatus,
     setProviderStatus,
     refreshIntelligence,

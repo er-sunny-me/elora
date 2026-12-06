@@ -11,6 +11,7 @@ import {
   ListChecks,
   MessageSquare,
   Mic,
+  PictureInPicture2,
   Settings,
   SlidersHorizontal,
   X,
@@ -73,6 +74,13 @@ export function App() {
     multiAgent,
     mcpServers,
     setMcpServers,
+    macros,
+    setMacros,
+    ragStatus,
+    setRagStatus,
+    telegramStatus,
+    desktopHud,
+    setDesktopHud,
     providerStatus,
     setProviderStatus,
     refreshIntelligence,
@@ -171,6 +179,32 @@ export function App() {
       </button>
       <button
         type="button"
+        className={`btn ${desktopHud?.open ? "btn-cyan" : "btn-ghost"}`}
+        style={{ padding: "5px 9px", fontSize: 12 }}
+        onClick={async () => {
+          try {
+            const res = await api.toggleDesktopHud("toggle");
+            if (res.ok) {
+              setDesktopHud((prev) => ({
+                open: Boolean(res.open),
+                url: res.url || prev?.url || "",
+                chromiumAvailable: prev?.chromiumAvailable ?? true,
+              }));
+              pushToast("info", res.open ? "Floating 2D Elora HUD opened (Always-on-Top)" : "Floating HUD closed");
+            } else {
+              pushToast("error", res.error || "Failed to toggle Floating HUD");
+            }
+          } catch (e) {
+            pushToast("error", e instanceof Error ? e.message : String(e));
+          }
+        }}
+        title="Launch Always-on-Top Mini Floating Desktop HUD Pill (2D Elora Avatar)"
+      >
+        <PictureInPicture2 size={13} />
+        {desktopHud?.open ? "HUD ON" : "Float HUD"}
+      </button>
+      <button
+        type="button"
         className={`btn ${cdpChromeConnected ? "btn-primary" : "btn-ghost"}`}
         style={{ padding: "5px 9px", fontSize: 12 }}
         onClick={async () => {
@@ -240,6 +274,10 @@ export function App() {
           mode={mode}
           memories={memories}
           cronJobs={cronJobs}
+          macros={macros}
+          onMacrosChanged={setMacros}
+          ragStatus={ragStatus}
+          onRagStatusChanged={setRagStatus}
           onRefresh={refreshData}
           onToast={pushToast}
         />
@@ -272,6 +310,7 @@ export function App() {
           onProviderStatus={setProviderStatus}
           mcpServers={mcpServers}
           onMcpUpdated={setMcpServers}
+          telegramStatus={telegramStatus}
           browserMics={browserMics}
           chromeProfiles={chromeProfiles}
           pcAgents={pcAgents}

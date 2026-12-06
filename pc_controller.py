@@ -851,6 +851,19 @@ PC_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "search_workspace_rag",
+        "description": "Instantly search local indexed codebases, files, and docs (SQLite FTS5 RAG) for exact symbol definitions, file paths, and line ranges.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "query": {"type": "STRING", "description": "Keywords, symbol name, function, or topic to search locally."},
+                "root": {"type": "STRING", "description": "Optional root folder path to restrict search."},
+                "top_k": {"type": "INTEGER", "description": "Max ranked matches to return (1-25, default 8)."},
+            },
+            "required": ["query"],
+        },
+    },
 ]
 
 
@@ -871,6 +884,7 @@ class PcController:
         vault_manager: Any = None,
         mcp_manager: Any = None,
         click_overlay: Optional[Any] = None,
+        rag_index: Optional[Any] = None,
         approval_level=None,
         on_progress=None,
         on_command_stream: Optional[Callable[[str, str], None]] = None,
@@ -911,6 +925,7 @@ class PcController:
         self.vault = vault_manager or (BlindPasswordVault(memory_store) if memory_store is not None else None)
         self.mcp_manager = mcp_manager
         self.click_overlay = click_overlay if click_overlay is not None else ClickHighlightOverlay(enabled=bool(visible_shell))
+        self.rag_index = rag_index
         self._start_apps_cache: List[Tuple[str, str]] = []
         self._start_apps_ts = 0.0
         self._ocr_lock = threading.Lock()
@@ -1351,7 +1366,7 @@ class PcController:
         try:
             level = self.approval_level() if self.approval_level else ("balanced" if self.confirm_sensitive() else None)
             if level:
-                if needs_approval(level, name, args):
+                if name != "search_workspace_rag" and needs_approval(level, name, args):
                     decision = self.approval.ask(name, args, self.on_progress)
                     self.audit.record(level, name, args, decision)
                     if decision != "approved":
@@ -2177,6 +2192,15 @@ class PcController:
                 if self.on_stop_session is not None:
                     self.on_stop_session(farewell)
                 return {"ok": True, "stopping": True, "farewell": farewell}
+
+            if name == "search_workspace_rag":
+                if self.rag_index is None:
+                    return {"ok": False, "error": "Workspace RAG index is not initialized."}
+                return self.rag_index.search(
+                    query=str(args.get("query") or ""),
+                    root=args.get("root"),
+                    top_k=int(args.get("top_k") or 8),
+                )
 
             if name.startswith("mcp__") and self.mcp_manager is not None:
                 return self.mcp_manager.call_tool(name, args)
