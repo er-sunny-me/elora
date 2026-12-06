@@ -67,6 +67,17 @@ SKIPPED_ALREADY_RUNNING = "skipped_already_running"
 #: lose a run that has not fired yet.
 MAX_MANUAL_RUN_RECORDS = 50
 
+#: How many not-yet-started manual runs of ONE job may wait in the
+#: queue (Run 93). A second manual run of a job that is already
+#: firing no longer gets refused — it queues behind the running one
+#: (the serial worker fires it when the first finishes) — but the
+#: queue is bounded per job: a stuck macro must not let a
+#: double-click storm (or a looping agent tool) pile up unlimited
+#: repeats of the same action. The running run does not count, only
+#: the waiting ones. Past the cap the enqueue is refused with
+#: reason ``"queue-full"`` and no record is created.
+MAX_QUEUED_MANUAL_RUNS_PER_JOB = 3
+
 
 class PcCronScheduler:
     def __init__(
@@ -390,11 +401,6 @@ class PcCronScheduler:
 
     # -- queued manual run (Run 91, OpenClaw enqueueRun / run-queue) --
 
-    def _is_job_running(self, job_id: Any) -> bool:
-        """True when a fire of this job is in flight right now."""
-        with self._in_flight_lock:
-            return job_id in self._in_flight_jobs
-
     def _prune_manual_runs_locked(self) -> None:
         """Drop the oldest finished records past the cap (lock held).
 
@@ -527,11 +533,13 @@ class PcCronScheduler:
 
         Serial on purpose: the queue is the one place where two
         manual runs of *different* jobs could otherwise overlap and
-        both hold the dashboard's attention at once, and the per-job
-        in-flight guard already serializes same-job runs. A bug in
-        one run's handling must never kill the worker, so every item
-        is wrapped — the run is recorded as failed and the queue
-        keeps draining.
+        both hold the dashboard's attention at once, and it is also
+        what serializes repeats of the *same* job — a second manual
+        run of a firing job queues behind it (Run 93) instead of
+        being refused, and this worker is what fires it when the
+        first one finishes. A bug in one run's handling must never
+        kill the worker, so every item is wrapped — the run is
+        recorded as failed and the queue keeps draining.
         """
         while True:
             run_id, job_id = self._manual_queue.get()
@@ -648,13 +656,29 @@ class PcCronScheduler:
         HTTP handler that asked for it — and follows the run with
         ``get_manual_run`` / ``wait_for_manual_run``. The preflight is
         run_job_now's (missing → ``not_found``, disabled →
-        ``disabled``, already running → ``already-running``) plus the
-        same active-hours bypass, untouched ``next_run_at`` and
-        one-shot consume, because the worker fires through the same
-        ``_fire_job(job, manual=True)``. The job is re-validated at
-        fire time (see _process_manual_run), so a pause or delete
-        between enqueue and fire is honoured. Works while the poll
-        loop is stopped — the worker is independent of it.
+        ``disabled``) plus the same active-hours bypass, untouched
+        ``next_run_at`` and one-shot consume, because the worker fires
+        through the same ``_fire_job(job, manual=True)``. The job is
+        re-validated at fire time (see _process_manual_run), so a pause
+        or delete between enqueue and fire is honoured. Works while the
+        poll loop is stopped — the worker is independent of it.
+
+        Run 93 — per-job queueing, beyond OpenClaw: OpenClaw's
+        preflight refuses a manual run while the same job is already
+        running (``inspectManualRunPreflight`` → ``"already-running"``,
+        and its on-exit path only waits and retries); Elora queues it
+        instead. A repeat run admitted while the first is still firing
+        waits in the queue and fires when the first finishes — the
+        serial worker plus the in-flight guard in ``_fire_job`` make
+        two fires of one job impossible, so a double-click (or a
+        retrying agent tool) can never replay a macro twice at once.
+        The queue is bounded per job (``MAX_QUEUED_MANUAL_RUNS_PER_JOB``
+        waiting runs; the running one does not count) — past the cap
+        the enqueue is refused with reason ``"queue-full"`` and no
+        record is created, so a stuck trigger cannot pile up
+        unlimited repeats. The cap check and the admission happen
+        under one lock, so two racing enqueues cannot both slip past
+        it.
         """
         try:
             jid = int(job_id)
@@ -670,15 +694,25 @@ class PcCronScheduler:
                 job.get("title"),
             )
             return {"ok": True, "ran": False, "reason": "disabled", "jobId": jid}
-        if self._is_job_running(jid):
-            logger.info(
-                "cron manual run refused: job is already running (job id=%s title=%r)",
-                jid,
-                job.get("title"),
-            )
-            return {"ok": True, "ran": False, "reason": "already-running", "jobId": jid}
         run_id = f"cron-run-{uuid.uuid4().hex[:12]}"
         with self._manual_runs_lock:
+            # Run 93: the queue, not a refusal, is the answer to a
+            # job that is already firing — count only the runs still
+            # waiting, and refuse only when the per-job queue is full.
+            queued = sum(
+                1
+                for record in self._manual_runs.values()
+                if record.get("jobId") == jid and record.get("status") == "queued"
+            )
+            if queued >= MAX_QUEUED_MANUAL_RUNS_PER_JOB:
+                logger.info(
+                    "cron manual run refused: job already has %d runs queued "
+                    "(job id=%s title=%r)",
+                    queued,
+                    jid,
+                    job.get("title"),
+                )
+                return {"ok": True, "ran": False, "reason": "queue-full", "jobId": jid}
             self._manual_runs[run_id] = {
                 "runId": run_id,
                 "jobId": jid,

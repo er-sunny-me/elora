@@ -3829,10 +3829,12 @@ def make_http_handler(backend: RosePcBackend):
             # worker thread, so a long macro no longer blocks this
             # HTTP handler (Run 89 limitation (57)). The dashboard
             # follows the run with GET /api/cron/runs/<runId>. A
-            # refused run (disabled, already-running) is still a 200,
+            # refused run (disabled, queue-full) is still a 200,
             # only a missing job is a 404. The data_changed broadcast
             # now comes from the scheduler's on_manual_run_finished
-            # callback, when the run actually fired.
+            # callback, when the run actually fired. Run 93: a repeat
+            # run of a firing job is admitted and queues behind it,
+            # so already-running is no longer an admission refusal.
             if path.startswith("/api/cron/") and path.endswith("/run"):
                 try:
                     jid = int(path[: -len("/run")].rsplit("/", 1)[-1])

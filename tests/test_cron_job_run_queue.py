@@ -2,7 +2,8 @@
 waitForManualRun / run-queue).
 
 Covers the scheduler's enqueue_job_run: preflight refusals (same as
-run_job_now, plus already-running at admission), the worker firing
+run_job_now, minus already-running — Run 93 queues a repeat run
+behind the firing one instead of refusing it), the worker firing
 through the same _fire_job path (same trigger / retry / events as a
 scheduled fire, tagged manual), the fire-time re-validation (a job
 paused or deleted between enqueue and fire never reaches on_trigger),
@@ -139,7 +140,11 @@ class TestEnqueuePreflight(unittest.TestCase):
             self.assertEqual(fired, [])
             self.assertEqual(len(sched._manual_runs), 0)
 
-    def test_second_enqueue_while_first_runs_is_refused(self):
+    def test_second_enqueue_while_first_runs_queues_behind_it(self):
+        # Run 93 (intended behaviour change — was a refusal): a repeat
+        # manual run of a firing job is admitted and queues behind
+        # it; the serial worker fires it when the first finishes, in
+        # admission order, never twice at once.
         with tempfile.TemporaryDirectory() as tmp:
             store = self._store(tmp)
             res = self._due_daily(store)
@@ -154,8 +159,8 @@ class TestEnqueuePreflight(unittest.TestCase):
             first = sched.enqueue_job_run(res["id"])
             self.assertTrue(first.get("enqueued"))
             # Wait until the worker has claimed the job — only then is
-            # the second enqueue's refusal about the in-flight run,
-            # not about the queue.
+            # the second enqueue about the in-flight run, not about
+            # the queue.
             self.assertTrue(
                 _wait_for(
                     lambda: (sched.get_manual_run(first["runId"]) or {}).get("status")
@@ -163,17 +168,23 @@ class TestEnqueuePreflight(unittest.TestCase):
                 )
             )
             second = sched.enqueue_job_run(res["id"])
+            self.assertTrue(second.get("enqueued"))
+            self.assertNotEqual(second["runId"], first["runId"])
+            self.assertEqual(len(sched._manual_runs), 2)
             self.assertEqual(
-                second,
-                {"ok": True, "ran": False, "reason": "already-running", "jobId": res["id"]},
+                (sched.get_manual_run(second["runId"]) or {}).get("status"), "queued"
             )
-            self.assertEqual(len(sched._manual_runs), 1)
             release.set()
             got = sched.wait_for_manual_run(first["runId"], timeout_sec=5.0)
             self.assertEqual(got, {"ok": True, "ran": True, "jobId": res["id"]})
-            self.assertEqual(len(fired), 1)
+            got2 = sched.wait_for_manual_run(second["runId"], timeout_sec=5.0)
+            self.assertEqual(got2, {"ok": True, "ran": True, "jobId": res["id"]})
+            self.assertEqual(len(fired), 2)
 
-    def test_poll_fire_blocks_enqueue(self):
+    def test_enqueue_during_poll_fire_queues_behind_it(self):
+        # Run 93 (intended behaviour change — was a refusal): a manual
+        # run enqueued while the poll is firing the same job waits in
+        # the queue and fires after the poll fire releases the slot.
         with tempfile.TemporaryDirectory() as tmp:
             store = self._store(tmp)
             res = self._due_daily(store)
@@ -186,14 +197,19 @@ class TestEnqueuePreflight(unittest.TestCase):
 
             sched = self._sched(store, trigger)
             sched.start()
-            # The poll claims the job first; the enqueue must refuse.
+            # The poll claims the job first; the enqueue must queue
+            # behind it instead of refusing.
             self.assertTrue(_wait_for(lambda: len(fired) == 1))
             got = sched.enqueue_job_run(res["id"])
-            self.assertEqual(got.get("reason"), "already-running")
-            self.assertEqual(len(sched._manual_runs), 0)
+            self.assertTrue(got.get("enqueued"))
+            self.assertEqual(len(sched._manual_runs), 1)
+            self.assertEqual(
+                (sched.get_manual_run(got["runId"]) or {}).get("status"), "queued"
+            )
             release.set()
-            self.assertTrue(_wait_for(lambda: len(fired) == 1, timeout=2.0))
-            self.assertEqual(len(fired), 1)
+            result = sched.wait_for_manual_run(got["runId"], timeout_sec=5.0)
+            self.assertEqual(result, {"ok": True, "ran": True, "jobId": res["id"]})
+            self.assertEqual(len(fired), 2)
 
     # --- the queued fire itself ---------------------------------------
 
@@ -402,9 +418,9 @@ class TestEnqueuePreflight(unittest.TestCase):
             res = self._due_daily(store)
             sched = self._sched(store, lambda j: None)
             run_ids = []
-            # Sequential enqueue-wait: a second enqueue of the same job
-            # while the first is still running is refused (preflight),
-            # so the cap is filled one settled run at a time.
+            # Sequential enqueue-wait: each run settles before the
+            # next is admitted, so the cap is filled one finished run
+            # at a time (a burst would queue instead — Run 93).
             for _ in range(MAX_MANUAL_RUN_RECORDS + 5):
                 got = sched.enqueue_job_run(res["id"])
                 self.assertTrue(got.get("enqueued"))

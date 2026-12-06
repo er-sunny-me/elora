@@ -152,8 +152,10 @@ export const api = {
   // admits the run and returns { enqueued, runId } at once — the
   // fire happens on the scheduler's worker thread, so a long macro
   // no longer blocks this request. A refused run (disabled,
-  // already-running) is still a 200 with ran:false; only a missing
-  // job is a 404, which requestJson throws as an Error.
+  // queue-full) is still a 200 with ran:false; only a missing
+  // job is a 404, which requestJson throws as an Error. Run 93: a
+  // repeat run of a job that is already firing is admitted and
+  // queues behind it instead of being refused.
   runCronJob: (id: number) =>
     requestJson<{ ok: boolean; enqueued?: boolean; runId?: string; ran?: boolean; reason?: string; jobId?: number }>(`/api/cron/${id}/run`, {
       method: "POST",

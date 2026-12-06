@@ -229,7 +229,13 @@ export function MemoryCronPanel({
         onToast("info", `Ran now: ${title}`);
       } else if (result.reason === "disabled") {
         onToast("warn", `"${title}" is paused — enable it to run it now.`);
+      } else if (result.reason === "queue-full") {
+        // Run 93: the job already has 3 manual runs waiting behind
+        // the one that is firing — try again when one finishes.
+        onToast("warn", `"${title}" already has 3 runs waiting — try again when one finishes.`);
       } else if (result.reason === "already-running") {
+        // Only a poll fire racing the worker can still return this
+        // as a run outcome (Run 93 admission never refuses it).
         onToast("warn", `"${title}" is already running.`);
       } else {
         onToast("warn", `"${title}" did not run (${result.reason || "unknown reason"}).`);
@@ -238,7 +244,7 @@ export function MemoryCronPanel({
     try {
       const res = await api.runCronJob(id);
       if (!res.enqueued || !res.runId) {
-        // Refused at admission (disabled / already-running) — the
+        // Refused at admission (disabled / queue-full) — the
         // old Run 89 result shape, no run to follow.
         await onRefresh(memInput);
         toastRunResult(res);
