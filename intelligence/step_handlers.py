@@ -2633,31 +2633,34 @@ def _pointer_sides(text: str, a: str, b: str) -> "tuple[set, set]":
     (lowercased) fact: a subject pointer names its side ("The former is
     faster."), an object pointer names the side compared against
     ("faster than the latter"). Ordinals are only consulted inside a
-    comparison (Run 38). Shared by ``_fact_side_detail`` (level 2) and
-    ``_object_pointer_side`` (the semantic pass's exclusion, Run 40) so
-    the two can never disagree about what a pointer says."""
+    comparison (Run 38). Every occurrence of a pointer word is
+    consulted (Run 69): a word repeated in a later clause — first as
+    the object of a parenthetical ("in contrast to the former"), then
+    as a subject ("and the former wins") — contributes both roles, so
+    the fact lands shared-"both" instead of on the first verb's side;
+    a first occurrence that is no pointer at all ("The former CEO ...")
+    no longer hides a later real subject. Shared by
+    ``_fact_side_detail`` (level 2) and ``_object_pointer_side`` (the
+    semantic pass's exclusion, Run 40) so the two can never disagree
+    about what a pointer says."""
     context = _has_comparative_context(text)
     subject_sides: set = set()
     object_sides: set = set()
     for pattern, side in _COMPARE_PRONOUNS:
-        m = re.search(pattern, text)
-        if not m:
-            continue
-        role = _pointer_role(text, m, context)
-        if role == "subject":
-            subject_sides.add(side)
-        elif role == "object":
-            object_sides.add(side)
-    if context:
-        for pattern, side in _COMPARE_ORDINALS:
-            m = re.search(pattern, text)
-            if not m:
-                continue
-            role = _pointer_role(text, m, True)
+        for m in re.finditer(pattern, text):
+            role = _pointer_role(text, m, context)
             if role == "subject":
                 subject_sides.add(side)
             elif role == "object":
                 object_sides.add(side)
+    if context:
+        for pattern, side in _COMPARE_ORDINALS:
+            for m in re.finditer(pattern, text):
+                role = _pointer_role(text, m, True)
+                if role == "subject":
+                    subject_sides.add(side)
+                elif role == "object":
+                    object_sides.add(side)
     return subject_sides, object_sides
 
 

@@ -107,6 +107,7 @@ from intelligence.step_handlers import (
     _is_plural_role_noun,
     _is_unknown_pointer_adverb,
     _object_pointer_side,
+    _pointer_sides,
     _pointer_use_kind,
     _prior_results,
     _profile_tokens,
@@ -3630,17 +3631,23 @@ class TestCompareHandlers(unittest.TestCase):
             ),
             "a",
         )
-        # A repeat pointer's second clause is invisible by design
-        # (only the first occurrence is evaluated) — the "both" it
-        # used to give was the shape rule reading the second
-        # occurrence's words as the first pointer's object:
+        # A repeat pointer's second clause is now read, not invisible
+        # (Run 69): the first occurrence used to be the only one
+        # evaluated, so "the latter" here read only as the object of
+        # "beats" and the fact landed on A. Every occurrence is now
+        # consulted, so the second clause's subject counts too — two
+        # claims about two sides is shared-"both", the Run 53 way.
+        # The participial twin ("with the latter winning the race")
+        # is the same shape: "winning" stems to "win", so the latter
+        # is a subject there too. "the other" stays unresolvable, so
+        # those pins above are untouched.
         self.assertEqual(
             _fact_side(
                 "The former beats the latter, and the latter wins.",
                 "Gemini 4",
                 "Claude Opus",
             ),
-            "a",
+            "shared",
         )
         self.assertEqual(
             _fact_side(
@@ -3648,7 +3655,7 @@ class TestCompareHandlers(unittest.TestCase):
                 "Gemini 4",
                 "Claude Opus",
             ),
-            "a",
+            "shared",
         )
         self.assertEqual(
             _fact_side(
@@ -3656,7 +3663,7 @@ class TestCompareHandlers(unittest.TestCase):
                 "Gemini 4",
                 "Claude Opus",
             ),
-            "a",
+            "shared",
         )
         # The compound subject still reads shared-"both": the leader
         # there joins two subjects, it does not pretend to be a verb.
@@ -9898,23 +9905,21 @@ class TestCompareHandlers(unittest.TestCase):
                 ("shared", "both"),
                 fact,
             )
-        # The repeated-pointer edge, pinned: the same pointer word
-        # twice, first as the parenthetical object and then as a
-        # subject ("... in contrast to the former, comes the prize,
-        # and the former wins.") — ``_pointer_sides`` only consults
-        # the first match per pointer word, so the later subject is
-        # invisible and the fact lands on B. The single-clause twin
-        # already did this before this run (probe-measured,
-        # /tmp/probe_run67d_repeat.py, stash-verified), so this run
-        # changes nothing about the aggregation — consulting every
-        # match is a separate run's job.
+        # The repeated-pointer edge, fixed in Run 69: the same
+        # pointer word twice, first as the parenthetical object and
+        # then as a subject ("... in contrast to the former, comes
+        # the prize, and the former wins.") — ``_pointer_sides``
+        # now consults every occurrence, so the later subject is
+        # seen and the fact lands shared-"both", the way the
+        # two-subject facts above already did. Before Run 69 both
+        # landed on B (probe-measured, /tmp/probe_run69_repeat.py).
         self.assertEqual(
             _fact_side_detail(
                 "And with the latter outshines, in contrast to the former, comes the prize, and the former wins.",
                 "Gemini 4",
                 "Claude Opus",
             ),
-            ("b", "pronoun"),
+            ("shared", "both"),
         )
         self.assertEqual(
             _fact_side_detail(
@@ -9922,7 +9927,7 @@ class TestCompareHandlers(unittest.TestCase):
                 "Gemini 4",
                 "Claude Opus",
             ),
-            ("b", "pronoun"),
+            ("shared", "both"),
         )
         # Old-guard pins: a noun in the first verb slot, the Run 52
         # parenthetical, and a genuine mid-clause object.
@@ -10434,6 +10439,267 @@ class TestCompareHandlers(unittest.TestCase):
             [
                 "And with the second employees, wins the prize.",
                 "And with the first steps, comes victory.",
+                "It does something.",
+            ],
+        )
+
+    def test_fact_side_repeated_pointer(self):
+        # Run 69: ``_pointer_sides`` consults every occurrence of a
+        # pointer word, not just the first. A word repeated in a
+        # later clause — first as an object, then as a subject —
+        # now contributes both roles, so the fact lands
+        # shared-"both" instead of on the first verb's side. The
+        # single-clause twins do the same; the mirrored directions
+        # do too; and a plain "than" object followed by a subject
+        # clause is no different from the fronted-"with" shape.
+        for fact in (
+            "And with the latter outshines, in contrast to the former, comes the prize, and the former wins.",
+            "And with the second outshines, in contrast to the first, comes the prize, and the first wins.",
+            "And with the latter comes the prize, in contrast to the former, and the former wins.",
+            "And with the second comes the prize, in contrast to the first, and the first wins.",
+            "And with the former outshines, in contrast to the latter, comes the prize, and the latter wins.",
+            "And with the first outshines, in contrast to the second, comes the prize, and the second wins.",
+            "And with the former comes the prize, in contrast to the latter, and the latter wins.",
+            "The former is faster than the latter, and the latter wins.",
+            "The latter is faster than the former, and the former wins.",
+            "The former is faster than the latter, and the latter is cheaper.",
+            "The former is faster than the latter, and the latter wins, and the latter is cheaper.",
+            "The first wins, and the second is faster than the first, and the first is cheaper.",
+        ):
+            self.assertEqual(
+                _fact_side_detail(fact, "Gemini 4", "Claude Opus"),
+                ("shared", "both"),
+                fact,
+            )
+        # A first occurrence that is no pointer at all no longer
+        # hides a later real subject: "The former CEO ..." is a
+        # role, "and the former wins." is a subject — the fact is
+        # about the former. Same for a sequence step, where the
+        # later "wins" is the marker that lets the ordinal count
+        # (Run 38); "runs" is no marker, so that twin stays shared
+        # by design, pinned.
+        self.assertEqual(
+            _fact_side_detail(
+                "The former CEO praised the tool, and the former wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            ("a", "pronoun"),
+        )
+        self.assertEqual(
+            _fact_side_detail(
+                "The first step is to install it, and the first wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            ("a", "pronoun"),
+        )
+        self.assertEqual(
+            _fact_side_detail(
+                "The first step is to install it, and the first runs.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            ("shared", "unattributed"),
+        )
+        # Object-then-subject without a fronted "with": the object
+        # pointer alone attributes nothing, the subject does.
+        self.assertEqual(
+            _fact_side_detail(
+                "It is cheap, unlike the latter, and the former wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            ("a", "pronoun"),
+        )
+        self.assertEqual(
+            _fact_side_detail(
+                "It is cheap, unlike the former, and the latter wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            ("b", "pronoun"),
+        )
+        # A later occurrence that is a noun-follower subject, and
+        # an object pointer that gives way to a real subject about
+        # the same side (the exclusion is for object-only facts).
+        self.assertEqual(
+            _fact_side_detail(
+                "It is cheap, unlike the latter, and the latter model wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            ("b", "pronoun"),
+        )
+        self.assertEqual(
+            _fact_side_detail(
+                "It is cheap, unlike the latter. The latter is expensive.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            ("b", "pronoun"),
+        )
+        # Same-role repeats and subject-plus-object of one side are
+        # unchanged — the sets collapse them, so no new "both".
+        self.assertEqual(
+            _fact_side_detail(
+                "The former wins, and the former is faster.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            ("a", "pronoun"),
+        )
+        self.assertEqual(
+            _fact_side_detail(
+                "The latter wins, and the latter is faster.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            ("b", "pronoun"),
+        )
+        self.assertEqual(
+            _fact_side_detail(
+                "The former wins the prize, unlike the former.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            ("a", "pronoun"),
+        )
+        # A later occurrence that is a role again, or a possessive,
+        # contributes nothing — the verdict stays with the real
+        # subject.
+        self.assertEqual(
+            _fact_side_detail(
+                "The former wins, and the former CEO resigned.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            ("a", "pronoun"),
+        )
+        self.assertEqual(
+            _fact_side_detail(
+                "The latter wins, and the former, the latter's rival, loses.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            ("b", "pronoun"),
+        )
+        # Two object pointers of different sides plus one subject:
+        # the subject's side, as before.
+        self.assertEqual(
+            _fact_side_detail(
+                "It is cheap, unlike the latter, unlike the former, and the former wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            ("a", "pronoun"),
+        )
+        # Object-only repeats are still unattributed at level 2.
+        self.assertEqual(
+            _fact_side_detail(
+                "It is cheap, unlike the latter, and unlike the former.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            ("shared", "unattributed"),
+        )
+
+    def test_pointer_sides_every_occurrence(self):
+        # Run 69, direct: the helper itself consults every match.
+        a, b = "Gemini 4", "Claude Opus"
+        self.assertEqual(
+            _pointer_sides(
+                "and with the latter outshines, in contrast to the former, comes the prize, and the former wins.",
+                a,
+                b,
+            ),
+            ({"a", "b"}, {"a"}),
+        )
+        # A role first, a subject second: only the subject counts.
+        self.assertEqual(
+            _pointer_sides(
+                "the former ceo praised the tool, and the former wins.",
+                a,
+                b,
+            ),
+            ({"a"}, set()),
+        )
+        # Same pointer as subject and object: both sets carry it.
+        self.assertEqual(
+            _pointer_sides("the former wins the prize, unlike the former.", a, b),
+            ({"a"}, {"a"}),
+        )
+        # Object-only repeats: both sides in the object set.
+        self.assertEqual(
+            _pointer_sides(
+                "it is cheap, unlike the latter, and unlike the former.",
+                a,
+                b,
+            ),
+            (set(), {"a", "b"}),
+        )
+        # No pointer at all: both empty, as before.
+        self.assertEqual(
+            _pointer_sides("it is fast and cheap.", a, b), (set(), set())
+        )
+
+    def test_object_pointer_side_repeated_pointer(self):
+        # Run 69: the exclusion follows the same every-occurrence
+        # reading — an object pointer that a later real subject
+        # about the same side accompanies is no exclusion (level 2
+        # already attributes the fact), while a lone object pointer
+        # still excludes exactly as before.
+        a, b = "Gemini 4", "Claude Opus"
+        self.assertEqual(
+            _object_pointer_side("It is cheap, unlike the latter.", a, b), "b"
+        )
+        self.assertEqual(
+            _object_pointer_side(
+                "It is cheap, unlike the latter. The latter is expensive.", a, b
+            ),
+            "",
+        )
+        self.assertEqual(
+            _object_pointer_side(
+                "It is cheap, unlike the latter, and the former wins.", a, b
+            ),
+            "",
+        )
+        self.assertEqual(
+            _object_pointer_side(
+                "It is cheap, unlike the latter, and unlike the former.", a, b
+            ),
+            "",
+        )
+
+    def test_compare_items_repeated_pointer_facts(self):
+        # Run 69, end to end: a repeated-pointer fact lands in
+        # sharedFacts through level 2, no embedder needed. Before
+        # Run 69 both repeated-pointer facts landed on one side
+        # (probe-measured).
+        facts = {
+            "facts": [
+                {"fact": "Gemini 4 is fast and cheap.", "source": "Gemini 4 speed"},
+                {"fact": "Claude Opus writes careful code.", "source": "Claude Opus coding"},
+                {"fact": "And with the latter outshines, in contrast to the former, comes the prize, and the former wins.", "source": "AI news roundup"},
+                {"fact": "The former is faster than the latter, and the latter wins.", "source": "AI news roundup"},
+                {"fact": "It does something.", "source": "AI news roundup"},
+            ],
+            "factCount": 5,
+        }
+        out = self.registry.default_handler(
+            "compare_items",
+            _threaded_input(
+                "Compare Gemini 4 with Claude Opus — sort the gathered facts by side",
+                {"extract_facts": facts},
+            ),
+        )
+        self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (1, 1, 3))
+        self.assertEqual(
+            [f["fact"] for f in out["sharedFacts"]],
+            [
+                "And with the latter outshines, in contrast to the former, comes the prize, and the former wins.",
+                "The former is faster than the latter, and the latter wins.",
                 "It does something.",
             ],
         )
