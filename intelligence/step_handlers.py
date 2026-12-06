@@ -339,6 +339,9 @@ _POINTER_WORDS = frozenset({"former", "latter", "first", "second"})
 # ``_is_unknown_pointer_adverb``): the suffix alone is not enough —
 # the word must not be a known "-ly" noun/name/adjective
 # (``_LY_NON_ADVERBS``) and must not be a known verb or noun.
+# Run 44 adds the non-"-ly" adverbs the list did not know (see below):
+# the "-ly" fallback never fired on them, so "The latter outright
+# outshines the other." failed closed at level 2.
 _POINTER_ADVERBS = frozenset({
     # degree / intensifiers
     "clearly", "obviously", "really", "simply", "definitely",
@@ -360,6 +363,31 @@ _POINTER_ADVERBS = frozenset({
     "previously", "recently", "currently", "somehow", "somewhat",
     "partly", "largely", "mostly", "mainly", "primarily",
     "increasingly", "also", "too",
+    # non-"-ly" adverbs the list did not know (Run 44): degree
+    # ("rather", "pretty"), time / frequency ("ever", "yet",
+    # "already", "once", "twice", "again"), replacement ("instead"),
+    # comparative ("better", "best"), modal ("maybe", "perhaps",
+    # "sure", "doubtless") and conjunctive ("thus", "hence",
+    # "however", "meanwhile") — plus the "-right" intensifiers
+    # ("outright", "downright"). Verified disjoint from the
+    # verb/noun/preceder/pointer-word lists, words and stems
+    # (probe, /tmp/probe_run44_adverbs.py), so the skip still never
+    # steals a word the verb/noun checks would have read. "rather",
+    # "instead", "better" and "best" are also comparative markers —
+    # the marker gate reads the raw text, so the skip does not
+    # interfere with it. Deliberately NOT here: "well" (a noun —
+    # "The latter well runs dry."), "so" ("so-called" would read
+    # "called" as the verb — "The former so-called CEO praised the
+    # tool."), "fast"/"hard"/"clean"/"straight"/"direct" (adjectives
+    # before a listed noun — "The former fast service wins."),
+    # "back" ("The former back end runs faster."), "way" (a noun),
+    # "forthright"/"upright"/"real" (adjectives, near-never adverbs
+    # in this slot), "worse"/"more" (unnatural before a verb; "more"
+    # is a marker, not an adverb here). All pinned shared by test.
+    "outright", "downright", "rather", "pretty", "ever", "yet",
+    "already", "once", "twice", "again", "instead", "better", "best",
+    "maybe", "perhaps", "sure", "thus", "hence", "however",
+    "meanwhile", "doubtless",
 })
 _MAX_POINTER_ADVERBS = 2
 
@@ -559,6 +587,19 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
     and never on a "-ly" noun ("family", "daily", "Kelly"), which the
     exclusion set keeps as the follower; a known "-ly" verb ("rely")
     is never skipped either, so the verb check still reads it.
+
+    Run 44: the list now also holds the non-"-ly" adverbs it did not
+    know ("outright", "rather", "already", ...), so those no longer
+    fail closed. "rather"/"instead" also let a contrast between the
+    pointer and its verb be read through: "The former rather than the
+    latter wins." now reads the former's follower as "wins" (the "than
+    the latter" clause is skipped the way a parenthetical is), where
+    before it read nothing and the latter misread "wins" as its own
+    subject, landing the fact on the wrong side (B). Both pointers now
+    fire, so the fact is shared by design (both pronouns in one fact);
+    recovering the true subject (A) would need the kind check to look
+    backward for a preceder before the verb check, which is a
+    separate run's change.
 
     A parenthetical contrast is skipped: in "The latter, unlike the
     former, is faster." the word after "the latter" is "unlike", but the
