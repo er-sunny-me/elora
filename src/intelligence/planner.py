@@ -51,7 +51,7 @@ _DEFAULT_ESCALATE_BELOW = 0.55
 class TaskPlanner:
     """Runs ordered multi-step plans with per-step re-planning on failure."""
 
-    def __init__(self, orchestrator=None, uncertainty=None, decomposer=None):
+    def __init__(self, orchestrator=None, uncertainty=None, decomposer=None, skills=None):
         # Imported lazily so unit tests can inject a stub orchestrator.
         if orchestrator is None:
             from src.intelligence.orchestrator import IntelligenceModelOrchestrator
@@ -63,8 +63,11 @@ class TaskPlanner:
         # planner reports confidences but records no outcomes.
         self.uncertainty = uncertainty
         # Goal -> steps decomposition (Run 25). A caller may inject its own;
-        # by default it shares this planner's orchestrator.
-        self.decomposer = decomposer if decomposer is not None else GoalDecomposer(orchestrator)
+        # by default it shares this planner's orchestrator. A skill registry
+        # (Run 70) is passed through so a matched skill is recorded on the
+        # plan report and steers the LLM decomposition path.
+        self.skills = skills
+        self.decomposer = decomposer if decomposer is not None else GoalDecomposer(orchestrator, skills=skills)
         self.stats: Dict[str, int] = {
             "plans": 0,
             "completed": 0,
@@ -375,6 +378,10 @@ class TaskPlanner:
                     "source": decomposition.get("source"),
                     "confidence": decomposition.get("confidence"),
                 },
+                # Run 70: the matched skill rides alongside the
+                # decomposition, not inside it — the decomposition dict's
+                # shape is pinned by tests.
+                "skill": decomposition.get("skill"),
             }
 
         handlers = handlers or {}
@@ -400,6 +407,9 @@ class TaskPlanner:
             "source": decomposition.get("source"),
             "confidence": decomposition.get("confidence"),
         }
+        # Run 70: the matched skill rides alongside the decomposition, not
+        # inside it — the decomposition dict's shape is pinned by tests.
+        report["skill"] = decomposition.get("skill")
         return report
 
     @staticmethod

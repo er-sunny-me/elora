@@ -200,18 +200,23 @@ _DECOMPOSE_PROMPT = (
 class GoalDecomposer:
     """Turns a goal string into ordered step descriptors for TaskPlanner."""
 
-    def __init__(self, orchestrator=None):
+    def __init__(self, orchestrator=None, skills=None):
         # Imported lazily so unit tests can inject a stub orchestrator.
         if orchestrator is None:
             from src.intelligence.orchestrator import IntelligenceModelOrchestrator
 
             orchestrator = IntelligenceModelOrchestrator()
         self.orchestrator = orchestrator
+        # Optional skill registry (Run 70 — OpenClaw/OpenHands skills): a
+        # matched skill is recorded on every decomposition, and its body
+        # steers the LLM path. None = no skills (old callers unchanged).
+        self.skills = skills
         self.stats: Dict[str, int] = {
             "decompositions": 0,
             "template": 0,
             "llm": 0,
             "failed": 0,
+            "skillMatched": 0,
         }
 
     def get_stats(self) -> Dict[str, int]:
@@ -277,14 +282,28 @@ class GoalDecomposer:
             steps.append(_step(name, inp[:400], capability, required))
         return steps
 
-    def _decompose_with_llm(self, goal: str) -> Dict[str, Any]:
+    def _decompose_with_llm(self, goal: str, skill: Any = None) -> Dict[str, Any]:
         """Ask the orchestrator for steps. The local fn is only a fallback
         value for when no provider answers: it carries no steps, so the
-        caller can tell LLM-unavailable apart from an LLM reply."""
+        caller can tell LLM-unavailable apart from an LLM reply.
+
+        ``skill`` is a matched (Skill, score) pair (Run 70): the skill's
+        body is included in the prompt, so the model decomposes the goal
+        following the skill's workflow — the moment OpenClaw loads a
+        skill's SKILL.md into the agent's context. The body is capped so
+        a long skill cannot bloat the prompt.
+        """
+        prompt = _DECOMPOSE_PROMPT.format(goal=goal)
+        if skill is not None:
+            body = skill[0].read_body()[:4000]
+            prompt += (
+                "\n\nFollow this skill's workflow when decomposing the goal "
+                f"(skill: {skill[0].name}):\n{body}"
+            )
         try:
             sub = self.orchestrator.run_subtask(
                 _DEFAULT_CAPABILITY,
-                _DECOMPOSE_PROMPT.format(goal=goal),
+                prompt,
                 lambda text: {"confidence": 0.2, "steps": []},
                 use_llm=True,
                 retries=0,
@@ -326,7 +345,14 @@ class GoalDecomposer:
 
     def decompose(self, goal: Any) -> Dict[str, Any]:
         """Decompose a goal into step descriptors. Never raises for a bad
-        goal — that is an ``ok: False`` result, not an exception."""
+        goal — that is an ``ok: False`` result, not an exception.
+
+        A matched skill (Run 70) is recorded on the result as ``"skill"``
+        (``{"name", "description", "score"}``) or None. On the template
+        path the skill is recorded only — the template is a fixed, reviewed
+        step sequence and a skill must not rewrite it. On the LLM path the
+        skill's body also steers the decomposition prompt.
+        """
         self.stats["decompositions"] += 1
         if not isinstance(goal, str) or not goal.strip():
             self.stats["failed"] += 1
@@ -336,9 +362,11 @@ class GoalDecomposer:
                 "steps": [],
                 "source": None,
                 "confidence": None,
+                "skill": None,
                 "error": "goal must be a non-empty string",
             }
         clean = goal.strip()
+        skill_hit = self._match_skill(clean)
         steps = self._match_template(clean)
         if steps is not None:
             self.stats["template"] += 1
@@ -348,9 +376,10 @@ class GoalDecomposer:
                 "steps": steps,
                 "source": "template",
                 "confidence": _TEMPLATE_CONFIDENCE,
+                "skill": self._skill_summary(skill_hit),
                 "error": None,
             }
-        out = self._decompose_with_llm(clean)
+        out = self._decompose_with_llm(clean, skill=skill_hit)
         if out.get("ok"):
             self.stats["llm"] += 1
         else:
@@ -360,4 +389,32 @@ class GoalDecomposer:
             out.setdefault("steps", [])
             out.setdefault("source", None)
             out.setdefault("confidence", None)
+        out["skill"] = self._skill_summary(skill_hit)
         return out
+
+    # ---- skills (Run 70) ----
+
+    def _match_skill(self, goal: str) -> Optional[Any]:
+        """The registry's best skill for this goal, or None.
+
+        A registry that raises never breaks a decomposition — skills are
+        guidance, not a gate — so the failure is logged and the goal
+        proceeds without one.
+        """
+        if self.skills is None:
+            return None
+        try:
+            hit = self.skills.best_match(goal)
+        except Exception as e:
+            logger.warning("decomposer: skill match failed: %s", e)
+            return None
+        if hit is not None:
+            self.stats["skillMatched"] += 1
+        return hit
+
+    @staticmethod
+    def _skill_summary(skill_hit: Optional[Any]) -> Optional[Dict[str, Any]]:
+        if skill_hit is None:
+            return None
+        skill, score = skill_hit
+        return skill.match_summary(score)

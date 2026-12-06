@@ -3,6 +3,7 @@ from collections import deque
 import hashlib
 import json
 import logging
+import os
 import queue
 import sqlite3
 import threading
@@ -18,6 +19,7 @@ from src.intelligence.orchestrator import IntelligenceModelOrchestrator
 from src.intelligence.planner import TaskPlanner
 from src.intelligence.projects_sessions import ProjectSessionTracker
 from src.intelligence.reasoning_uncertainty import ReasoningUncertaintyEngine
+from src.intelligence.skills import SkillRegistry, _default_skill_dirs
 from src.intelligence.step_handlers import StepHandlerRegistry
 from src.intelligence.recommendations import RecommendationAutonomyEngine
 from src.intelligence.schema import AUTONOMY_LEVELS, now_utc_ms, sanitize_intelligence_text
@@ -45,7 +47,15 @@ class UserIntelligenceEngine:
         self.goals = GoalIntelligence(store, user_id=user_id)
         self.uncertainty = ReasoningUncertaintyEngine(store, user_id=user_id)
         self.orchestrator = IntelligenceModelOrchestrator(settings_getter=settings_getter)
-        self.planner = TaskPlanner(self.orchestrator, uncertainty=self.uncertainty)
+        # Agent skills (Run 70 — OpenClaw/OpenHands SKILL.md system):
+        # the workspace's skills/ first (highest precedence, OpenClaw's
+        # table), the shipped skills/ second. A missing directory is not
+        # an error — the registry records it and moves on.
+        skill_dirs = _default_skill_dirs()
+        if workspace_root:
+            skill_dirs = [os.path.join(workspace_root, "skills")] + skill_dirs
+        self.skills = SkillRegistry(dirs=skill_dirs)
+        self.planner = TaskPlanner(self.orchestrator, uncertainty=self.uncertainty, skills=self.skills)
         # Production step handlers (Run 26): the executors `plan_goal`
         # binds when the caller supplies no handlers of its own. File
         # writes stay inside `workspace_root`; organising stays a dry run
@@ -481,6 +491,19 @@ class UserIntelligenceEngine:
         """Decompose a goal string into step descriptors (template library,
         LLM fallback). See intelligence/goal_decomposer.py."""
         return self.planner.decomposer.decompose(goal)
+
+    def list_skills(self) -> Dict[str, Any]:
+        """The installed skill catalog (Run 70): summaries, discovery
+        errors, and stats — the dashboard's view of what the agent knows
+        how to do."""
+        self.skills.discover()
+        return {
+            "ok": True,
+            "skills": self.skills.list(),
+            "errors": dict(self.skills.errors),
+            "collisions": [list(c) for c in self.skills.collisions],
+            "stats": self.skills.get_stats(),
+        }
 
     def plan_goal(
         self,
