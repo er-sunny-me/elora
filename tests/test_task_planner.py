@@ -7,6 +7,7 @@ orchestrator runs local-only subtasks, so no network or API key is needed.
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -415,6 +416,34 @@ class TestPlannerProgress(unittest.TestCase):
             self.assertGreaterEqual(event["latencyMs"], 0.0)
             self.assertEqual(event["latencyMs"], step["latencyMs"])
 
+    def test_step_started_carries_started_at_ms(self):
+        # Run 33: each step_started carries the wall-clock start of that
+        # attempt, so the panel can show the running step's live elapsed
+        # time. Finishes carry latencyMs instead — no start stamp there.
+        before = int(time.time() * 1000)
+        out = self.planner.run_plan(
+            "elapsed check",
+            [
+                _step("first", _local("a", confidence=0.9)),
+                _step("second", _local("b", confidence=0.7)),
+            ],
+            on_step_progress=self.cb,
+        )
+        after = int(time.time() * 1000)
+        self.assertTrue(out["ok"], out)
+        starts = [e for e in self.events if e["event"] == "step_started"]
+        self.assertEqual(len(starts), 2)
+        for event in starts:
+            stamp = event.get("startedAtMs")
+            self.assertIsInstance(stamp, int)
+            self.assertGreaterEqual(stamp, before)
+            self.assertLessEqual(stamp, after)
+        # Attempts start in order — the second step cannot have started
+        # before the first.
+        self.assertLessEqual(starts[0]["startedAtMs"], starts[1]["startedAtMs"])
+        finished = [e for e in self.events if e["event"] == "step_finished"]
+        self.assertTrue(all("startedAtMs" not in e for e in finished))
+
     def test_abort_marks_unrun_steps_not_run(self):
         out = self.planner.run_plan(
             "abort check",
@@ -470,6 +499,14 @@ class TestPlannerProgress(unittest.TestCase):
         finished = self.events[-1]
         self.assertEqual(finished["usedAlternative"], "steady")
         self.assertEqual(finished["confidence"], 0.8)
+        # Run 33: a substitute attempt re-starts the clock — both starts
+        # carry a stamp, and the alternative's is not older than the
+        # primary attempt's.
+        starts = [e for e in self.events if e["event"] == "step_started"]
+        self.assertEqual(len(starts), 2)
+        for event in starts:
+            self.assertIsInstance(event.get("startedAtMs"), int)
+        self.assertLessEqual(starts[0]["startedAtMs"], starts[1]["startedAtMs"])
 
     def test_optional_skip_event(self):
         out = self.planner.run_plan(

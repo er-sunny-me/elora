@@ -273,6 +273,11 @@ export interface GoalPlanProgressStep {
   // stores; null while the step is pending/running, 0 for a step that
   // never ran.
   latencyMs?: number | null;
+  // Run 33: wall-clock start (epoch ms) of the currently running
+  // attempt — the panel ticks the live elapsed time from it; null while
+  // the step is pending, and cleared once it finishes (latencyMs then
+  // carries the time).
+  startedAtMs?: number | null;
   usedAlternative?: string;
 }
 

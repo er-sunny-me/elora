@@ -462,9 +462,12 @@ class TaskPlanner:
         the step's ``latencyMs`` (Run 32 — the same number the finished
         report stores; ``0.0`` for a step that never ran), so the live
         panel can show per-step time without waiting for the plan to
-        finish. The report itself is unchanged — progress is a live view,
-        not a second result. A callback that raises is logged and ignored;
-        it can never break the plan.
+        finish. Each ``step_started`` carries ``startedAtMs`` (Run 33 —
+        wall-clock epoch ms when the attempt began), so the panel can
+        show the running step's live elapsed time; an alternative attempt
+        re-starts the clock. The report itself is unchanged — progress is
+        a live view, not a second result. A callback that raises is logged
+        and ignored; it can never break the plan.
         """
         steps = self._validate_plan(goal, steps)
         t0 = time.perf_counter()
@@ -485,7 +488,16 @@ class TaskPlanner:
             name = spec["name"]
             self.stats["stepsRun"] += 1
             self._emit_progress(
-                on_step_progress, {"event": "step_started", "step": name, "index": i, "total": len(steps)}
+                on_step_progress,
+                {
+                    "event": "step_started",
+                    "step": name,
+                    "index": i,
+                    "total": len(steps),
+                    # Run 33: wall-clock start, so the panel can show the
+                    # running step's live elapsed time.
+                    "startedAtMs": int(time.time() * 1000),
+                },
             )
             record = self._attempt_step(spec, context, name, replans)
 
@@ -508,6 +520,9 @@ class TaskPlanner:
                         "index": i,
                         "total": len(steps),
                         "alternative": alt["name"],
+                        # Run 33: a substitute attempt re-starts the
+                        # clock — the elapsed time is for this attempt.
+                        "startedAtMs": int(time.time() * 1000),
                     },
                 )
                 alt_record = self._attempt_step(alt, context, name, replans)

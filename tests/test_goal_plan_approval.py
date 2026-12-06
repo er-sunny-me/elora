@@ -647,6 +647,10 @@ class TestGoalPlanLiveProgress(_GoalPlanBackendHarness):
             self.assertIsInstance(step.get("latencyMs"), float)
             self.assertGreaterEqual(step["latencyMs"], 0.0)
             self.assertEqual(step["latencyMs"], report_step["latencyMs"])
+        # Run 33: a finished step's start stamp is cleared — its time is
+        # now `latencyMs`; a stale start must never linger on a finished
+        # step (e.g. after a re-list).
+        self.assertTrue(all(s.get("startedAtMs") is None for s in progress["steps"]))
         # The list carries the same progress — and still no full report.
         listed = self.backend.list_goal_plans()["plans"]
         self.assertEqual(len(listed), 1)
@@ -668,6 +672,7 @@ class TestGoalPlanLiveProgress(_GoalPlanBackendHarness):
             return orig_search(topic)
 
         self.engine.step_handlers.search_fn = slow_search
+        before_ms = int(time.time() * 1000)
         started = self.backend.start_goal_plan("research quantum computing")
         self.assertTrue(started["ok"], started)
         plan_id = started["planId"]
@@ -692,6 +697,24 @@ class TestGoalPlanLiveProgress(_GoalPlanBackendHarness):
         # Run 32: mid-run no step has a latency yet — the running step is
         # still timing, the pending ones have not started.
         self.assertTrue(all(s.get("latencyMs") is None for s in seen_running["steps"]))
+        # Run 33: mid-run the running step carries its start stamp (the
+        # panel ticks the live elapsed from it) and the pending steps
+        # carry none; the stamp is from this run, seconds old at most.
+        running_stamp = seen_running["steps"][0].get("startedAtMs")
+        self.assertIsInstance(running_stamp, int)
+        self.assertGreaterEqual(running_stamp, before_ms)
+        self.assertLessEqual(running_stamp, int(time.time() * 1000))
+        self.assertLess(int(time.time() * 1000) - running_stamp, 3000)
+        self.assertTrue(all(s.get("startedAtMs") is None for s in seen_running["steps"][1:]))
+        # And the step_started broadcast carried the same stamp.
+        started_msgs = [
+            b
+            for b in self.broadcasts
+            if b.get("type") == "goal_plan_progress"
+            and b.get("progress", {}).get("currentStep") == "gather_sources"
+        ]
+        self.assertTrue(started_msgs, "no broadcast with gather_sources running")
+        self.assertEqual(started_msgs[0]["progress"]["steps"][0].get("startedAtMs"), running_stamp)
         self.assertTrue(
             any(b.get("type") == "goal_plan_progress" for b in self.broadcasts),
             "no live progress broadcast mid-run",
@@ -699,6 +722,9 @@ class TestGoalPlanLiveProgress(_GoalPlanBackendHarness):
         record = self._wait_for(plan_id)
         self.assertEqual(record["status"], "completed")
         self.assertTrue(all(s["status"] == "ok" for s in record["progress"]["steps"]))
+        # Run 33: once finished, the start stamps are cleared (latencyMs
+        # carries the time now).
+        self.assertTrue(all(s.get("startedAtMs") is None for s in record["progress"]["steps"]))
 
     def test_first_step_failure_marks_rest_not_run(self):
         def failing_search(topic):
@@ -721,6 +747,9 @@ class TestGoalPlanLiveProgress(_GoalPlanBackendHarness):
         self.assertGreaterEqual(progress["steps"][0]["latencyMs"], 0.0)
         self.assertEqual(progress["steps"][1].get("latencyMs"), 0.0)
         self.assertEqual(progress["steps"][2].get("latencyMs"), 0.0)
+        # Run 33: no start stamp survives on any finished step — the
+        # failed one finished (latencyMs above), the others never started.
+        self.assertTrue(all(s.get("startedAtMs") is None for s in progress["steps"]))
 
     def test_undecomposable_goal_has_no_progress(self):
         plan_id, record = self._run_plan("flibberty gibbet zzz")

@@ -99,6 +99,17 @@ const renderStepResultText = (result: unknown): string => {
 const formatConfidence = (c: number | null | undefined): string =>
   c == null || Number.isNaN(c) ? "—" : `${Math.round(c * 100)}%`;
 
+// Run 33: live elapsed time for a running step, from its `startedAtMs`
+// stamp — one decimal under a minute ("3.2s"), then minutes ("1m 05s").
+// Never throws on a bad stamp; a negative/clock-skew elapsed reads 0.
+const formatElapsed = (startedAtMs: number | null | undefined, nowMs: number): string => {
+  if (startedAtMs == null || !Number.isFinite(startedAtMs)) return "";
+  const ms = Math.max(0, nowMs - startedAtMs);
+  const s = Math.floor(ms / 1000);
+  if (s < 60) return `${(ms / 1000).toFixed(1)}s`;
+  return `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
+};
+
 // Run 29: labels for a plan's compact result summary (backend-owned
 // kind, panel only renders it).
 const PLAN_RESULT_LABEL: Record<string, string> = {
@@ -145,6 +156,18 @@ export function IntelligencePanel({
   const [openReportPlanId, setOpenReportPlanId] = useState<string | null>(null);
   const [planReports, setPlanReports] = useState<Record<string, GoalPlanReport | null>>({});
   const [loadingReportPlanId, setLoadingReportPlanId] = useState<string | null>(null);
+  // Run 33: ticking clock for a running step's live elapsed time. The
+  // interval only runs while some plan has a running step with a start
+  // stamp, so a quiet panel never re-renders on a timer.
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const anyStepRunning = goalPlans.some(
+    (p) => p.status === "running" && (p.progress?.steps || []).some((s) => s.status === "running" && s.startedAtMs != null)
+  );
+  useEffect(() => {
+    if (!anyStepRunning) return;
+    const id = window.setInterval(() => setNowMs(Date.now()), 500);
+    return () => window.clearInterval(id);
+  }, [anyStepRunning]);
 
   // The hook also loads plans on (re)connect and on goal_plan_finished —
   // this covers opening the Intelligence tab after plans already exist.
@@ -802,6 +825,13 @@ export function IntelligencePanel({
                                             running step has none yet, and
                                             a never-run step took 0ms). */}
                                         {step.latencyMs != null && step.latencyMs > 0 && ` · ${Math.round(step.latencyMs)}ms`}
+                                        {/* Run 33: live elapsed for the step
+                                            still running — ticks every 500ms
+                                            from its startedAtMs stamp; a
+                                            finished step shows latencyMs
+                                            above instead. */}
+                                        {step.status === "running" && step.startedAtMs != null &&
+                                          ` · ${formatElapsed(step.startedAtMs, nowMs)}`}
                                         {step.usedAlternative && ` · via ${step.usedAlternative}`}
                                       </span>
                                     </div>

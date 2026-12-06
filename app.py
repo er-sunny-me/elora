@@ -365,7 +365,16 @@ class RosePcBackend:
                         progress["currentIndex"] = None
                         progress["currentStep"] = None
                         progress["steps"] = [
-                            {"name": str(n), "status": "pending", "attempts": 0, "confidence": None, "latencyMs": None}
+                            {
+                                "name": str(n),
+                                "status": "pending",
+                                "attempts": 0,
+                                "confidence": None,
+                                "latencyMs": None,
+                                # Run 33: wall-clock start of the running
+                                # attempt; None until the step starts.
+                                "startedAtMs": None,
+                            }
                             for n in names
                         ]
                     elif kind == "step_started":
@@ -374,6 +383,14 @@ class RosePcBackend:
                             progress["steps"][idx]["status"] = "running"
                             progress["currentIndex"] = idx
                             progress["currentStep"] = progress["steps"][idx]["name"]
+                            # Run 33: live elapsed comes from this stamp —
+                            # a non-numeric value stays None, the panel
+                            # treats None as "no elapsed yet" (same
+                            # discipline as latencyMs above).
+                            started = event.get("startedAtMs")
+                            progress["steps"][idx]["startedAtMs"] = (
+                                started if isinstance(started, (int, float)) else None
+                            )
                     elif kind == "step_finished":
                         idx = event.get("index")
                         if isinstance(idx, int) and 0 <= idx < len(progress["steps"]):
@@ -389,6 +406,11 @@ class RosePcBackend:
                             # the panel treats None as "no time yet".
                             lat = event.get("latencyMs")
                             step["latencyMs"] = lat if isinstance(lat, (int, float)) else None
+                            # Run 33: the step is done — its elapsed time
+                            # is now `latencyMs`; drop the start stamp so
+                            # a stale start can never linger on a finished
+                            # step (e.g. after a re-list).
+                            step["startedAtMs"] = None
                             if event.get("usedAlternative"):
                                 step["usedAlternative"] = str(event["usedAlternative"])
                             if progress.get("currentIndex") == idx:
