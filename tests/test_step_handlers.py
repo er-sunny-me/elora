@@ -85,7 +85,9 @@ from intelligence.step_handlers import (
     StepHandlerRegistry,
     _API_SEMANTIC_MARGIN,
     _API_SEMANTIC_MIN_SIM,
+    _FRONTED_ACCOMPANIMENT_NON_NOUNS,
     _MIN_PROFILE_TOKENS,
+    _POINTER_ADVERBS,
     _POINTER_DISCOURSE_MARKERS,
     _fact_side,
     _fact_side_detail,
@@ -2553,10 +2555,10 @@ class TestCompareHandlers(unittest.TestCase):
             ),
             "b",
         )
-        # Ordinals, including the unknown verb with a listed
-        # inversion verb's marker behind it — "outshines" has no
-        # marker, so the ordinal form stays shared (residual edge,
-        # safe direction: the marker cannot name an unknown verb).
+        # Ordinals, including the unknown verb — Run 61: the marker
+        # now names the shape, not the verb list, so the ordinal form
+        # lands the way the pronoun form already did (shared before
+        # Run 61 — "the marker cannot name an unknown verb").
         self.assertEqual(
             _fact_side(
                 "And with the second comes victory.", "Gemini 4", "Claude Opus"
@@ -2573,7 +2575,7 @@ class TestCompareHandlers(unittest.TestCase):
             _fact_side(
                 "And with the second outshines the prize.", "Gemini 4", "Claude Opus"
             ),
-            "shared",
+            "b",
         )
         # Adverb mixes and the parenthetical contrast read through:
         self.assertEqual(
@@ -2783,13 +2785,15 @@ class TestCompareHandlers(unittest.TestCase):
             ),
             "b",
         )
-        # A non-"-ly" adverb is not in the marker's adverb slot,
-        # so it stays shared (safe direction):
+        # A non-"-ly" adverb now reads through the marker's adverb
+        # slot too — Run 61: the slot is built from the same set the
+        # kind gate skips, so "quite" lands the way "clearly"
+        # already did (shared before Run 61).
         self.assertEqual(
             _fact_side(
                 "And with the second quite follows the prize.", "Gemini 4", "Claude Opus"
             ),
-            "shared",
+            "b",
         )
         # The marker still does not leak onto plain "follow" /
         # "appear" sentences, or onto a relative clause — the
@@ -2835,6 +2839,303 @@ class TestCompareHandlers(unittest.TestCase):
         self.assertEqual(
             _fact_side(
                 "The first clearly comes home.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+
+    def test_fact_side_fronted_with_shape_marker(self):
+        # Run 61: the fronted-"with" marker now names the shape
+        # [with the ordinal, verb, article/bare object] instead of
+        # a list of seven verbs — so an ordinal lands wherever a
+        # pronoun already did. Before Run 61 the headline cases
+        # below stayed shared (probe-measured: kind "verb",
+        # context False); the dislocated-subject case was already
+        # "a" via "wins" being a marker (stash-verified), and the
+        # leak controls were already shared.
+        # Unknown verbs, both directions, article object:
+        for verb in ("outshines", "eclipses", "trounces", "dwarfs", "surpasses"):
+            self.assertEqual(
+                _fact_side(
+                    f"And with the second {verb} the prize.", "Gemini 4", "Claude Opus"
+                ),
+                "b",
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"And with the first {verb} the prize.", "Gemini 4", "Claude Opus"
+                ),
+                "a",
+            )
+        self.assertEqual(
+            _fact_side_detail(
+                "And with the second outshines the prize.", "Gemini 4", "Claude Opus"
+            ),
+            ("b", "pronoun"),
+        )
+        # Unknown verbs, bare-noun object:
+        for noun in ("victory", "success", "glory"):
+            self.assertEqual(
+                _fact_side(
+                    f"And with the second outshines {noun}.", "Gemini 4", "Claude Opus"
+                ),
+                "b",
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"And with the first outshines {noun}.", "Gemini 4", "Claude Opus"
+                ),
+                "a",
+            )
+        # Every non-"-ly" adverb the kind gate skips reads through
+        # the marker's adverb slot too — the loop runs over the live
+        # set, so a later curation is covered by the same test:
+        for adv in sorted(w for w in _POINTER_ADVERBS if not w.endswith("ly")):
+            self.assertEqual(
+                _fact_side(
+                    f"And with the second {adv} follows the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "b",
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"And with the first {adv} follows the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "a",
+            )
+        # Detail pins for the headline adverbs:
+        for adv in ("quite", "pretty", "just", "still", "even", "rather", "somewhat"):
+            self.assertEqual(
+                _fact_side(
+                    f"And with the second {adv} follows the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "b",
+            )
+        # Adverb + unknown verb together, and two adverbs:
+        self.assertEqual(
+            _fact_side(
+                "And with the second quite outshines the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the second very clearly outshines the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the second quite clearly follows the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        # A comma at either joint of the shape, and an adverb after
+        # the verb, all read through:
+        self.assertEqual(
+            _fact_side(
+                "In the end, with the second, outshines the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the second, clearly, outshines the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the second follows clearly the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the second outshines clearly victory.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        # All 13 leaders, both directions, unknown verb and
+        # non-"-ly" adverb:
+        for leader in (
+            "And", "But", "So", "Then", "Now", "Well", "Also", "Yet",
+            "However", "Still", "Even", "Just", "Only",
+        ):
+            self.assertEqual(
+                _fact_side(
+                    f"{leader} with the second outshines the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "b",
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"{leader} with the first outshines the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "a",
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"{leader} with the second quite follows the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "b",
+            )
+        # An unattributed first clause does not stop the
+        # accompaniment:
+        self.assertEqual(
+            _fact_side(
+                "It is cheap, and with the second outshines the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        # The shape is still the guard — every leak control below
+        # stays shared:
+        # a noun in the verb slot with no article after it:
+        self.assertEqual(
+            _fact_side(
+                "And with the second CEO wins the prize.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the second model wins the prize.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        # a determiner in the verb slot (dislocated subject) — the
+        # other pointer is the subject there, so it lands on its
+        # side, never on the ordinal's: probe-settled, and the
+        # marker itself never fires on it (stash-verified: "a"
+        # before Run 61 too, via "wins" being a marker):
+        self.assertEqual(
+            _fact_side(
+                "And with the second, the first wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the second, the first runs the race.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        # a bare fragment, and a bare denylist word after the verb:
+        self.assertEqual(
+            _fact_side(
+                "And with the second comes.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        for word in sorted(_FRONTED_ACCOMPANIMENT_NON_NOUNS):
+            self.assertEqual(
+                _fact_side(
+                    f"And with the second outshines {word}.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "shared",
+            )
+        # verb/noun homographs fail closed on the bare-noun path,
+        # but the article disambiguates them:
+        for word in ("change", "help", "praise", "support"):
+            self.assertEqual(
+                _fact_side(
+                    f"And with the second outshines {word}.", "Gemini 4", "Claude Opus"
+                ),
+                "shared",
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"And with the second outshines the {word}.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "b",
+            )
+        # a comma after the verb is not a joint of the shape
+        # (residual, safe direction), and a third adverb still fails
+        # closed (the Run 42 cap):
+        self.assertEqual(
+            _fact_side(
+                "And with the second outshines, the prize.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the second very clearly quite outshines the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        # a relative clause, a mid-clause "with the ordinal", and a
+        # plain sequence fact never consult their ordinals:
+        self.assertEqual(
+            _fact_side(
+                "The guide ships with the first, appears in the index.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The box comes with the first, contains the manual.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The first appears with the second prize.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The first clearly comes home.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        # no leader and no punctuation before "with" is not a
+        # fronted phrase at all:
+        self.assertEqual(
+            _fact_side(
+                "With the second, outshines the prize.", "Gemini 4", "Claude Opus"
             ),
             "shared",
         )
@@ -7222,6 +7523,35 @@ class TestCompareHandlers(unittest.TestCase):
         self.assertEqual(
             out["sideBFacts"][1]["fact"], "In the end, with the latter, comes the prize."
         )
+        self.assertEqual(out["sharedFacts"][0]["fact"], "It does something.")
+        self.assertEqual(out["confidence"], 0.7)
+
+    def test_compare_items_fronted_with_shape_marker_pointer_facts(self):
+        # Run 61, end to end: an ordinal in a fronted "with" phrase
+        # whose verb the old marker could not name ("outshines"),
+        # and one whose adverb it could not spell ("quite"), land
+        # on their sides through level 2, no embedder needed.
+        # Before Run 61 both facts stayed shared (probe-measured).
+        facts = {
+            "facts": [
+                {"fact": "Gemini 4 is fast and cheap.", "source": "Gemini 4 speed"},
+                {"fact": "Claude Opus writes careful code.", "source": "Claude Opus coding"},
+                {"fact": "And with the second outshines the prize.", "source": "AI news roundup"},
+                {"fact": "And with the first quite follows the prize.", "source": "AI news roundup"},
+                {"fact": "It does something.", "source": "AI news roundup"},
+            ],
+            "factCount": 5,
+        }
+        out = self.registry.default_handler(
+            "compare_items",
+            _threaded_input(
+                "Compare Gemini 4 with Claude Opus — sort the gathered facts by side",
+                {"extract_facts": facts},
+            ),
+        )
+        self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (2, 2, 1))
+        self.assertEqual(out["sideAFacts"][1]["fact"], "And with the first quite follows the prize.")
+        self.assertEqual(out["sideBFacts"][1]["fact"], "And with the second outshines the prize.")
         self.assertEqual(out["sharedFacts"][0]["fact"], "It does something.")
         self.assertEqual(out["confidence"], 0.7)
 

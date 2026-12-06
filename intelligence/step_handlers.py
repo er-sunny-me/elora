@@ -691,6 +691,29 @@ _LY_NON_ADVERBS = frozenset({
 # finishes." is a sequence, not a comparison, and would slip through the
 # gate on those. A marker anywhere in the fact counts — facts are single
 # sentences, and the ordinal + marker together are the signal.
+
+# Run 61: the two pieces the fronted-"with" marker is built from.
+# They are built from the same sets the kind gate consults, so the
+# marker and the gate cannot drift apart when a later run curates a
+# word: the adverb slot is every non-"-ly" member of
+# ``_POINTER_ADVERBS`` ("quite", "pretty", "just", ...) plus the
+# "-ly" fallback the old pattern already had, and the bare-object
+# arm excludes the articles and the denylist
+# (``_FRONTED_ACCOMPANIMENT_NON_NOUNS``) the way
+# ``_is_bare_accompaniment_noun`` does.
+_FRONTED_WITH_ADVERB = (
+    r"(?:"
+    + "|".join(sorted(w for w in _POINTER_ADVERBS if not w.endswith("ly")))
+    + r"|[a-z]+ly)"
+)
+_FRONTED_WITH_BARE_OBJECT_DENY = (
+    "(?!"
+    + "|".join(
+        [r"the\b", r"a\b", r"an\b"]
+        + [w + r"\b" for w in sorted(_FRONTED_ACCOMPANIMENT_NON_NOUNS)]
+    )
+    + ")"
+)
 _COMPARATIVE_MARKERS = (
     r"\bthan\b",
     r"\bmore\b",
@@ -794,7 +817,44 @@ _COMPARATIVE_MARKERS = (
     # the marker now does too. The shape is still the guard: the
     # comma alone never creates context ("The first, comes home."
     # has no "with the first" + verb, so it stays shared).
-    r"\bwith\s+the\s+(?:first|second)[,;]?\s+(?:(?:very|[a-z]+ly)[,;]?\s+){0,2}(?:come|came|arrive|go|went|follow|appear)\w*\b",
+    # Run 61: the shape, not the verb list. "And with the second
+    # outshines the prize." stayed shared because the marker named
+    # seven verbs and "outshines" is none of them — while the kind
+    # gate already read it as the verb (probe: kind "verb", context
+    # False). The verb slot is now any word, and the object after
+    # it is what proves the slot: an article + word ("outshines the
+    # prize") or a bare content word ("outshines victory"). The
+    # adverb slot widens the same way — every non-"-ly" adverb the
+    # kind gate skips ("quite", "pretty", "just", ...) plus the
+    # "-ly" fallback the old pattern already had — so "And with the
+    # second quite follows the prize." consults its ordinals the
+    # way "clearly" already did. Both pieces are built from the
+    # sets the kind gate consults (see ``_FRONTED_WITH_ADVERB`` /
+    # ``_FRONTED_WITH_BARE_OBJECT_DENY`` above), so a later
+    # curation cannot leave the marker behind the gate again. The
+    # shape is still the guard: a noun in the verb slot with no
+    # article after it ("CEO wins the prize"), a determiner in the
+    # slot ("the former wins the prize", the dislocated subject —
+    # the verb slot carries its own determiner lookahead), and a
+    # relative clause ("ships with the first, appears in the
+    # index" — "appears" takes no article object, "in" is on the
+    # denylist) never reach the marker's object, and the kind gate
+    # still does the attributing on every shape the marker does
+    # match — a mid-clause "with the first" ("The box comes with
+    # the first, contains the manual.") reads the ordinal as the
+    # object there, marker or no marker (probe-measured).
+    r"\bwith\s+the\s+(?:first|second)[,;]?\s+(?:"
+    + _FRONTED_WITH_ADVERB
+    + r"[,;]?\s+){0,2}(?!the\b|a\b|an\b)[a-z]+(?:\s+"
+    + _FRONTED_WITH_ADVERB
+    + r"[,;]?){0,2}\s+(?:the|a|an)\s+[a-z]+\b",
+    r"\bwith\s+the\s+(?:first|second)[,;]?\s+(?:"
+    + _FRONTED_WITH_ADVERB
+    + r"[,;]?\s+){0,2}(?!the\b|a\b|an\b)[a-z]+(?:\s+"
+    + _FRONTED_WITH_ADVERB
+    + r"[,;]?){0,2}\s+"
+    + _FRONTED_WITH_BARE_OBJECT_DENY
+    + r"[a-z]+\b",
     # Run 46: the substitution phrases are comparative vocabulary
     # too ("in place of" / "in lieu of" — the same family as
     # "instead" / "rather"): without them an ordinal fact whose only
