@@ -1,3 +1,4 @@
+from contextlib import closing
 import json
 import os
 import sqlite3
@@ -14,19 +15,19 @@ from memory_store import MemoryVectorStore, _effective_importance  # noqa: E402
 def _backdate(db_path, mem_id, days):
     # A fully old memory: created, last saved AND last touched that long ago.
     ms = int(time.time() * 1000) - int(days) * 86400000
-    with sqlite3.connect(db_path) as conn:
+    with closing(sqlite3.connect(db_path)) as conn, conn:
         conn.execute("UPDATE memories SET created_at=?, updated_at=?, last_accessed_at=? WHERE id=?", (ms, ms, ms, mem_id))
 
 
 def _set_last_accessed(db_path, mem_id, days_ago=0):
     """Move only the last-touch clock (creation/save stay where they were)."""
     ms = int(time.time() * 1000) - int(days_ago) * 86400000
-    with sqlite3.connect(db_path) as conn:
+    with closing(sqlite3.connect(db_path)) as conn, conn:
         conn.execute("UPDATE memories SET last_accessed_at=? WHERE id=?", (ms, mem_id))
 
 
 def _row(db_path, mem_id):
-    with sqlite3.connect(db_path) as conn:
+    with closing(sqlite3.connect(db_path)) as conn, conn:
         conn.row_factory = sqlite3.Row
         return dict(conn.execute("SELECT * FROM memories WHERE id=?", (mem_id,)).fetchone())
 
@@ -37,7 +38,7 @@ def _insert_raw(db_path, content, category="fact", importance=3):
 
     vec = compute_local_vector(content)
     now = int(time.time() * 1000)
-    with sqlite3.connect(db_path) as conn:
+    with closing(sqlite3.connect(db_path)) as conn, conn:
         cur = conn.execute(
             "INSERT INTO memories (category, content, tags, importance, local_vec, created_at, updated_at)"
             " VALUES (?, ?, '', ?, ?, ?, ?)",
@@ -56,7 +57,7 @@ class TestMemoryQuality(unittest.TestCase):
         self.tmp.cleanup()
 
     def _count(self):
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             return conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
 
     def test_exact_duplicate_save_returns_same_id(self):
@@ -165,7 +166,7 @@ class TestMemoryQuality(unittest.TestCase):
         recent_high = _insert_raw(self.db_path, "bina touch clock halka purana important note", importance=5)
         self.assertIsNone(_row(self.db_path, stale_high)["last_accessed_at"])
         now = int(time.time() * 1000)
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute("UPDATE memories SET created_at=?, updated_at=? WHERE id=?", (now - 200 * 86400000, now - 200 * 86400000, stale_high))
             conn.execute("UPDATE memories SET created_at=?, updated_at=? WHERE id=?", (now - 40 * 86400000, now - 40 * 86400000, recent_high))
         res = self.store.prune_memories(max_age_days=30, keep_importance=4)
@@ -231,7 +232,7 @@ class TestMemoryQuality(unittest.TestCase):
         old_ms = int(time.time() * 1000) - 50 * 86400000
         from memory_store import compute_local_vector
 
-        with sqlite3.connect(old_db) as conn:
+        with closing(sqlite3.connect(old_db)) as conn, conn:
             conn.execute(
                 "CREATE TABLE memories (id INTEGER PRIMARY KEY AUTOINCREMENT,"
                 " category TEXT NOT NULL DEFAULT 'fact', content TEXT NOT NULL,"
@@ -245,7 +246,7 @@ class TestMemoryQuality(unittest.TestCase):
                 (json.dumps(compute_local_vector("purani yaad delhi ki")), old_ms, old_ms),
             )
         store = MemoryVectorStore(db_path=old_db)
-        with sqlite3.connect(old_db) as conn:
+        with closing(sqlite3.connect(old_db)) as conn, conn:
             cols = [r[1] for r in conn.execute("PRAGMA table_info(memories)")]
             self.assertIn("last_accessed_at", cols)
             row = conn.execute("SELECT last_accessed_at, updated_at FROM memories").fetchone()
@@ -353,7 +354,7 @@ class TestMemoryQuality(unittest.TestCase):
         kept_id = _insert_raw(self.db_path, "bina touch clock naya save note", importance=2)
         self.assertIsNone(_row(self.db_path, stale_id)["last_accessed_at"])
         old_ms = int(time.time() * 1000) - 200 * 86400000
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute("UPDATE memories SET created_at=?, updated_at=? WHERE id=?", (old_ms, old_ms, stale_id))
             conn.execute("UPDATE memories SET created_at=? WHERE id=?", (old_ms, kept_id))
         res = self.store.prune_memories(max_age_days=180, keep_importance=4)

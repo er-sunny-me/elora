@@ -4,6 +4,7 @@ Elora is an advanced personal AI agent that lives on your Windows PC. Talk to it
 
 ## Features
 
+- **Parallel agent execution** — run independent tasks and model calls together, inspect dependencies and approve verified workspace writes in the Tasks dashboard. Try `system status`. [Setup, API and examples](EXECUTION.md)
 - **Real-time voice conversation** — Gemini Live voice on your PC mic and speakers, with a natural back-and-forth feel
 - **Hands-free wake word** — custom-trained openWakeWord models (`Hey Rose`, `Hey Jarvis`) that run fully on-device, no cloud needed
 - **Desktop control** — mouse, keyboard, windows and apps (with retry + verify, so actions are checked, not just fired)

@@ -126,6 +126,7 @@ export function useAgentSocket() {
   const [pcAgents, setPcAgents] = useState<import("../types").PcAgentInfo[]>([]);
   const [workspaceRoot, setWorkspaceRoot] = useState<string>("");
   const [intelligenceOverview, setIntelligenceOverview] = useState<import("../types").IntelligenceOverview | null>(null);
+  const [multiAgent, setMultiAgent] = useState<import("../types").MultiAgentOverview | null>(null);
   const [goalPlans, setGoalPlans] = useState<import("../types").GoalPlan[]>([]);
   const [vaultEntries, setVaultEntries] = useState<import("../types").VaultEntryMeta[]>([]);
   const [liveVision, setLiveVision] = useState<{
@@ -199,6 +200,7 @@ export function useAgentSocket() {
     if (snap.pcAgents) setPcAgents(snap.pcAgents);
     if (snap.workspaceRoot) setWorkspaceRoot(snap.workspaceRoot);
     if (snap.intelligenceOverview) setIntelligenceOverview(snap.intelligenceOverview);
+    if (snap.multiAgent) setMultiAgent(snap.multiAgent);
     if (snap.vaultEntries) setVaultEntries(snap.vaultEntries);
     if (snap.activeInput) setActiveInput(snap.activeInput);
     if (snap.activeOutput) setActiveOutput(snap.activeOutput);
@@ -520,10 +522,14 @@ export function useAgentSocket() {
         try {
           const msg = JSON.parse(String(evt.data));
           switch (msg.type) {
+            case "execution_changed":
+              window.dispatchEvent(new Event("elora-execution-refresh"));
+              break;
             case "tasks":
               setTasks(msg.tasks as TaskRun[]);
               break;
             case "snapshot":
+              window.dispatchEvent(new Event("elora-execution-refresh"));
               clientId.current = String(msg.clientId || "");
               applySnapshot(msg.snapshot as SnapshotPayload);
               break;
@@ -629,6 +635,38 @@ export function useAgentSocket() {
             case "commands_cleared":
               setCommands([]);
               break;
+            case "multi_agent_update": {
+              const run = msg.run as import("../types").MultiAgentRun;
+              if (run && run.runId) {
+                setMultiAgent((prev) => {
+                  const base = prev || {
+                    config: {
+                      executionMode: "auto",
+                      freeOnly: true,
+                      maxConcurrentAgents: 3,
+                      maxConcurrentTasks: 4,
+                      maxModelCallsPerRequest: 12,
+                      maxRetriesPerTask: 2,
+                      taskVerification: true,
+                    },
+                    runs: [],
+                  };
+                  const exists = base.runs.some((r) => r.runId === run.runId);
+                  const nextRuns = exists
+                    ? base.runs.map((r) => (r.runId === run.runId ? run : r))
+                    : [run, ...base.runs].slice(0, 15);
+                  return { ...base, runs: nextRuns };
+                });
+              }
+              break;
+            }
+            case "multi_agent_config": {
+              const cfg = msg.config as import("../types").MultiAgentConfig;
+              if (cfg) {
+                setMultiAgent((prev) => (prev ? { ...prev, config: cfg } : { config: cfg, runs: [] }));
+              }
+              break;
+            }
             case "data_changed":
               void refreshData();
               break;
@@ -713,6 +751,7 @@ export function useAgentSocket() {
     pcAgents,
     workspaceRoot,
     intelligenceOverview,
+    multiAgent,
     refreshIntelligence,
     goalPlans,
     refreshGoalPlans,

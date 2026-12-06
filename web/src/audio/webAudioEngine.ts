@@ -241,13 +241,16 @@ export class WebAudioEngine {
     for (let i = 0; i < int16.length; i++) {
       const n = int16[i] / 32768;
       sumSq += n * n;
-      this.pending16k.push(int16[i]);
     }
     const rms = Math.min(1, Math.sqrt(sumSq / int16.length) * 4.5);
     this.onMicAmp?.(rms);
 
     if (this.noiseGate > 0 && rms < this.noiseGate) {
       int16.fill(0);
+    }
+
+    for (let i = 0; i < int16.length; i++) {
+      this.pending16k.push(int16[i]);
     }
 
     while (this.pending16k.length >= 960) {

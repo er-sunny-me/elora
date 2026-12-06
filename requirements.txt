@@ -10,3 +10,5 @@ uiautomation>=2.0.20
 pynput>=1.7.7
 tavily-python
 onnxruntime>=1.18.0
+langgraph==1.2.25
+httpx>=0.28,<0.30

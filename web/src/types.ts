@@ -27,6 +27,49 @@ export interface TaskRun {
   steps: TaskStep[];
 }
 
+export type MultiAgentMode = "auto" | "single" | "multi_agent" | "multi_task" | "multi_model";
+
+export interface MultiAgentTask {
+  taskId: string;
+  objective: string;
+  assignedAgent: string;
+  assignedModel: string;
+  dependencies: string[];
+  status: string;
+  progress: number;
+  error?: string | null;
+  resourceUsage?: { modelCalls?: number; latencyMs?: number };
+}
+
+export interface MultiAgentRun {
+  runId: string;
+  objective: string;
+  mode: MultiAgentMode;
+  freeOnly?: boolean;
+  status: string;
+  tasks: MultiAgentTask[];
+  result?: { completedCount?: number; failedCount?: number; totalTasks?: number; modelCalls?: number };
+  createdAt?: number;
+  updatedAt?: number;
+}
+
+export interface MultiAgentConfig {
+  executionMode: MultiAgentMode;
+  freeOnly: boolean;
+  maxConcurrentAgents: number;
+  maxConcurrentTasks: number;
+  maxModelCallsPerRequest: number;
+  maxRetriesPerTask: number;
+  taskVerification: boolean;
+}
+
+export interface MultiAgentOverview {
+  config: MultiAgentConfig;
+  runs: MultiAgentRun[];
+  modelUsage?: Record<string, { calls: number; failures: number; avgLatencyMs: number }>;
+  circuitBreakers?: Record<string, { failures: number; open: boolean; cooldownRemainingSec: number }>;
+}
+
 export interface CommandEntry {
   id: number;
   ts: string;
@@ -371,6 +414,7 @@ export interface SnapshotPayload {
   pcAgents?: PcAgentInfo[];
   vaultEntries?: VaultEntryMeta[];
   intelligenceOverview?: IntelligenceOverview;
+  multiAgent?: MultiAgentOverview;
   activeInput?: string;
   activeOutput?: string;
   logs: LogEntry[];
@@ -384,4 +428,18 @@ export interface ToastItem {
   id: number;
   level: "info" | "warn" | "error";
   message: string;
+}
+export interface ExecutionSnapshot {
+  enabled: boolean;
+  error?: string;
+  free_only: boolean;
+  limits?: {agents: number; tasks: number};
+  runs: {
+    request_id: string; objective: string; status: string; created_at: number; ended_at: number | null;
+    paused: boolean; error: string; decision: {execution_mode?: string; routing_reason?: string};
+    resource_usage: {calls: number; reported_tokens: number; unmetered_calls: number};
+    tasks: {task_id: string; assigned_agent: string; objective: string; assigned_model: string; used_model?: string; current_model?: string;
+      status: string; tool: string; input: {name?: string; text?: string; from_task?: string}; dependencies: string[]; output: string;
+      error: string; verification?: string; started_at: number | null; ended_at: number | null}[];
+  }[];
 }

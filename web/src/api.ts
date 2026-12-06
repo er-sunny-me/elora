@@ -1,4 +1,4 @@
-import type { CronJobItem, MemoryItem, PcSettings, SnapshotPayload } from "./types";
+import type { CronJobItem, ExecutionSnapshot, MemoryItem, PcSettings, SnapshotPayload } from "./types";
 
 const API_BASE =
   window.location.port === "5173" ? "http://127.0.0.1:8765" : "";
@@ -15,10 +15,45 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   return data as T;
 }
 
+function executionRequest<T>(path: string, body?: unknown) {
+  let token = sessionStorage.getItem("elora.execution.session");
+  if (!token) {
+    token = crypto.randomUUID().replaceAll("-", "");
+    sessionStorage.setItem("elora.execution.session", token);
+  }
+  return requestJson<T>(path, {
+    method: body === undefined ? "GET" : "POST",
+    headers: {"Content-Type": "application/json", "X-Execution-Session": token},
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+}
+
 export const api = {
+  executions: () => executionRequest<ExecutionSnapshot>("/api/execution"),
+  startExecution: (body: object) => executionRequest("/api/execution", body),
+  controlExecution: (request_id: string, action: string, task_id?: string) =>
+    executionRequest("/api/execution/control", {request_id, action, task_id}),
   cancelQueuedTask: (id: number) => requestJson("/api/tasks/cancel", { method: "POST", body: JSON.stringify({ id }) }),
   clearTaskHistory: () => requestJson("/api/tasks/history", { method: "DELETE" }),
   clearCommands: () => requestJson<{ ok: boolean }>("/api/commands", { method: "DELETE" }),
+  getMultiAgentOverview: () => requestJson<import("./types").MultiAgentOverview>("/api/multi-agent"),
+  runMultiAgent: (payload: { objective: string; mode?: string; workingDir?: string; background?: boolean; enhance?: boolean }) =>
+    requestJson<{ ok: boolean; run: import("./types").MultiAgentRun }>("/api/multi-agent/run", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  cancelMultiAgentRun: (runId: string) =>
+    requestJson<{ ok: boolean }>("/api/multi-agent/cancel", { method: "POST", body: JSON.stringify({ runId }) }),
+  resumeMultiAgentRun: (runId: string) =>
+    requestJson<{ ok: boolean; run: import("./types").MultiAgentRun }>("/api/multi-agent/resume", {
+      method: "POST",
+      body: JSON.stringify({ runId }),
+    }),
+  updateMultiAgentConfig: (patch: Partial<import("./types").MultiAgentConfig>) =>
+    requestJson<{ ok: boolean; config: import("./types").MultiAgentConfig }>("/api/multi-agent/config", {
+      method: "POST",
+      body: JSON.stringify(patch),
+    }),
   getSnapshot: () => requestJson<SnapshotPayload>("/api/state"),
   saveSettings: (settings: PcSettings) =>
     requestJson<{ ok: boolean; settings: PcSettings }>("/api/settings", {

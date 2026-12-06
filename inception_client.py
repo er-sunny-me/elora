@@ -1,4 +1,7 @@
 import json
+import random
+import time
+import urllib.error
 import urllib.request
 from typing import Any, Callable, Dict, List, Optional
 
@@ -55,6 +58,40 @@ def fetch_inception_models(api_key: str) -> List[str]:
 
 
 class InceptionPcClient:
+    @staticmethod
+    def _urlopen_with_retry(
+        req: urllib.request.Request,
+        cancelled: Callable[[], bool],
+        max_attempts: int = 3,
+        timeout: float = 60.0,
+    ) -> Dict[str, Any]:
+        last_exc: Optional[BaseException] = None
+        for attempt in range(1, max(1, max_attempts) + 1):
+            if cancelled():
+                raise InterruptedError("Task stopped")
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as e:
+                last_exc = e
+                if e.code in (400, 401, 403, 404, 405, 422):
+                    raise RuntimeError(f"Mercury API error (HTTP {e.code}): {e.reason}") from e
+                if attempt >= max_attempts:
+                    raise RuntimeError(f"Mercury transient error after {attempt} attempts (HTTP {e.code})") from e
+            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
+                last_exc = e
+                if attempt >= max_attempts:
+                    raise RuntimeError(f"Mercury network/response error after {attempt} attempts: {e}") from e
+            delay = min(6.0, (0.8 * (2 ** (attempt - 1))) * random.uniform(0.85, 1.15))
+            waited = 0.0
+            while waited < delay:
+                if cancelled():
+                    raise InterruptedError("Task stopped")
+                step = min(0.2, delay - waited)
+                time.sleep(step)
+                waited += step
+        raise RuntimeError(f"Mercury request failed: {last_exc}")
+
     def run_task(
         self,
         api_key: str,
@@ -119,8 +156,7 @@ class InceptionPcClient:
                 },
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+            data = self._urlopen_with_retry(req, cancelled=cancelled)
 
             choices = data.get("choices", [])
             if not choices:

@@ -58,6 +58,7 @@ export function App() {
     pcAgents,
     workspaceRoot,
     intelligenceOverview,
+    multiAgent,
     refreshIntelligence,
     goalPlans,
     refreshGoalPlans,
@@ -141,7 +142,9 @@ export function App() {
 
   const mainViews = (
     <>
-      {tab === "tasks" && <TaskPanel mode={mode} tasks={tasks} onToast={pushToast} />}
+      {tab === "tasks" && (
+        <TaskPanel mode={mode} tasks={tasks} multiAgent={multiAgent} onToast={pushToast} />
+      )}
       {tab === "voice" && (
         <VoiceConsole
           mode={mode}
@@ -245,7 +248,7 @@ export function App() {
               type="button"
               className={`rail-btn ${tab === "tasks" ? "active" : ""}`}
               onClick={() => setTab("tasks")}
-              title="Mercury Tasks"
+              title="Tasks"
             >
               <ListChecks size={18} />
               {activeTaskCount > 0 && <span className="rail-dot" />}

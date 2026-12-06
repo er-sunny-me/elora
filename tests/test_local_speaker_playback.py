@@ -119,6 +119,8 @@ def _install_fake_sounddevice():
 
 
 def setUpModule():
+    for name in ("app", "audio_engine"):
+        sys.modules.pop(name, None)
     _install_fake_sounddevice()
     # Imported here (not at module top) so audio_engine binds to the fake.
     global PcAudioEngine, list_audio_devices

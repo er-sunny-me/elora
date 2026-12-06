@@ -29,7 +29,7 @@ from approval import needs_approval, sanitize_args
 from audio_engine import PcAudioEngine, list_audio_devices
 from browser_provider import BrowserProvider
 from cron_scheduler import PcCronScheduler
-from intelligence import UserIntelligenceEngine
+from intelligence import MultiAgentCoordinator, UserIntelligenceEngine
 from gemini_live import (
     AVAILABLE_VOICES,
     DEFAULT_PC_MODELS,
@@ -87,8 +87,12 @@ def _format_command_preview(name: str, args: Optional[Dict[str, Any]]) -> str:
         return str(safe.get("url") or "").strip()[:320]
     if name in ("web_search", "research_brief"):
         return str(safe.get("query") or safe.get("topic") or "").strip()[:240]
-    if name in ("write_file", "read_file", "list_directory"):
+    if name == "write_file" or name == "read_file" or name == "list_directory":
         return str(safe.get("path") or ".").strip()[:320]
+    if name == "run_multi_agent":
+        mode = str(safe.get("executionMode") or "auto").strip()
+        goal = str(safe.get("rawRequest") or safe.get("enhancedPrompt") or "").strip()
+        return f"[{mode}] {goal[:280]}"
     if name == "press_hotkey":
         keys = safe.get("keys")
         if isinstance(keys, list):
@@ -215,6 +219,13 @@ def _extract_command_output(name: str, res: Optional[Dict[str, Any]]) -> Tuple[s
                 stdout = "\n".join(str(x) for x in entries[:40])[:3500]
         elif name == "write_file":
             stdout = f"Path: {res.get('path', '')} | Bytes: {res.get('bytes', '')} | Verified: {res.get('verified', False)}"
+        elif name in ("run_multi_agent", "get_multi_agent_status"):
+            tasks = res.get("tasks") or []
+            lines = [f"Run: {res.get('runId', '')} | Mode: {res.get('executionMode', res.get('mode', ''))} | Status: {res.get('status', '')}"]
+            for t in tasks[:8]:
+                if isinstance(t, dict):
+                    lines.append(f"- {t.get('taskId', '')} [{t.get('agent', t.get('assignedAgent', ''))}/{t.get('model', t.get('assignedModel', ''))}] -> {t.get('status', '')}")
+            stdout = "\n".join(lines)[:3500]
         else:
             safe_kv = []
             for k, v in res.items():
@@ -407,6 +418,13 @@ class RosePcBackend:
             workspace_root=self.workspace_info.get("root"),
         )
         self.memory_store.intelligence_engine = self.intelligence
+        self.multi_agent = MultiAgentCoordinator(
+            orchestrator=self.intelligence.orchestrator,
+            memory_store=self.memory_store,
+            controller=None,
+            settings_getter=lambda: self.settings,
+            on_update=lambda rec: self._broadcast({"type": "multi_agent_update", "run": rec}),
+        )
         self.vault = BlindPasswordVault(self.memory_store)
         self.controller = PcController(
             should_send_screenshots=lambda: self.settings.send_screenshots,
@@ -423,8 +441,10 @@ class RosePcBackend:
             browser_provider=self.browser_provider,
             on_profile_change=self.set_chrome_profile,
             intelligence_engine=self.intelligence,
+            multi_agent_coordinator=self.multi_agent,
             vault_manager=self.vault,
         )
+        self.multi_agent.controller = self.controller
         self.cron_scheduler = PcCronScheduler(
             store=self.memory_store,
             on_trigger=self._on_cron_triggered,
@@ -1386,6 +1406,8 @@ class RosePcBackend:
         )
 
     def start_background_workers(self) -> None:
+        from execution.service import Service
+        self.execution = Service(self)
         self.memory_store.interrupt_unfinished_tasks()
         self.cron_scheduler.start()
         self._start_global_hotkey()
@@ -1449,6 +1471,8 @@ class RosePcBackend:
 
     def stop_all(self) -> None:
         self._running = False
+        if getattr(self, "execution", None):
+            self.execution.close()
         self.cron_scheduler.stop()
         self.stop_session()
         if getattr(self, "intelligence", None) is not None:
@@ -1831,6 +1855,7 @@ class RosePcBackend:
                     include_sessions=False,
                 ).get("allDetected", []),
                 "intelligenceOverview": self.intelligence.get_overview(),
+                "multiAgent": self.multi_agent.get_overview(),
                 "vaultEntries": self.vault.list_entries_blind(),
                 "activeInput": self.audio_engine.active_input_label,
                 "activeOutput": self.audio_engine.active_output_label,
@@ -2116,7 +2141,7 @@ def make_http_handler(backend: RosePcBackend):
                 self.send_header("Access-Control-Allow-Origin", origin)
                 self.send_header("Vary", "Origin")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Execution-Session")
 
         def _send_json(self, code: int, payload: Any) -> None:
             body = json.dumps(payload).encode("utf-8")
@@ -2151,9 +2176,24 @@ def make_http_handler(backend: RosePcBackend):
             self._send_cors()
             self.end_headers()
 
+        def _execution_request(self, path, body=None):
+            service = getattr(backend, "execution", None)
+            if service is None:
+                self._send_json(503, {"error": "Execution service is unavailable"})
+                return
+            try:
+                result = service.request(path, self.headers.get("X-Execution-Session", ""), body)
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            self._send_json(202 if path == "/api/execution" and body is not None else 200, result)
+
         def do_GET(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
+            if path == "/api/execution":
+                self._execution_request(path)
+                return
 
             if path == "/api/health":
                 self._send_json(200, {"ok": True, "app": "rose-pc-web", "wsPort": backend.ws_port})
@@ -2254,6 +2294,9 @@ def make_http_handler(backend: RosePcBackend):
                 with backend._lock:
                     self._send_json(200, {"commands": list(backend._commands)})
                 return
+            if path == "/api/multi-agent":
+                self._send_json(200, backend.multi_agent.get_overview())
+                return
 
             self._serve_static(path)
 
@@ -2261,9 +2304,19 @@ def make_http_handler(backend: RosePcBackend):
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             try:
+                if path.startswith("/api/execution") and not 0 < int(self.headers.get("Content-Length", 0)) <= 131072:
+                    self._send_json(413, {"error": "Execution requests require a body of at most 128 KiB"})
+                    return
                 body = self._read_json_body()
             except Exception as e:
                 self._send_json(400, {"ok": False, "error": f"Invalid JSON: {e}"})
+                return
+
+            if path in {"/api/execution", "/api/execution/control", "/api/execution/tasks"}:
+                if not isinstance(body, dict):
+                    self._send_json(400, {"error": "Expected a JSON object"})
+                    return
+                self._execution_request(path, body)
                 return
 
             if path == "/api/settings":
@@ -2378,6 +2431,51 @@ def make_http_handler(backend: RosePcBackend):
             if path == "/api/chat":
                 res = backend.send_text(str(body.get("text", "")))
                 self._send_json(200 if res.get("ok") else 400, res)
+                return
+
+            if path == "/api/multi-agent/run":
+                raw_obj = str(body.get("objective") or body.get("rawRequest") or "").strip()
+                if not raw_obj:
+                    self._send_json(400, {"ok": False, "error": "objective is required."})
+                    return
+                from intelligence.multi_agent import enhance_voice_prompt
+
+                should_enhance = bool(body.get("enhance", True))
+                working_dir = str(body.get("workingDir") or "").strip()
+                if should_enhance:
+                    pkg = enhance_voice_prompt(raw_obj, working_dir=working_dir)
+                    prompt_to_run = pkg["enhancedPrompt"]
+                else:
+                    pkg = {}
+                    prompt_to_run = raw_obj
+                rec = backend.multi_agent.run(
+                    prompt_to_run,
+                    mode=str(body.get("mode") or backend.multi_agent.config.execution_mode),
+                    voice_enhanced=pkg,
+                    background=bool(body.get("background", True)),
+                )
+                self._send_json(200, {"ok": True, "run": rec})
+                return
+
+            if path == "/api/multi-agent/cancel":
+                rid = str(body.get("runId") or "").strip()
+                ok = backend.multi_agent.cancel_run(rid)
+                self._send_json(200 if ok else 404, {"ok": ok})
+                return
+
+            if path == "/api/multi-agent/resume":
+                rid = str(body.get("runId") or "").strip()
+                try:
+                    rec = backend.multi_agent.resume_run(rid)
+                    self._send_json(200, {"ok": True, "run": rec})
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+
+            if path == "/api/multi-agent/config":
+                cfg = backend.multi_agent.update_config(body if isinstance(body, dict) else {})
+                backend._broadcast({"type": "multi_agent_config", "config": cfg})
+                self._send_json(200, {"ok": True, "config": cfg})
                 return
 
             if path == "/api/memories":

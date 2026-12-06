@@ -241,8 +241,10 @@ class MemoryVectorStore:
 
     @contextmanager
     def _connect(self):
-        conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        conn = sqlite3.connect(self.db_path, timeout=15.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA busy_timeout = 5000")
         try:
             yield conn
             conn.commit()
@@ -298,6 +300,17 @@ class MemoryVectorStore:
                     id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,
                     state TEXT NOT NULL, started_at INTEGER NOT NULL, summary TEXT NOT NULL DEFAULT '',
                     steps TEXT NOT NULL DEFAULT '[]'
+                );
+                CREATE TABLE IF NOT EXISTS multi_agent_runs (
+                    run_id TEXT PRIMARY KEY,
+                    objective TEXT NOT NULL,
+                    mode TEXT NOT NULL DEFAULT 'auto',
+                    status TEXT NOT NULL DEFAULT 'queued',
+                    decision_json TEXT NOT NULL DEFAULT '{}',
+                    tasks_json TEXT NOT NULL DEFAULT '[]',
+                    result_json TEXT NOT NULL DEFAULT '{}',
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
                 );
                 """
             )
@@ -384,6 +397,74 @@ class MemoryVectorStore:
     def clear_finished_tasks(self):
         with self._lock, self._connect() as conn:
             conn.execute("DELETE FROM task_runs WHERE state NOT IN ('queued','running')")
+
+    def save_multi_agent_run(self, record: Dict[str, Any]) -> None:
+        now_ms = int(time.time() * 1000)
+        run_id = str(record.get("runId") or "")
+        if not run_id:
+            return
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO multi_agent_runs(
+                    run_id, objective, mode, status, decision_json, tasks_json, result_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(run_id) DO UPDATE SET
+                    status=excluded.status,
+                    decision_json=excluded.decision_json,
+                    tasks_json=excluded.tasks_json,
+                    result_json=excluded.result_json,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    run_id,
+                    str(record.get("objective") or "")[:400],
+                    str(record.get("mode") or "auto"),
+                    str(record.get("status") or "queued"),
+                    json.dumps(record.get("decision") or {}, ensure_ascii=False, default=str),
+                    json.dumps(record.get("tasks") or [], ensure_ascii=False, default=str),
+                    json.dumps(record.get("result") or {}, ensure_ascii=False, default=str),
+                    int(record.get("createdAt") or now_ms),
+                    now_ms,
+                ),
+            )
+            conn.execute(
+                """DELETE FROM multi_agent_runs WHERE status NOT IN ('queued','running','planning')
+                   AND run_id NOT IN (SELECT run_id FROM multi_agent_runs ORDER BY updated_at DESC LIMIT 40)"""
+            )
+
+    def get_multi_agent_run(self, run_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM multi_agent_runs WHERE run_id=?", (run_id,)).fetchone()
+        if row is None:
+            return None
+        return self._decode_multi_agent_row(row)
+
+    def list_multi_agent_runs(self, limit: int = 20) -> List[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM multi_agent_runs ORDER BY updated_at DESC LIMIT ?", (max(1, min(100, int(limit))),)
+            ).fetchall()
+        return [self._decode_multi_agent_row(r) for r in rows]
+
+    @staticmethod
+    def _decode_multi_agent_row(row: sqlite3.Row) -> Dict[str, Any]:
+        def _loads(s: str, default: Any) -> Any:
+            try:
+                return json.loads(s)
+            except Exception:
+                return default
+        return {
+            "runId": row["run_id"],
+            "objective": row["objective"],
+            "mode": row["mode"],
+            "status": row["status"],
+            "decision": _loads(row["decision_json"], {}),
+            "tasks": _loads(row["tasks_json"], []),
+            "result": _loads(row["result_json"], {}),
+            "createdAt": row["created_at"],
+            "updatedAt": row["updated_at"],
+        }
 
     def _find_duplicate(self, conn, category: str, clean: str, local_vec: List[float]) -> Optional[Dict[str, Any]]:
         """Return an existing memory that is the same fact, or None.

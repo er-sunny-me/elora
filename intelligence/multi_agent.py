@@ -1,0 +1,1214 @@
+"""Parallel Multi-Agent & Multi-Task DAG Execution Engine for Elora.
+
+Reuses Elora's existing provider orchestrator, memory store, PC controller,
+external agent caller, and approval policy without introducing heavy external
+orchestration dependencies.
+"""
+from collections import defaultdict, deque
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, field
+import json
+import logging
+import threading
+import time
+import uuid
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set
+
+import agent_caller
+import approval as approval_mod
+
+logger = logging.getLogger(__name__)
+
+EXECUTION_MODES = ("auto", "single", "multi_agent", "multi_task", "multi_model")
+
+TASK_STATES = (
+    "QUEUED",
+    "PLANNING",
+    "RUNNING",
+    "WAITING_FOR_DEPENDENCY",
+    "WAITING_FOR_APPROVAL",
+    "RETRYING",
+    "VERIFYING",
+    "COMPLETED",
+    "FAILED",
+    "CANCELLED",
+    "PAUSED",
+)
+
+MESSAGE_TYPES = (
+    "TASK_ASSIGNMENT",
+    "TASK_UPDATE",
+    "TOOL_REQUEST",
+    "TOOL_RESULT",
+    "INFORMATION_REQUEST",
+    "TASK_RESULT",
+    "ERROR_REPORT",
+    "REVIEW_REQUEST",
+    "APPROVAL_REQUEST",
+    "CANCELLATION_REQUEST",
+)
+
+AGENT_ROLES: Dict[str, Dict[str, Any]] = {
+    "supervisor": {
+        "label": "Supervisor Agent",
+        "description": "Coordinates agents, monitors progress, resolves conflicts, and reports verified outcomes.",
+        "allowedTools": frozenset({"discover_pc_agents", "inspect_user_intelligence", "list_projects_and_sessions", "get_screen_state"}),
+        "defaultModel": "gemini_flash",
+    },
+    "planner": {
+        "label": "Planner Agent",
+        "description": "Breaks complex goals into dependency-aware DAG subtasks.",
+        "allowedTools": frozenset({"list_directory", "read_file", "search_memory", "discover_pc_agents"}),
+        "defaultModel": "mercury",
+    },
+    "research": {
+        "label": "Research Agent",
+        "description": "Searches web/docs, compares sources, and returns grounded findings.",
+        "allowedTools": frozenset({"web_search", "research_brief", "fetch_webpage", "search_memory", "call_pc_agent", "discover_pc_agents", "read_file"}),
+        "defaultModel": "hermes_or_gemini",
+    },
+    "coding": {
+        "label": "Coding Agent",
+        "description": "Inspects source code, edits/writes authorized files, and integrates fixes.",
+        "allowedTools": frozenset({"list_directory", "read_file", "write_file", "run_powershell", "call_pc_agent", "discover_pc_agents", "list_projects_and_sessions"}),
+        "defaultModel": "mercury",
+    },
+    "tool_exec": {
+        "label": "Tool Execution Agent",
+        "description": "Runs approved desktop, browser, shell, and system automation tools.",
+        "allowedTools": frozenset({"run_powershell", "open_app", "open_url", "browser_open", "browser_snapshot", "browser_click", "browser_fill", "browser_get_text", "get_screen_state", "list_directory", "read_file", "write_file", "click_element", "click_screen_text", "type_text", "press_hotkey"}),
+        "defaultModel": "gemini_flash",
+    },
+    "testing": {
+        "label": "Testing Agent",
+        "description": "Runs automated tests/builds and validates actual command exit codes and behavior.",
+        "allowedTools": frozenset({"run_powershell", "read_file", "list_directory"}),
+        "defaultModel": "local_or_mercury",
+    },
+    "review": {
+        "label": "Review Agent",
+        "description": "Audits diffs, security, correctness, and architecture quality.",
+        "allowedTools": frozenset({"read_file", "list_directory"}),
+        "defaultModel": "mercury",
+    },
+    "judge": {
+        "label": "Judge Agent",
+        "description": "Verifies results against acceptance criteria, checks contradictions, and triggers bounded retries.",
+        "allowedTools": frozenset({"read_file", "list_directory", "get_screen_state"}),
+        "defaultModel": "gemini_flash",
+    },
+    "general": {
+        "label": "General Purpose Agent",
+        "description": "Handles lightweight miscellaneous tasks directly.",
+        "allowedTools": frozenset({"search_memory", "web_search", "get_system_status", "read_file", "list_directory"}),
+        "defaultModel": "local_heuristic",
+    },
+}
+
+
+DEFAULT_MODEL_REGISTRY: Dict[str, Dict[str, Any]] = {
+    "local_heuristic": {
+        "modelId": "local_heuristic",
+        "provider": "local",
+        "pricing": "free",
+        "contextWindow": 32768,
+        "supportsTools": False,
+        "supportsStructured": True,
+        "supportsVision": False,
+        "reasoning": "low",
+        "roles": ["general", "planner", "testing", "judge"],
+        "healthy": True,
+    },
+    "gemini_flash": {
+        "modelId": "gemini-2.5-flash",
+        "provider": "gemini",
+        "pricing": "free",
+        "contextWindow": 1000000,
+        "supportsTools": True,
+        "supportsStructured": True,
+        "supportsVision": True,
+        "reasoning": "medium",
+        "roles": ["supervisor", "research", "tool_exec", "judge"],
+        "healthy": True,
+    },
+    "mercury": {
+        "modelId": "mercury-3",
+        "provider": "mercury",
+        "pricing": "free",
+        "contextWindow": 128000,
+        "supportsTools": True,
+        "supportsStructured": True,
+        "supportsVision": False,
+        "reasoning": "high",
+        "roles": ["planner", "coding", "review", "research"],
+        "healthy": True,
+    },
+    "hermes": {
+        "modelId": "hermes-local",
+        "provider": "hermes",
+        "pricing": "free",
+        "contextWindow": 128000,
+        "supportsTools": True,
+        "supportsStructured": False,
+        "supportsVision": False,
+        "reasoning": "high",
+        "roles": ["research", "coding"],
+        "healthy": True,
+    },
+    "ollama_local": {
+        "modelId": "qwen2.5-coder",
+        "provider": "ollama",
+        "pricing": "free",
+        "contextWindow": 32768,
+        "supportsTools": True,
+        "supportsStructured": True,
+        "supportsVision": False,
+        "reasoning": "medium",
+        "roles": ["coding", "general", "review"],
+        "healthy": True,
+    },
+}
+
+
+@dataclass
+class MultiAgentConfig:
+    execution_mode: str = "auto"
+    free_only: bool = True
+    max_concurrent_agents: int = 3
+    max_concurrent_tasks: int = 4
+    max_model_calls_per_request: int = 12
+    max_retries_per_task: int = 2
+    max_delegation_depth: int = 2
+    task_verification: bool = True
+    dangerous_action_approval: bool = True
+    persistent_checkpoints: bool = True
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "executionMode": self.execution_mode,
+            "freeOnly": self.free_only,
+            "maxConcurrentAgents": self.max_concurrent_agents,
+            "maxConcurrentTasks": self.max_concurrent_tasks,
+            "maxModelCallsPerRequest": self.max_model_calls_per_request,
+            "maxRetriesPerTask": self.max_retries_per_task,
+            "maxDelegationDepth": self.max_delegation_depth,
+            "taskVerification": self.task_verification,
+            "dangerousActionApproval": self.dangerous_action_approval,
+            "persistentCheckpoints": self.persistent_checkpoints,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Optional[Dict[str, Any]]) -> "MultiAgentConfig":
+        d = data or {}
+        mode = str(d.get("executionMode", d.get("execution_mode", "auto")) or "auto").strip().lower()
+        if mode not in EXECUTION_MODES:
+            mode = "auto"
+        return cls(
+            execution_mode=mode,
+            free_only=bool(d.get("freeOnly", d.get("free_only", True))),
+            max_concurrent_agents=max(1, min(8, int(d.get("maxConcurrentAgents", 3) or 3))),
+            max_concurrent_tasks=max(1, min(12, int(d.get("maxConcurrentTasks", 4) or 4))),
+            max_model_calls_per_request=max(1, min(40, int(d.get("maxModelCallsPerRequest", 12) or 12))),
+            max_retries_per_task=max(0, min(5, int(d.get("maxRetriesPerTask", 2) or 2))),
+            max_delegation_depth=max(1, min(4, int(d.get("maxDelegationDepth", 2) or 2))),
+            task_verification=bool(d.get("taskVerification", True)),
+            dangerous_action_approval=bool(d.get("dangerousActionApproval", True)),
+            persistent_checkpoints=bool(d.get("persistentCheckpoints", True)),
+        )
+
+
+@dataclass
+class AgentMessage:
+    sender: str
+    receiver: str
+    task_id: str
+    message_type: str
+    payload: Dict[str, Any]
+    timestamp_ms: int = field(default_factory=lambda: int(time.time() * 1000))
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "sender": self.sender,
+            "receiver": self.receiver,
+            "taskId": self.task_id,
+            "messageType": self.message_type,
+            "payload": self.payload,
+            "timestampMs": self.timestamp_ms,
+        }
+
+
+class EventBus:
+    """In-process structured message bus for bounded inter-agent communication."""
+
+    def __init__(self, max_events: int = 250):
+        self._lock = threading.Lock()
+        self._messages: deque = deque(maxlen=max_events)
+        self._listeners: List[Callable[[Dict[str, Any]], None]] = []
+
+    def subscribe(self, fn: Callable[[Dict[str, Any]], None]) -> None:
+        with self._lock:
+            self._listeners.append(fn)
+
+    def publish(self, msg: AgentMessage) -> Dict[str, Any]:
+        if msg.message_type not in MESSAGE_TYPES:
+            raise ValueError(f"Unsupported agent message type: {msg.message_type}")
+        record = msg.to_dict()
+        with self._lock:
+            self._messages.append(record)
+            listeners = list(self._listeners)
+        for fn in listeners:
+            try:
+                fn(record)
+            except Exception as exc:
+                logger.warning("multi_agent event listener error: %s", exc)
+        return record
+
+    def recent(self, limit: int = 50) -> List[Dict[str, Any]]:
+        with self._lock:
+            return list(self._messages)[-max(1, limit):]
+
+
+class ModelManager:
+    """Unified Model Registry & capability-aware free-first selector."""
+
+    def __init__(self, orchestrator=None, registry: Optional[Dict[str, Dict[str, Any]]] = None):
+        self.orchestrator = orchestrator
+        self._lock = threading.Lock()
+        self.registry: Dict[str, Dict[str, Any]] = {
+            k: dict(v) for k, v in (registry or DEFAULT_MODEL_REGISTRY).items()
+        }
+        self._stats: Dict[str, Dict[str, Any]] = defaultdict(
+            lambda: {"calls": 0, "failures": 0, "avgLatencyMs": 0.0, "tokens": 0}
+        )
+
+    def register_model(self, key: str, spec: Dict[str, Any]) -> None:
+        with self._lock:
+            self.registry[key] = dict(spec)
+
+    def available_models(self, free_only: bool = True) -> List[Dict[str, Any]]:
+        matrix = self.orchestrator.get_routing_matrix() if self.orchestrator else {}
+        avail_map = matrix.get("availableProviders", {"local_heuristic": True})
+        out: List[Dict[str, Any]] = []
+        with self._lock:
+            for key, spec in self.registry.items():
+                pricing = str(spec.get("pricing", "unknown")).lower()
+                if free_only and pricing not in ("free", "local"):
+                    continue
+                prov = spec.get("provider", key)
+                is_up = bool(spec.get("healthy", True))
+                if prov in ("gemini", "mercury", "hermes"):
+                    is_up = is_up and bool(avail_map.get(prov, True))
+                if is_up:
+                    out.append({**spec, "key": key})
+        return out
+
+    def select_model(
+        self,
+        role: str,
+        free_only: bool = True,
+        requires_tools: bool = False,
+        requires_vision: bool = False,
+        requested: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            if requested and requested in self.registry:
+                spec = self.registry[requested]
+                pricing = str(spec.get("pricing", "unknown")).lower()
+                if free_only and pricing not in ("free", "local"):
+                    raise PermissionError(
+                        f"FREE_ONLY mode blocked model '{requested}' (pricing={pricing})."
+                    )
+                return {**spec, "key": requested}
+
+        candidates = self.available_models(free_only=free_only)
+        filtered = [
+            c for c in candidates
+            if (not requires_tools or c.get("supportsTools"))
+            and (not requires_vision or c.get("supportsVision"))
+        ] or candidates
+        role_matches = [c for c in filtered if role in (c.get("roles") or [])]
+        pool = role_matches or filtered
+        if not pool:
+            if free_only:
+                raise RuntimeError("No free-tier or local model is currently available.")
+            raise RuntimeError("No healthy model is currently available.")
+        # Prefer highest reasoning for planner/coding/review/research, lightweight for general/testing
+        rank = {"high": 3, "medium": 2, "low": 1}
+        prefer_light = role in ("general", "testing")
+        pool.sort(
+            key=lambda m: (
+                -rank.get(str(m.get("reasoning", "low")), 1)
+                if not prefer_light
+                else rank.get(str(m.get("reasoning", "low")), 1)
+            )
+        )
+        return pool[0]
+
+    def record_usage(self, model_key: str, ok: bool, latency_ms: float, tokens: int = 0) -> None:
+        with self._lock:
+            st = self._stats[model_key]
+            st["calls"] += 1
+            if not ok:
+                st["failures"] += 1
+            n = st["calls"]
+            st["avgLatencyMs"] = round(((st["avgLatencyMs"] * (n - 1)) + latency_ms) / n, 1)
+            st["tokens"] += max(0, int(tokens))
+
+    def get_usage(self) -> Dict[str, Dict[str, Any]]:
+        with self._lock:
+            return {k: dict(v) for k, v in self._stats.items()}
+
+
+class PolicyEngine:
+    """Deterministic guardrails enforced outside the LLM."""
+
+    def __init__(self, config: MultiAgentConfig, approval_level_getter: Optional[Callable[[], str]] = None):
+        self.config = config
+        self.approval_level_getter = approval_level_getter or (lambda: "balanced")
+
+    def check_model_allowed(self, model_spec: Dict[str, Any]) -> None:
+        pricing = str(model_spec.get("pricing", "unknown")).lower()
+        if self.config.free_only and pricing not in ("free", "local"):
+            raise PermissionError(
+                f"FREE_ONLY policy rejected model '{model_spec.get('modelId')}' (pricing={pricing})."
+            )
+
+    def check_tool_allowed(self, role: str, tool_name: str, args: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        role_spec = AGENT_ROLES.get(role) or AGENT_ROLES["general"]
+        allowed: Iterable[str] = role_spec.get("allowedTools") or ()
+        if tool_name not in allowed:
+            return {
+                "allowed": False,
+                "reason": f"Agent role '{role}' is not authorized to call tool '{tool_name}'.",
+            }
+        level = self.approval_level_getter()
+        if self.config.dangerous_action_approval and level != "full_access":
+            if approval_mod.is_destructive(tool_name, args or {}):
+                return {
+                    "allowed": False,
+                    "requiresApproval": True,
+                    "reason": f"Destructive tool '{tool_name}' requires explicit user approval.",
+                }
+        return {"allowed": True}
+
+
+class DecisionEngine:
+    """Selects execution mode, agents, models, and task DAG dependencies."""
+
+    _COMPLEX_KEYWORDS = (
+        "research", "fix", "bug", "test", "review", "build", "create", "compare",
+        "refactor", "document", "docs", "multi", "parallel", "audit", "configure",
+        "setup", "implement", "check", "analyze", "analyse",
+    )
+
+    def __init__(self, orchestrator=None, model_manager: Optional[ModelManager] = None):
+        self.orchestrator = orchestrator
+        self.model_manager = model_manager or ModelManager(orchestrator)
+
+    @staticmethod
+    def _validate_decision(raw: Dict[str, Any]) -> Dict[str, Any]:
+        required_keys = (
+            "request_id",
+            "intent",
+            "complexity",
+            "execution_mode",
+            "selected_agents",
+            "selected_models",
+            "required_tools",
+            "task_dependencies",
+            "estimated_tokens",
+            "estimated_cost",
+            "risk_level",
+            "requires_approval",
+            "routing_reason",
+        )
+        for k in required_keys:
+            if k not in raw:
+                raise ValueError(f"Decision missing required key: {k}")
+        if raw["execution_mode"] not in EXECUTION_MODES:
+            raise ValueError(f"Invalid execution_mode: {raw['execution_mode']}")
+        if not isinstance(raw["selected_agents"], list) or not raw["selected_agents"]:
+            raise ValueError("selected_agents must be a non-empty list")
+        if not isinstance(raw["task_dependencies"], dict):
+            raise ValueError("task_dependencies must be a dict")
+        return raw
+
+    def decide(
+        self,
+        objective: str,
+        requested_mode: str = "auto",
+        free_only: bool = True,
+        use_llm_router: bool = False,
+    ) -> Dict[str, Any]:
+        clean = (objective or "").strip()
+        req_id = f"req_{uuid.uuid4().hex[:10]}"
+        mode = requested_mode if requested_mode in EXECUTION_MODES else "auto"
+
+        if use_llm_router and self.orchestrator is not None and mode == "auto" and len(clean.split()) >= 6:
+            try:
+                llm_out = self.orchestrator.run_subtask(
+                    "context_analysis",
+                    (
+                        "Return ONLY valid JSON with keys: request_id, intent, complexity (low|medium|high), "
+                        "execution_mode (single|multi_agent|multi_task|multi_model), selected_agents, "
+                        "selected_models, required_tools, task_dependencies, estimated_tokens, estimated_cost, "
+                        "risk_level (low|medium|high), requires_approval, routing_reason. "
+                        f"Request: {clean}"
+                    ),
+                    lambda _: {},
+                    use_llm=True,
+                    retries=0,
+                )
+                txt = str((llm_out.get("result") or {}).get("text") or "").strip()
+                if txt:
+                    start = txt.find("{")
+                    end = txt.rfind("}")
+                    if start != -1 and end > start:
+                        parsed = json.loads(txt[start : end + 1])
+                        parsed.setdefault("request_id", req_id)
+                        return self._validate_decision(parsed)
+            except Exception as exc:
+                logger.info("DecisionEngine LLM fallback to deterministic rules: %s", exc)
+
+        return self._deterministic_decide(clean, req_id, mode, free_only=free_only)
+
+    def _deterministic_decide(self, clean: str, req_id: str, mode: str, free_only: bool) -> Dict[str, Any]:
+        low = clean.lower()
+        words = low.split()
+        wants_research = any(k in low for k in ("research", "search", "compare", "find out", "docs", "documentation"))
+        wants_code = any(k in low for k in ("fix", "bug", "code", "implement", "refactor", "script", "feature", "file"))
+        wants_test = any(k in low for k in ("test", "verify", "check", "pytest", "unittest", "build"))
+        wants_review = any(k in low for k in ("review", "audit", "security", "judge"))
+        multi_parts = (" and " in low or "," in low or ";" in low or "aur" in words)
+        is_simple = (
+            mode == "single"
+            or (
+                mode == "auto"
+                and len(words) <= 7
+                and not multi_parts
+                and sum([wants_research, wants_code, wants_test, wants_review]) <= 1
+            )
+        )
+
+        if is_simple and mode != "multi_agent":
+            chosen_mode = "single"
+            role = "research" if wants_research else ("coding" if wants_code else "general")
+            selected_agents = [role]
+            deps: Dict[str, List[str]] = {"t1": []}
+            complexity = "low"
+            reason = "Simple single-intent request routed directly to one agent."
+        elif mode == "multi_model":
+            chosen_mode = "multi_model"
+            selected_agents = ["research", "review", "judge"]
+            deps = {"t1": [], "t2": [], "t3": ["t1", "t2"]}
+            complexity = "high"
+            reason = "Multi-model comparison with independent Judge verification."
+        elif mode == "multi_task":
+            chosen_mode = "multi_task"
+            selected_agents = ["research", "coding"]
+            deps = {"t1": [], "t2": []}
+            complexity = "medium"
+            reason = "Independent tasks scheduled concurrently."
+        else:
+            chosen_mode = "multi_agent"
+            selected_agents = []
+            if wants_research:
+                selected_agents.append("research")
+            if wants_code or not selected_agents:
+                selected_agents.append("coding")
+            if wants_test:
+                selected_agents.append("testing")
+            if wants_review or len(selected_agents) >= 2:
+                selected_agents.append("judge")
+            deps = {}
+            complexity = "high" if len(selected_agents) >= 3 else "medium"
+            reason = "Complex/multi-step objective routed to specialized parallel DAG agents."
+
+        selected_models: Dict[str, str] = {}
+        avail = self.model_manager.available_models(free_only=free_only)
+        used_in_mm: Set[str] = set()
+        for role in selected_agents:
+            try:
+                m = self.model_manager.select_model(role, free_only=free_only)
+                chosen_key = m["key"]
+                if chosen_mode == "multi_model" and chosen_key in used_in_mm:
+                    alt = next((a["key"] for a in avail if a["key"] not in used_in_mm), None)
+                    if alt is not None:
+                        chosen_key = alt
+                selected_models[role] = chosen_key
+                used_in_mm.add(chosen_key)
+            except Exception:
+                selected_models[role] = "local_heuristic"
+
+        req_tools: List[str] = []
+        for role in selected_agents:
+            req_tools.extend(sorted(AGENT_ROLES.get(role, {}).get("allowedTools", ()))[:3])
+
+        risk = "medium" if (wants_code or "powershell" in low or "delete" in low) else "low"
+        return self._validate_decision(
+            {
+                "request_id": req_id,
+                "intent": "coding_and_verification" if wants_code else ("research" if wants_research else "general_task"),
+                "complexity": complexity,
+                "execution_mode": chosen_mode,
+                "selected_agents": selected_agents,
+                "selected_models": selected_models,
+                "required_tools": sorted(set(req_tools)),
+                "task_dependencies": deps,
+                "estimated_tokens": 450 if complexity == "low" else (1800 if complexity == "medium" else 3500),
+                "estimated_cost": 0.0 if free_only else 0.01,
+                "risk_level": risk,
+                "requires_approval": "delete" in low or "format" in low,
+                "routing_reason": reason,
+            }
+        )
+
+
+def enhance_voice_prompt(
+    raw_request: str,
+    screen_context: str = "",
+    memory_context: str = "",
+    working_dir: str = "",
+    acceptance_criteria: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Transform a raw conversational/Hinglish voice utterance into a crisp multi-agent prompt."""
+    clean = (raw_request or "").strip()
+    criteria = [str(c).strip() for c in (acceptance_criteria or []) if str(c).strip()]
+    if not criteria:
+        criteria = [
+            "Gather current system/repo facts before mutating anything.",
+            "Execute changes cleanly with least-privilege tools.",
+            "Verify final output/tests and report only actual observed results.",
+        ]
+    sections = [f"Objective: {clean}"]
+    if working_dir:
+        sections.append(f"Workspace / Folder: {working_dir}")
+    if screen_context:
+        sections.append(f"Live Screen Context: {screen_context[:500]}")
+    if memory_context:
+        sections.append(f"Relevant Memory: {memory_context[:600]}")
+    sections.append("Acceptance Criteria:\n- " + "\n- ".join(criteria))
+    return {
+        "rawRequest": clean,
+        "enhancedPrompt": "\n\n".join(sections),
+        "acceptanceCriteria": criteria,
+    }
+
+
+def validate_dag(tasks: List[Dict[str, Any]]) -> List[str]:
+    """Validate dependencies and detect cycles via Kahn's topological sort."""
+    by_id = {t["taskId"]: t for t in tasks}
+    indegree: Dict[str, int] = {t["taskId"]: 0 for t in tasks}
+    children: Dict[str, List[str]] = defaultdict(list)
+
+    for t in tasks:
+        tid = t["taskId"]
+        for dep in t.get("dependencies") or []:
+            if dep not in by_id:
+                raise ValueError(f"Task '{tid}' depends on unknown task '{dep}'")
+            if dep == tid:
+                raise ValueError(f"Circular self-dependency on task '{tid}'")
+            indegree[tid] += 1
+            children[dep].append(tid)
+
+    q = deque([tid for tid, deg in indegree.items() if deg == 0])
+    order: List[str] = []
+    while q:
+        cur = q.popleft()
+        order.append(cur)
+        for nxt in children[cur]:
+            indegree[nxt] -= 1
+            if indegree[nxt] == 0:
+                q.append(nxt)
+
+    if len(order) != len(tasks):
+        raise ValueError("Circular dependency detected in task DAG")
+    return order
+
+
+class MultiAgentCoordinator:
+    """Coordinates DecisionEngine, PolicyEngine, DAG parallel execution, Verification, and Checkpoints."""
+
+    def __init__(
+        self,
+        orchestrator=None,
+        memory_store=None,
+        controller=None,
+        settings_getter: Optional[Callable[[], Any]] = None,
+        on_update: Optional[Callable[[Dict[str, Any]], None]] = None,
+        config: Optional[MultiAgentConfig] = None,
+    ):
+        self.orchestrator = orchestrator
+        self.memory_store = memory_store
+        self.controller = controller
+        self.settings_getter = settings_getter
+        self.on_update = on_update
+        self.config = config or MultiAgentConfig()
+        self.event_bus = EventBus()
+        self.model_manager = ModelManager(orchestrator)
+        self.decision_engine = DecisionEngine(orchestrator, self.model_manager)
+        self.policy = PolicyEngine(
+            self.config,
+            approval_level_getter=lambda: getattr(self.settings_getter(), "approval_level", "balanced")
+            if self.settings_getter
+            else "balanced",
+        )
+        self._lock = threading.RLock()
+        self._runs: Dict[str, Dict[str, Any]] = {}
+        self._cancel_flags: Dict[str, threading.Event] = {}
+        self._dynamic_agents: Dict[str, Dict[str, Any]] = {}
+        self._custom_executors: Dict[str, Callable[[Dict[str, Any], Dict[str, Any]], Dict[str, Any]]] = {}
+
+    def register_dynamic_agent(self, role_id: str, spec: Dict[str, Any]) -> None:
+        with self._lock:
+            self._dynamic_agents[role_id] = dict(spec)
+
+    def register_executor(
+        self, role: str, fn: Callable[[Dict[str, Any], Dict[str, Any]], Dict[str, Any]]
+    ) -> None:
+        """Allow tests or callers to bind custom execution logic per agent role."""
+        with self._lock:
+            self._custom_executors[role] = fn
+
+    def update_config(self, patch: Dict[str, Any]) -> Dict[str, Any]:
+        merged = {**self.config.to_dict(), **(patch or {})}
+        self.config = MultiAgentConfig.from_dict(merged)
+        self.policy.config = self.config
+        return self.config.to_dict()
+
+    def build_default_dag(self, objective: str, decision: Dict[str, Any], parent_run_id: str) -> List[Dict[str, Any]]:
+        mode = decision["execution_mode"]
+        agents = decision["selected_agents"]
+        models = decision["selected_models"]
+        now_ms = int(time.time() * 1000)
+
+        if mode == "single":
+            role = agents[0]
+            return [
+                {
+                    "taskId": "t1",
+                    "parentTaskId": parent_run_id,
+                    "sessionId": parent_run_id,
+                    "objective": objective,
+                    "assignedAgent": role,
+                    "assignedModel": models.get(role, "local_heuristic"),
+                    "dependencies": [],
+                    "priority": 1,
+                    "status": "QUEUED",
+                    "timeoutSec": 90,
+                    "retryCount": 0,
+                    "progress": 0,
+                    "input": {"objective": objective},
+                    "output": None,
+                    "error": None,
+                    "createdAt": now_ms,
+                    "updatedAt": now_ms,
+                    "resourceUsage": {"modelCalls": 0, "latencyMs": 0},
+                }
+            ]
+
+        if mode == "multi_model":
+            return [
+                {
+                    "taskId": "m1",
+                    "parentTaskId": parent_run_id,
+                    "sessionId": parent_run_id,
+                    "objective": f"[Research Angle] {objective}",
+                    "assignedAgent": "research",
+                    "assignedModel": models.get("research", "gemini_flash"),
+                    "dependencies": [],
+                    "priority": 1,
+                    "status": "QUEUED",
+                    "timeoutSec": 90,
+                    "retryCount": 0,
+                    "progress": 0,
+                    "input": {"objective": objective},
+                    "output": None,
+                    "error": None,
+                    "createdAt": now_ms,
+                    "updatedAt": now_ms,
+                    "resourceUsage": {"modelCalls": 0, "latencyMs": 0},
+                },
+                {
+                    "taskId": "m2",
+                    "parentTaskId": parent_run_id,
+                    "sessionId": parent_run_id,
+                    "objective": f"[Review Angle] {objective}",
+                    "assignedAgent": "review",
+                    "assignedModel": models.get("review", "mercury"),
+                    "dependencies": [],
+                    "priority": 1,
+                    "status": "QUEUED",
+                    "timeoutSec": 90,
+                    "retryCount": 0,
+                    "progress": 0,
+                    "input": {"objective": objective},
+                    "output": None,
+                    "error": None,
+                    "createdAt": now_ms,
+                    "updatedAt": now_ms,
+                    "resourceUsage": {"modelCalls": 0, "latencyMs": 0},
+                },
+                {
+                    "taskId": "judge",
+                    "parentTaskId": parent_run_id,
+                    "sessionId": parent_run_id,
+                    "objective": f"Verify and synthesize best verified output for: {objective}",
+                    "assignedAgent": "judge",
+                    "assignedModel": models.get("judge", "gemini_flash"),
+                    "dependencies": ["m1", "m2"],
+                    "priority": 2,
+                    "status": "WAITING_FOR_DEPENDENCY",
+                    "timeoutSec": 90,
+                    "retryCount": 0,
+                    "progress": 0,
+                    "input": {"objective": objective},
+                    "output": None,
+                    "error": None,
+                    "createdAt": now_ms,
+                    "updatedAt": now_ms,
+                    "resourceUsage": {"modelCalls": 0, "latencyMs": 0},
+                },
+            ]
+
+        # Multi-agent or multi-task DAG: Stage 1 parallel discovery/research/coding -> Stage 2 testing -> Stage 3 judge
+        tasks: List[Dict[str, Any]] = []
+        stage1_ids: List[str] = []
+        if "research" in agents:
+            tid = "research_stage"
+            stage1_ids.append(tid)
+            tasks.append(
+                self._make_task(tid, parent_run_id, f"Gather sources & context: {objective}", "research", models.get("research", "hermes"), [], 1, now_ms)
+            )
+        if "coding" in agents:
+            tid = "coding_stage"
+            # If both research and coding are present in multi_agent, coding can run after research or parallel in multi_task
+            deps = list(stage1_ids) if (mode == "multi_agent" and stage1_ids) else []
+            tasks.append(
+                self._make_task(tid, parent_run_id, f"Inspect & implement changes: {objective}", "coding", models.get("coding", "mercury"), deps, 2, now_ms)
+            )
+            stage1_ids = [tid]
+        elif not stage1_ids:
+            role = agents[0]
+            tid = f"{role}_stage"
+            tasks.append(
+                self._make_task(tid, parent_run_id, objective, role, models.get(role, "local_heuristic"), [], 1, now_ms)
+            )
+            stage1_ids = [tid]
+
+        if "testing" in agents:
+            tid = "testing_stage"
+            tasks.append(
+                self._make_task(tid, parent_run_id, f"Verify & test changes: {objective}", "testing", models.get("testing", "local_heuristic"), list(stage1_ids), 3, now_ms)
+            )
+            stage1_ids = [tid]
+
+        if "judge" in agents:
+            tasks.append(
+                self._make_task("judge_stage", parent_run_id, f"Final Judge verification: {objective}", "judge", models.get("judge", "gemini_flash"), list(stage1_ids), 4, now_ms)
+            )
+        return tasks
+
+    @staticmethod
+    def _make_task(
+        task_id: str,
+        parent_id: str,
+        objective: str,
+        role: str,
+        model: str,
+        dependencies: List[str],
+        priority: int,
+        now_ms: int,
+    ) -> Dict[str, Any]:
+        return {
+            "taskId": task_id,
+            "parentTaskId": parent_id,
+            "sessionId": parent_id,
+            "objective": objective,
+            "assignedAgent": role,
+            "assignedModel": model,
+            "dependencies": dependencies,
+            "priority": priority,
+            "status": "WAITING_FOR_DEPENDENCY" if dependencies else "QUEUED",
+            "timeoutSec": 90,
+            "retryCount": 0,
+            "progress": 0,
+            "input": {"objective": objective},
+            "output": None,
+            "error": None,
+            "createdAt": now_ms,
+            "updatedAt": now_ms,
+            "resourceUsage": {"modelCalls": 0, "latencyMs": 0},
+        }
+
+    def execute_tool_guarded(self, role: str, tool_name: str, args: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        gate = self.policy.check_tool_allowed(role, tool_name, args)
+        if not gate.get("allowed"):
+            return {"ok": False, "blocked": True, "error": gate.get("reason", "Unauthorized tool")}
+        if self.controller is None:
+            return {"ok": False, "error": "Controller unavailable"}
+        return self.controller.execute(tool_name, args or {})
+
+    def _default_execute_node(
+        self,
+        task: Dict[str, Any],
+        dep_outputs: Dict[str, Any],
+        model_calls_counter: List[int],
+    ) -> Dict[str, Any]:
+        role = task["assignedAgent"]
+        with self._lock:
+            custom = self._custom_executors.get(role)
+        if custom is not None:
+            return custom(task, dep_outputs)
+
+        model_key = task["assignedModel"]
+        spec = self.model_manager.registry.get(model_key, {"modelId": model_key, "pricing": "free"})
+        self.policy.check_model_allowed(spec)
+
+        with self._lock:
+            if model_calls_counter[0] >= self.config.max_model_calls_per_request:
+                raise RuntimeError(
+                    f"Max model call budget ({self.config.max_model_calls_per_request}) exceeded."
+                )
+            model_calls_counter[0] += 1
+
+        prompt_text = task["objective"]
+        if dep_outputs:
+            summary_ctx = json.dumps(dep_outputs, ensure_ascii=False, default=str)[:2000]
+            prompt_text = f"{prompt_text}\n\nPrior Dependency Outputs:\n{summary_ctx}"
+
+        if role == "research" and self.controller is not None:
+            # Prefer local Hermes if installed, else built-in web_search/research_brief
+            res = self.execute_tool_guarded(role, "discover_pc_agents", {"taskType": "research"})
+            if res.get("hermesInstalled"):
+                agent_res = self.execute_tool_guarded(
+                    role, "call_pc_agent", {"agent": "hermes", "taskType": "research", "prompt": prompt_text}
+                )
+                return {"ok": bool(agent_res.get("ok")), "provider": "hermes", "data": agent_res}
+            search_res = self.execute_tool_guarded(role, "web_search", {"query": task["objective"][:180]})
+            if search_res.get("ok"):
+                return {"ok": True, "provider": "web_search", "data": search_res}
+
+        if role == "judge":
+            failed_deps = [k for k, v in dep_outputs.items() if isinstance(v, dict) and not v.get("ok", True)]
+            return {
+                "ok": len(failed_deps) == 0,
+                "verified": len(failed_deps) == 0,
+                "failedDependencies": failed_deps,
+                "summary": "All prerequisite outputs verified." if not failed_deps else f"Blocked by failed steps: {', '.join(failed_deps)}",
+            }
+
+        if self.orchestrator is not None and model_key != "local_heuristic":
+            capability = "deep_analysis" if role in ("research", "coding", "review") else "context_analysis"
+            sub = self.orchestrator.run_subtask(
+                capability,
+                prompt_text,
+                lambda txt: {"summary": f"[{role}] analyzed: {txt[:140]}", "confidence": 0.75},
+                use_llm=(model_key in ("mercury", "gemini_flash", "hermes")),
+                retries=min(1, self.config.max_retries_per_task),
+            )
+            return {
+                "ok": bool(sub.get("ok", True)),
+                "provider": sub.get("provider", model_key),
+                "data": sub.get("result"),
+            }
+
+        return {"ok": True, "provider": "local_heuristic", "summary": f"[{role}] completed: {task['objective'][:140]}"}
+
+    def run(
+        self,
+        objective: str,
+        mode: Optional[str] = None,
+        custom_tasks: Optional[List[Dict[str, Any]]] = None,
+        voice_enhanced: Optional[Dict[str, Any]] = None,
+        background: bool = False,
+        run_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Plan and execute a multi-agent DAG run (synchronously or in background)."""
+        rid = run_id or f"ma_{uuid.uuid4().hex[:10]}"
+        eff_mode = mode if (mode in EXECUTION_MODES) else self.config.execution_mode
+        decision = self.decision_engine.decide(
+            objective,
+            requested_mode=eff_mode,
+            free_only=self.config.free_only,
+        )
+        tasks = [dict(t) for t in custom_tasks] if custom_tasks else self.build_default_dag(objective, decision, rid)
+        validate_dag(tasks)
+
+        now_ms = int(time.time() * 1000)
+        record: Dict[str, Any] = {
+            "runId": rid,
+            "objective": objective,
+            "mode": decision["execution_mode"],
+            "freeOnly": self.config.free_only,
+            "status": "RUNNING",
+            "decision": decision,
+            "voiceEnhanced": voice_enhanced or {},
+            "tasks": tasks,
+            "result": {},
+            "createdAt": now_ms,
+            "updatedAt": now_ms,
+        }
+        cancel_ev = threading.Event()
+        with self._lock:
+            self._runs[rid] = record
+            self._cancel_flags[rid] = cancel_ev
+        self._checkpoint(record)
+
+        if background:
+            t = threading.Thread(target=self._execute_dag, args=(rid,), daemon=True, name=f"RoseMultiAgent-{rid}")
+            t.start()
+            return self.get_run(rid) or record
+
+        self._execute_dag(rid)
+        return self.get_run(rid) or record
+
+    def resume_run(self, run_id: str) -> Dict[str, Any]:
+        """Resume from SQLite checkpoint without re-running already COMPLETED nodes."""
+        rec = self.get_run(run_id)
+        if rec is None and self.memory_store is not None:
+            rec = self.memory_store.get_multi_agent_run(run_id)
+            if rec is not None:
+                with self._lock:
+                    self._runs[run_id] = rec
+                    self._cancel_flags[run_id] = threading.Event()
+        if rec is None:
+            raise ValueError(f"Unknown multi-agent run: {run_id}")
+        validate_dag(rec["tasks"])
+        for t in rec["tasks"]:
+            if t["status"] in ("FAILED", "CANCELLED", "PAUSED", "RUNNING", "RETRYING", "VERIFYING"):
+                t["status"] = "WAITING_FOR_DEPENDENCY" if t.get("dependencies") else "QUEUED"
+                t["error"] = None
+        rec["status"] = "RUNNING"
+        with self._lock:
+            self._runs[run_id] = rec
+            self._cancel_flags[run_id] = threading.Event()
+        self._checkpoint(rec)
+        self._execute_dag(run_id)
+        return self.get_run(run_id) or rec
+
+    def cancel_run(self, run_id: str) -> bool:
+        with self._lock:
+            ev = self._cancel_flags.get(run_id)
+            rec = self._runs.get(run_id)
+            if ev:
+                ev.set()
+            if rec:
+                rec["status"] = "CANCELLED"
+                for t in rec["tasks"]:
+                    if t["status"] in ("QUEUED", "WAITING_FOR_DEPENDENCY", "RUNNING", "RETRYING"):
+                        t["status"] = "CANCELLED"
+                        t["error"] = "Cancelled by user"
+                self._checkpoint(rec)
+                self.event_bus.publish(
+                    AgentMessage("supervisor", "all", run_id, "CANCELLATION_REQUEST", {"runId": run_id})
+                )
+                return True
+        return False
+
+    def _checkpoint(self, record: Dict[str, Any]) -> None:
+        record["updatedAt"] = int(time.time() * 1000)
+        if self.config.persistent_checkpoints and self.memory_store is not None:
+            try:
+                self.memory_store.save_multi_agent_run(record)
+            except Exception as exc:
+                logger.warning("multi_agent checkpoint failed: %s", exc)
+        if self.on_update is not None:
+            try:
+                self.on_update(self._public_record(record))
+            except Exception as exc:
+                logger.warning("multi_agent on_update failed: %s", exc)
+
+    def _execute_dag(self, run_id: str) -> None:
+        with self._lock:
+            rec = self._runs[run_id]
+            cancel_ev = self._cancel_flags[run_id]
+        tasks_by_id = {t["taskId"]: t for t in rec["tasks"]}
+        model_calls = [0]
+        max_workers = max(1, min(self.config.max_concurrent_tasks, self.config.max_concurrent_agents))
+
+        with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix=f"ma_{run_id}") as pool:
+            inflight: Dict[Future, str] = {}
+            while True:
+                if cancel_ev.is_set():
+                    for fut in inflight:
+                        fut.cancel()
+                    rec["status"] = "CANCELLED"
+                    self._checkpoint(rec)
+                    return
+
+                # Update dependency readiness & propagate upstream failures without killing unrelated branches
+                for t in rec["tasks"]:
+                    if t["status"] == "COMPLETED":
+                        continue
+                    deps = t.get("dependencies") or []
+                    failed_deps = [d for d in deps if tasks_by_id[d]["status"] in ("FAILED", "CANCELLED")]
+                    if failed_deps and t["status"] in ("QUEUED", "WAITING_FOR_DEPENDENCY"):
+                        t["status"] = "FAILED"
+                        t["error"] = f"Blocked by failed dependency: {', '.join(failed_deps)}"
+                        t["updatedAt"] = int(time.time() * 1000)
+                        continue
+                    if t["status"] == "WAITING_FOR_DEPENDENCY" and all(tasks_by_id[d]["status"] == "COMPLETED" for d in deps):
+                        t["status"] = "QUEUED"
+
+                # Submit ready tasks up to worker capacity
+                ready = [
+                    t for t in rec["tasks"]
+                    if t["status"] == "QUEUED" and t["taskId"] not in inflight.values()
+                ]
+                ready.sort(key=lambda x: x.get("priority", 1))
+                for t in ready:
+                    if len(inflight) >= max_workers:
+                        break
+                    t["status"] = "RUNNING"
+                    t["progress"] = 25
+                    t["updatedAt"] = int(time.time() * 1000)
+                    self.event_bus.publish(
+                        AgentMessage("supervisor", t["assignedAgent"], t["taskId"], "TASK_ASSIGNMENT", {"objective": t["objective"]})
+                    )
+                    dep_outputs = {d: tasks_by_id[d].get("output") for d in (t.get("dependencies") or [])}
+                    fut = pool.submit(self._run_node_with_retry, t, dep_outputs, model_calls, cancel_ev)
+                    inflight[fut] = t["taskId"]
+
+                if ready:
+                    self._checkpoint(rec)
+
+                if not inflight:
+                    break
+
+                # Wait for at least one running task to finish
+                done_futs = []
+                while not done_futs:
+                    if cancel_ev.is_set():
+                        break
+                    done_futs = [f for f in inflight if f.done()]
+                    if not done_futs:
+                        time.sleep(0.02)
+
+                for fut in done_futs:
+                    tid = inflight.pop(fut)
+                    t = tasks_by_id[tid]
+                    try:
+                        fut.result()
+                    except Exception as exc:
+                        t["status"] = "FAILED"
+                        t["error"] = str(exc)
+                    self._checkpoint(rec)
+
+        statuses = {t["status"] for t in rec["tasks"]}
+        if cancel_ev.is_set() or "CANCELLED" in statuses:
+            rec["status"] = "CANCELLED"
+        elif statuses == {"COMPLETED"}:
+            rec["status"] = "COMPLETED"
+        elif "COMPLETED" in statuses:
+            rec["status"] = "PARTIAL"
+        else:
+            rec["status"] = "FAILED"
+
+        rec["result"] = {
+            "completedCount": sum(1 for t in rec["tasks"] if t["status"] == "COMPLETED"),
+            "failedCount": sum(1 for t in rec["tasks"] if t["status"] == "FAILED"),
+            "totalTasks": len(rec["tasks"]),
+            "modelCalls": model_calls[0],
+            "outputs": {t["taskId"]: t.get("output") for t in rec["tasks"] if t.get("output") is not None},
+        }
+        self._checkpoint(rec)
+
+    def _run_node_with_retry(
+        self,
+        task: Dict[str, Any],
+        dep_outputs: Dict[str, Any],
+        model_calls: List[int],
+        cancel_ev: threading.Event,
+    ) -> None:
+        max_attempts = 1 + int(self.config.max_retries_per_task)
+        last_err = ""
+        t0 = time.perf_counter()
+
+        for attempt in range(1, max_attempts + 1):
+            if cancel_ev.is_set():
+                task["status"] = "CANCELLED"
+                task["error"] = "Cancelled"
+                return
+            if attempt > 1:
+                task["status"] = "RETRYING"
+                task["retryCount"] = attempt - 1
+                task["updatedAt"] = int(time.time() * 1000)
+            try:
+                out = self._default_execute_node(task, dep_outputs, model_calls)
+                latency_ms = round((time.perf_counter() - t0) * 1000, 1)
+                task["resourceUsage"]["latencyMs"] = latency_ms
+                task["resourceUsage"]["modelCalls"] = attempt
+                self.model_manager.record_usage(task["assignedModel"], bool(out.get("ok", True)), latency_ms)
+
+                if isinstance(out, dict) and out.get("ok") is False:
+                    last_err = str(out.get("error") or out.get("summary") or "Task returned ok=False")
+                    if out.get("blocked"):
+                        task["status"] = "FAILED"
+                        task["error"] = last_err
+                        task["output"] = out
+                        return
+                    continue
+
+                if self.config.task_verification:
+                    task["status"] = "VERIFYING"
+                    task["progress"] = 85
+                    if isinstance(out, dict) and out.get("verified") is False:
+                        last_err = str(out.get("verificationNote") or "Verification failed")
+                        continue
+
+                task["output"] = out
+                task["status"] = "COMPLETED"
+                task["progress"] = 100
+                task["error"] = None
+                task["updatedAt"] = int(time.time() * 1000)
+                self.event_bus.publish(
+                    AgentMessage(task["assignedAgent"], "supervisor", task["taskId"], "TASK_RESULT", {"ok": True})
+                )
+                return
+            except PermissionError as pe:
+                task["status"] = "FAILED"
+                task["error"] = str(pe)
+                self.model_manager.record_usage(task["assignedModel"], False, round((time.perf_counter() - t0) * 1000, 1))
+                return
+            except Exception as exc:
+                last_err = str(exc)
+                self.model_manager.record_usage(task["assignedModel"], False, round((time.perf_counter() - t0) * 1000, 1))
+                self.event_bus.publish(
+                    AgentMessage(task["assignedAgent"], "supervisor", task["taskId"], "ERROR_REPORT", {"error": last_err, "attempt": attempt})
+                )
+
+        task["status"] = "FAILED"
+        task["error"] = last_err or "Task failed after bounded retries"
+        task["updatedAt"] = int(time.time() * 1000)
+
+    @staticmethod
+    def _public_record(rec: Dict[str, Any]) -> Dict[str, Any]:
+        return json.loads(json.dumps(rec, default=str))
+
+    def get_run(self, run_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            rec = self._runs.get(run_id)
+            return self._public_record(rec) if rec else None
+
+    def get_overview(self) -> Dict[str, Any]:
+        with self._lock:
+            runs = [self._public_record(r) for r in list(self._runs.values())[-15:]]
+        runs.reverse()
+        if not runs and self.memory_store is not None:
+            try:
+                runs = self.memory_store.list_multi_agent_runs(15)
+            except Exception:
+                pass
+        return {
+            "config": self.config.to_dict(),
+            "roles": {
+                k: {"label": v["label"], "description": v["description"], "defaultModel": v["defaultModel"]}
+                for k, v in AGENT_ROLES.items()
+            },
+            "availableModels": self.model_manager.available_models(free_only=self.config.free_only),
+            "modelUsage": self.model_manager.get_usage(),
+            "circuitBreakers": self.orchestrator.circuit_breaker.snapshot() if self.orchestrator and hasattr(self.orchestrator, "circuit_breaker") else {},
+            "recentMessages": self.event_bus.recent(30),
+            "runs": runs,
+        }

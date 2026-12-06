@@ -50,6 +50,20 @@ _BROAD_SCAN_ROOT_RE = re.compile(
 )
 
 
+_FILE_LOCKS_GUARD = threading.Lock()
+_FILE_WRITE_LOCKS: Dict[str, threading.Lock] = {}
+
+
+def _get_file_write_lock(path: str) -> threading.Lock:
+    norm = os.path.normcase(os.path.abspath(os.path.expanduser(path)))
+    with _FILE_LOCKS_GUARD:
+        lock = _FILE_WRITE_LOCKS.get(norm)
+        if lock is None:
+            lock = threading.Lock()
+            _FILE_WRITE_LOCKS[norm] = lock
+        return lock
+
+
 def _check_unsafe_powershell(cmd: str) -> Optional[str]:
     """Fail fast on known blind/hanging PowerShell patterns before spawning a 90s shell."""
     low = (cmd or "").lower()
@@ -735,6 +749,40 @@ PC_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "run_multi_agent",
+        "description": (
+            "Top-level Voice Supervisor delegation: enhance the user's raw request into a clear structured prompt "
+            "and execute it through the parallel Multi-Agent DAG engine (Research, Coding, Testing, Review, Judge). "
+            "Use this for multi-step coding, bug fixing, research+writing, or parallel tasks."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "rawRequest": {"type": "STRING", "description": "Original user request or voice utterance."},
+                "enhancedPrompt": {"type": "STRING", "description": "Clear, detailed, context-rich prompt crafted for the downstream agents."},
+                "executionMode": {"type": "STRING", "description": "auto (default), single, multi_agent, multi_task, or multi_model"},
+                "workingDir": {"type": "STRING", "description": "Optional project/workspace directory path."},
+                "acceptanceCriteria": {
+                    "type": "ARRAY",
+                    "items": {"type": "STRING"},
+                    "description": "Concrete checks/tests that must pass before claiming completion.",
+                },
+                "background": {"type": "BOOLEAN", "description": "Run asynchronously in background (default false so verified result returns directly)."},
+            },
+            "required": ["enhancedPrompt"],
+        },
+    },
+    {
+        "name": "get_multi_agent_status",
+        "description": "Check live status, active agents, DAG task progress, and verified outputs for a multi-agent run (or overall engine overview).",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "runId": {"type": "STRING", "description": "Optional specific runId to inspect."}
+            },
+        },
+    },
+    {
         "name": "stop_voice_session",
         "description": "Stop/close Rose's active voice listening session when user says bye, goodbye, band ho ja, khud ko band kar lo, sunna band karo, stop listening, or exit. NEVER call this for closing other apps or toggles.",
         "parameters": {
@@ -760,6 +808,7 @@ class PcController:
         browser_provider: Optional[BrowserProvider] = None,
         on_profile_change: Optional[Callable[[str], None]] = None,
         intelligence_engine: Any = None,
+        multi_agent_coordinator: Any = None,
         vault_manager: Any = None,
         approval_level=None,
         on_progress=None,
@@ -789,6 +838,7 @@ class PcController:
         self.browser = browser_provider or BrowserProvider()
         self.on_profile_change = on_profile_change
         self.intelligence = intelligence_engine
+        self.multi_agent = multi_agent_coordinator
         self.vault = vault_manager or (BlindPasswordVault(memory_store) if memory_store is not None else None)
         self._start_apps_cache: List[Tuple[str, str]] = []
         self._start_apps_ts = 0.0
@@ -1492,16 +1542,19 @@ class PcController:
                 if parent:
                     os.makedirs(parent, exist_ok=True)
                 content = str(args.get("content", ""))
-                with open(path, "w", encoding="utf-8", newline="") as f:
-                    f.write(content)
-                expected = hashlib.sha256(content.encode("utf-8")).hexdigest()
-                digest = hashlib.sha256()
-                with open(path, "rb") as f:
-                    for chunk in iter(lambda: f.read(65536), b""):
-                        digest.update(chunk)
-                if digest.hexdigest() != expected:
-                    return {"ok": False, "error": "File contents changed during verification."}
-                return {"ok": True, "path": path, "verified": True, "sha256": expected}
+                with _get_file_write_lock(path):
+                    tmp_path = f"{path}.tmp.{threading.get_ident()}"
+                    with open(tmp_path, "w", encoding="utf-8", newline="") as f:
+                        f.write(content)
+                    os.replace(tmp_path, path)
+                    expected = hashlib.sha256(content.encode("utf-8")).hexdigest()
+                    digest = hashlib.sha256()
+                    with open(path, "rb") as f:
+                        for chunk in iter(lambda: f.read(65536), b""):
+                            digest.update(chunk)
+                    if digest.hexdigest() != expected:
+                        return {"ok": False, "error": "File contents changed during verification."}
+                return {"ok": True, "path": path, "verified": True, "bytes": len(content.encode("utf-8")), "sha256": expected}
 
             if name == "get_clipboard":
                 return {"ok": True, "text": pyperclip.paste()}
@@ -1599,6 +1652,7 @@ class PcController:
                         query=str(args.get("query", "")),
                         category=args.get("category"),
                         limit=int(args.get("limit", 8)),
+                        use_api_embedding=args.get("local_only") is not True,
                     )
                     return {"ok": True, "memories": items}
                 if name == "delete_memory":
@@ -1921,6 +1975,70 @@ class PcController:
                 if res.get("ok"):
                     self._push_screen_frame()
                 return res
+            if name == "run_multi_agent":
+                if self.multi_agent is None:
+                    return {"ok": False, "error": "Multi-agent coordinator is not initialized."}
+                from intelligence.multi_agent import enhance_voice_prompt
+
+                raw_req = str(args.get("rawRequest") or args.get("enhancedPrompt") or "").strip()
+                enhanced_text = str(args.get("enhancedPrompt") or raw_req).strip()
+                if not enhanced_text:
+                    return {"ok": False, "error": "enhancedPrompt is required."}
+                criteria = args.get("acceptanceCriteria")
+                if not isinstance(criteria, list):
+                    criteria = None
+                working_dir = str(args.get("workingDir") or "").strip()
+                active_win = ""
+                try:
+                    active_win = self.get_active_window_title()
+                except Exception:
+                    pass
+                voice_pkg = enhance_voice_prompt(
+                    raw_request=raw_req,
+                    screen_context=active_win,
+                    working_dir=working_dir,
+                    acceptance_criteria=criteria,
+                )
+                voice_pkg["enhancedPrompt"] = enhanced_text
+                run_rec = self.multi_agent.run(
+                    enhanced_text,
+                    mode=str(args.get("executionMode") or "auto"),
+                    voice_enhanced=voice_pkg,
+                    background=bool(args.get("background", False)),
+                )
+                status = str(run_rec.get("status") or "")
+                is_ok = status in ("COMPLETED", "RUNNING", "PARTIAL")
+                return {
+                    "ok": is_ok,
+                    "verified": status == "COMPLETED",
+                    "runId": run_rec.get("runId"),
+                    "status": status,
+                    "executionMode": run_rec.get("mode"),
+                    "decision": run_rec.get("decision"),
+                    "tasks": [
+                        {
+                            "taskId": t.get("taskId"),
+                            "agent": t.get("assignedAgent"),
+                            "model": t.get("assignedModel"),
+                            "status": t.get("status"),
+                            "error": t.get("error"),
+                        }
+                        for t in (run_rec.get("tasks") or [])
+                    ],
+                    "result": run_rec.get("result"),
+                }
+
+            if name == "get_multi_agent_status":
+                if self.multi_agent is None:
+                    return {"ok": False, "error": "Multi-agent coordinator is not initialized."}
+                rid = str(args.get("runId") or "").strip()
+                if rid:
+                    rec = self.multi_agent.get_run(rid)
+                    if rec is None:
+                        return {"ok": False, "error": f"Unknown multi-agent run '{rid}'."}
+                    return {"ok": True, **rec}
+                return {"ok": True, **self.multi_agent.get_overview()}
+
             if name == "stop_voice_session":
                 farewell = bool(args.get("farewell", True))
                 if self.on_stop_session is not None:
