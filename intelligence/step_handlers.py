@@ -595,17 +595,46 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
     latter wins." now reads the former's follower as "wins" (the "than
     the latter" clause is skipped the way a parenthetical is), where
     before it read nothing and the latter misread "wins" as its own
-    subject, landing the fact on the wrong side (B). Both pointers now
-    fire, so the fact is shared by design (both pronouns in one fact);
-    recovering the true subject (A) would need the kind check to look
-    backward for a preceder before the verb check, which is a
-    separate run's change.
+    subject, landing the fact on the wrong side (B).
+
+    Run 45: the latter half of that is fixed here — the kind check
+    looks BACKWARD for a preceder before it reads the follower. A
+    pointer immediately preceded by a contrast preceder ("rather than
+    the latter", "instead of the former", "unlike the former",
+    "compared with the latter") is the OBJECT of that contrast even
+    when the clause's verb follows it ("... wins."): the verb belongs
+    to the earlier subject, not to this pointer. Reading the verb
+    first misread the object as a second subject, so both pointers
+    fired as subjects and the fact landed shared. The two-word
+    lookback only fires on a preceder right before the pointer, so a
+    real subject after a fronted phrase is untouched — in "More than
+    the former, the latter wins." the latter is not preceded by a
+    preceder ("former", "the" are the last two words), so it still
+    reads "wins" as its verb. Together with the Run 45 aggregation
+    change in ``_fact_side_detail`` (one subject pointer attributes
+    even when an object pointer names the other side), the true
+    subject is now recovered: "The former rather than the latter
+    wins." is side A, "The latter, unlike the former, is faster."
+    is side B.
 
     A parenthetical contrast is skipped: in "The latter, unlike the
     former, is faster." the word after "the latter" is "unlike", but the
     pointer's real follower is the verb after the parenthetical closes
     ("is"), so the kind is "verb" — without the skip the latter would
-    never fire and the fact would land on the wrong side (A)."""
+    never fire and the fact would land on the wrong side (A).
+
+    The preceder check runs FIRST (Run 45): before the follower is
+    read at all, the words before the pointer are checked for a
+    contrast preceder — see the Run 45 paragraph above."""
+    words_before = re.findall(r"[a-z0-9]+", text[: match.start()])
+    if any(w in _POINTER_PRECEDERS for w in words_before[-2:]):
+        return "preceded"
+    # "instead of" is a contrast phrase too, but neither word is a
+    # preceder on its own — "of" is far too common, and bare "instead"
+    # heads sentence-initial discourse ("Instead, the former wins.")
+    # where the pointer IS the subject — so it is checked as a pair.
+    if len(words_before) >= 2 and words_before[-2:] == ["instead", "of"]:
+        return "preceded"
     words_after = re.findall(r"[a-z0-9]+", text[match.end():])
     words_after = _skip_pointer_adverbs(words_after)
     if (
@@ -641,9 +670,8 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
             and (words_after[2] in _POINTER_WORDS or words_after[2] in ("other", "others"))
         ):
             return "verb"
-    words_before = re.findall(r"[a-z0-9]+", text[: match.start()])
-    if any(w in _POINTER_PRECEDERS for w in words_before[-2:]):
-        return "preceded"
+    # No follower proved the pointer a side, and the preceder check at
+    # the top already ruled out the object use — not a pointer at all.
     return ""
 
 
@@ -717,7 +745,7 @@ def _fact_side_detail(fact: str, a: str, b: str, source: str = "") -> "tuple[str
     """Which side a fact belongs to, and *why*: ("a"/"b"/"shared", reason).
 
     Reason is one of "named" (the fact's own words name one side),
-    "both" (it names both sides, or carries both comparative pronouns —
+    "both" (it names both sides, or carries two subject pronouns —
     genuinely about both, never re-examined by a weaker signal),
     "pronoun" (one comparative pronoun), "source" (the source title/URL
     names one side), or "unattributed" (levels 1–3 all silent — the only
@@ -746,9 +774,14 @@ def _fact_side_detail(fact: str, a: str, b: str, source: str = "") -> "tuple[str
        ... — Run 38). A gated-out pointer falls through to the source
        level, and then to "unattributed" so the semantic pass may still
        rescue it — and an object pointer is not lost there: the semantic
-       pass uses its side as an exclusion (Run 40). Only consulted when
-       the fact names neither side; both pronouns in one fact mean the
-       fact is about both sides, so it stays shared.
+       pass uses its side as an exclusion (Run 40). A pointer
+       immediately preceded by a contrast preceder is the OBJECT even
+       when the clause's verb follows it — the verb belongs to the
+       earlier subject ("The former rather than the latter wins." is
+       side A — Run 45). Only consulted when the fact names neither
+       side; two subject pronouns in one fact mean the fact is about
+       both sides, so it stays shared — but a subject pointer plus an
+       object pointer attributes to the subject's side (Run 45).
     3. The fact's source — the title/URL it was extracted from (Run 35):
        a source that names one side only attributes the fact to that
        side, so "It is fast and cheap." from "Gemini 4 speed" lands on
@@ -783,17 +816,21 @@ def _fact_side_detail(fact: str, a: str, b: str, source: str = "") -> "tuple[str
 
     # A pointer only counts when it is used as one (Run 39): followed
     # by a verb or a side-naming noun, or the object of a comparison.
-    # Subject pointers name their side; an object pointer only says the
-    # other side is involved too — it can make a fact shared, never
-    # attribute it alone ("It is cheap, unlike the latter." is about
-    # "it", not about side B). The object side is not lost, though: the
-    # semantic pass uses it as an exclusion (see
-    # ``_object_pointer_side`` / ``_semantic_side``, Run 40).
-    subject_sides, object_sides = _pointer_sides(text, a, b)
-    pronoun_sides = subject_sides | (object_sides if subject_sides else set())
-    if len(pronoun_sides) == 1:
-        return pronoun_sides.pop(), "pronoun"
-    if len(pronoun_sides) > 1:
+    # A subject pointer attributes the fact to its side — even when an
+    # object pointer names the other side as well (Run 45): the object
+    # pointer only says "compared against", not "about", so "The
+    # former is faster than the latter." is a point for A, and "The
+    # latter, unlike the former, is faster." is a point for B. Only two
+    # SUBJECT pointers mean the fact is about both sides. An object
+    # pointer on its own still attributes nothing ("It is cheap,
+    # unlike the latter." is about "it", not about side B) — the fact
+    # falls through, and the semantic pass uses the object side as an
+    # exclusion (see ``_object_pointer_side`` / ``_semantic_side``,
+    # Run 40).
+    subject_sides, _object_sides = _pointer_sides(text, a, b)
+    if len(subject_sides) == 1:
+        return subject_sides.pop(), "pronoun"
+    if len(subject_sides) > 1:
         return "shared", "both"
 
     if source:

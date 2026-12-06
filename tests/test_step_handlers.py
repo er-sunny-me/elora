@@ -544,9 +544,13 @@ class TestCompareHandlers(unittest.TestCase):
         self.assertEqual(_fact_side("The first one wins on speed.", "Gemini 4", "Claude Opus"), "a")
         self.assertEqual(_fact_side("The second model is safer.", "Gemini 4", "Claude Opus"), "b")
         self.assertEqual(_fact_side("THE FORMER is cheaper.", "Gemini 4", "Claude Opus"), "a")
-        # Both pronouns in one fact: about both sides, stays shared.
+        # A subject pointer plus an object pointer attributes to the
+        # subject's side (Run 45): the object pointer only says
+        # "compared against", not "about" — "The former is faster
+        # than the latter." is a point for A. Only two SUBJECT
+        # pointers mean the fact is about both sides (see below).
         self.assertEqual(
-            _fact_side("The former is faster than the latter.", "Gemini 4", "Claude Opus"), "shared"
+            _fact_side("The former is faster than the latter.", "Gemini 4", "Claude Opus"), "a"
         )
         # A bare "former" without "the" is not a comparison anaphor.
         self.assertEqual(
@@ -585,10 +589,12 @@ class TestCompareHandlers(unittest.TestCase):
             _fact_side_detail("The first is faster.", "Gemini 4", "Claude Opus"),
             ("a", "pronoun"),
         )
-        # Both ordinals in one comparative fact: about both sides, shared.
+        # A subject ordinal plus an object ordinal attributes to the
+        # subject's side (Run 45): "the second" here is the object
+        # of "than", not a second subject.
         self.assertEqual(
             _fact_side("The first is faster than the second.", "Gemini 4", "Claude Opus"),
-            "shared",
+            "a",
         )
         # Deliberate trade-off, pinned: a bare comparative-free "the
         # first" as subject ("The first writes careful code.") no
@@ -685,27 +691,103 @@ class TestCompareHandlers(unittest.TestCase):
             _fact_side_detail("It is cheap, unlike the latter.", "Gemini 4", "Claude Opus"),
             ("shared", "unattributed"),
         )
-        # Both pointers in one fact still means about both — whichever
-        # way round, and whether the second one is the object of "than".
+        # A subject pointer plus an object pointer attributes to the
+        # subject's side (Run 45) — whichever way round, and whether
+        # the second one is the object of "than". Only two SUBJECT
+        # pointers mean about both (see the next test method's
+        # "faster and ... cheaper" case).
         self.assertEqual(
             _fact_side("The latter is cheaper than the former.", "Gemini 4", "Claude Opus"),
-            "shared",
+            "b",
         )
         self.assertEqual(
             _fact_side_detail("The latter is cheaper than the former.", "Gemini 4", "Claude Opus"),
-            ("shared", "both"),
+            ("b", "pronoun"),
         )
-        # A parenthetical contrast does not flip the side: "The latter,
-        # unlike the former, is faster." is about the latter being
-        # faster — the old code would have landed it on A (only the
-        # former fired); now both fire and it honestly stays shared.
+        # A parenthetical contrast does not flip the side either: "The
+        # latter, unlike the former, is faster." is about the latter
+        # being faster — the object pointer ("the former") only names
+        # what it is faster than. Before Run 45 both pointers fired
+        # as subjects and these stayed shared.
         self.assertEqual(
             _fact_side("The latter, unlike the former, is faster.", "Gemini 4", "Claude Opus"),
-            "shared",
+            "b",
         )
         self.assertEqual(
             _fact_side("The former, unlike the latter, is faster.", "Gemini 4", "Claude Opus"),
+            "a",
+        )
+
+    def test_fact_side_subject_pointer_wins_over_object_pointer(self):
+        # Run 45: Run 44 limitation (10) — "The former rather than
+        # the latter wins." stayed shared because the object pointer
+        # misread the clause verb as its own subject. Now the kind
+        # check looks backward for a preceder before reading the verb,
+        # and one subject pointer attributes even when an object
+        # pointer names the other side — the object only says
+        # "compared against", not "about".
+        # Headline cases, both directions and both contrast phrases:
+        self.assertEqual(
+            _fact_side("The former rather than the latter wins.", "Gemini 4", "Claude Opus"),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side("The latter instead of the former wins.", "Gemini 4", "Claude Opus"),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side("The latter, rather than the former, is faster.", "Gemini 4", "Claude Opus"),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side("The former, instead of the latter, wins.", "Gemini 4", "Claude Opus"),
+            "a",
+        )
+        # Same shape via "than" and via a parenthetical contrast:
+        self.assertEqual(
+            _fact_side("The former is faster than the latter.", "Gemini 4", "Claude Opus"), "a"
+        )
+        self.assertEqual(
+            _fact_side("The latter is cheaper than the former.", "Gemini 4", "Claude Opus"), "b"
+        )
+        self.assertEqual(
+            _fact_side("The latter, unlike the former, is faster.", "Gemini 4", "Claude Opus"),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side("The former, compared with the latter, wins.", "Gemini 4", "Claude Opus"),
+            "a",
+        )
+        # Two SUBJECT pointers still mean about both:
+        self.assertEqual(
+            _fact_side(
+                "The former is faster and the latter is cheaper.", "Gemini 4", "Claude Opus"
+            ),
             "shared",
+        )
+        self.assertEqual(
+            _fact_side_detail(
+                "The former is faster and the latter is cheaper.", "Gemini 4", "Claude Opus"
+            ),
+            ("shared", "both"),
+        )
+        # A fronted comparative phrase does not steal the subject —
+        # the latter really wins here:
+        self.assertEqual(
+            _fact_side("More than the former, the latter wins.", "Gemini 4", "Claude Opus"), "b"
+        )
+        # An object pointer on its own still attributes nothing:
+        self.assertEqual(
+            _fact_side("It is cheap, unlike the latter.", "Gemini 4", "Claude Opus"), "shared"
+        )
+        self.assertEqual(
+            _fact_side_detail("It is cheap, unlike the latter.", "Gemini 4", "Claude Opus"),
+            ("shared", "unattributed"),
+        )
+        # Bare sentence-initial "instead" is discourse, not a
+        # contrast object — the former is still the subject:
+        self.assertEqual(
+            _fact_side("Instead, the former wins.", "Gemini 4", "Claude Opus"), "a"
         )
 
     def test_fact_side_pointer_unknown_verb_structural_object(self):
@@ -861,21 +943,34 @@ class TestCompareHandlers(unittest.TestCase):
         self.assertEqual(
             _fact_side("The former however wins the race.", "Gemini 4", "Claude Opus"), "a"
         )
-        # "rather than" / "instead of" contrasts: before this run the
+        # "rather than" / "instead of" contrasts: before Run 44 the
         # first pointer read nothing and the second misread the verb
         # as its own subject, landing the fact on the WRONG side
-        # ("b" for the former's win, "a" for the latter's). Now the
-        # first pointer reads through to its verb, both pointers fire,
-        # and the fact is shared by design — a wrong attribution is
-        # worse than a shared bucket. Recovering the true subject
-        # (the first pointer) is a separate run's change.
+        # ("b" for the former's win, "a" for the latter's). Run 44
+        # made both pointers fire, so the fact landed shared; Run 45
+        # recovers the true subject — the kind check now looks
+        # backward for a preceder before reading the verb, so the
+        # contrast object is an object, and one subject pointer
+        # attributes even with an object pointer present.
         self.assertEqual(
             _fact_side("The former rather than the latter wins.", "Gemini 4", "Claude Opus"),
-            "shared",
+            "a",
+        )
+        self.assertEqual(
+            _fact_side_detail(
+                "The former rather than the latter wins.", "Gemini 4", "Claude Opus"
+            ),
+            ("a", "pronoun"),
         )
         self.assertEqual(
             _fact_side("The latter instead of the former wins.", "Gemini 4", "Claude Opus"),
-            "shared",
+            "b",
+        )
+        self.assertEqual(
+            _fact_side_detail(
+                "The latter instead of the former wins.", "Gemini 4", "Claude Opus"
+            ),
+            ("b", "pronoun"),
         )
         # Words deliberately left out of the list still fail closed:
         # "well" is a noun, "so-called" is a modifier before a role,
@@ -1098,14 +1193,31 @@ class TestCompareHandlers(unittest.TestCase):
         # "rather than" / "instead of" are contrasts between the
         # pointer and its verb: the first pointer now reads through
         # them to its verb (the "than the latter" clause is skipped
-        # like a parenthetical), where before it read nothing and the
-        # second pointer misread the verb as its own subject. Both
-        # pointers fire, so the fact is shared at fact level (see the
-        # Run 44 pins there); kind still reads each match on its own.
+        # like a parenthetical), and the second pointer is the OBJECT
+        # of the contrast (Run 45 — the kind check looks backward
+        # for a preceder before reading the verb, so "wins" is not
+        # misread as the object's subject). "instead of" is checked
+        # as a pair, not via bare "instead": sentence-initial
+        # "Instead, the former wins." still reads the former as its
+        # subject (pinned below).
         self.assertEqual(kind("The former rather than the latter wins.", "former"), "verb")
-        self.assertEqual(kind("The former rather than the latter wins.", "latter"), "verb")
+        self.assertEqual(kind("The former rather than the latter wins.", "latter"), "preceded")
         self.assertEqual(kind("The latter instead of the former wins.", "latter"), "verb")
-        self.assertEqual(kind("The latter instead of the former wins.", "former"), "verb")
+        self.assertEqual(kind("The latter instead of the former wins.", "former"), "preceded")
+        # The object half of a parenthetical contrast is "preceded"
+        # too (Run 45 — before, it read the verb after the
+        # parenthetical as its own subject); the subject half is
+        # untouched.
+        self.assertEqual(kind("The latter, unlike the former, is faster.", "former"), "preceded")
+        self.assertEqual(kind("The former, compared with the latter, wins.", "latter"), "preceded")
+        self.assertEqual(kind("The latter, rather than the former, is faster.", "former"), "preceded")
+        self.assertEqual(kind("The latter, instead of the former, is faster.", "former"), "preceded")
+        # A real subject after a fronted comparative phrase is NOT
+        # preceded: the two-word lookback only fires on a preceder
+        # right before the pointer.
+        self.assertEqual(kind("More than the former, the latter wins.", "latter"), "verb")
+        self.assertEqual(kind("More than the former, the latter wins.", "former"), "preceded")
+        self.assertEqual(kind("Instead, the former wins.", "former"), "verb")
         # The leak controls still hold with a new adverb in the
         # sentence: the role noun / step is the first word after the
         # pointer, so the skip never gets a chance to look past it.
@@ -1351,7 +1463,7 @@ class TestCompareHandlers(unittest.TestCase):
         )
         self.assertEqual(
             _fact_side_detail("The former is faster than the latter.", "Gemini 4", "Claude Opus"),
-            ("shared", "both"),
+            ("a", "pronoun"),
         )
         self.assertEqual(
             _fact_side_detail("It is fast.", "Gemini 4", "Claude Opus", "Gemini 4 speed"),
@@ -2022,9 +2134,7 @@ class TestCompareHandlers(unittest.TestCase):
         # curated list did not know ("outright", "already") before its
         # follower lands on its side through level 2 — no embedder
         # needed. (The "rather than" / "instead of" contrast cases
-        # are pinned shared at unit level only: end to end, the
-        # semantic pass may still rescue such a fact on its content,
-        # which is by design.)
+        # have their own end-to-end test since Run 45, below.)
         facts = {
             "facts": [
                 {"fact": "Gemini 4 is fast and cheap.", "source": "Gemini 4 speed"},
@@ -2045,6 +2155,35 @@ class TestCompareHandlers(unittest.TestCase):
         self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (2, 2, 1))
         self.assertEqual(out["sideAFacts"][1]["fact"], "The former already is faster.")
         self.assertEqual(out["sideBFacts"][1]["fact"], "The latter outright outshines the other.")
+        self.assertEqual(out["sharedFacts"][0]["fact"], "It does something.")
+        self.assertEqual(out["confidence"], 0.7)
+
+    def test_compare_items_contrast_pointer_facts(self):
+        # Run 45, end to end: a subject pointer plus a contrast
+        # object pointer ("rather than" / "instead of") lands on the
+        # subject's side through level 2 — no embedder needed. Before
+        # Run 45 these facts stayed shared (the object pointer
+        # misread the clause verb as its own subject).
+        facts = {
+            "facts": [
+                {"fact": "Gemini 4 is fast and cheap.", "source": "Gemini 4 speed"},
+                {"fact": "Claude Opus writes careful code.", "source": "Claude Opus coding"},
+                {"fact": "The former rather than the latter wins.", "source": "AI news roundup"},
+                {"fact": "The latter instead of the former wins.", "source": "AI news roundup"},
+                {"fact": "It does something.", "source": "AI news roundup"},
+            ],
+            "factCount": 5,
+        }
+        out = self.registry.default_handler(
+            "compare_items",
+            _threaded_input(
+                "Compare Gemini 4 with Claude Opus — sort the gathered facts by side",
+                {"extract_facts": facts},
+            ),
+        )
+        self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (2, 2, 1))
+        self.assertEqual(out["sideAFacts"][1]["fact"], "The former rather than the latter wins.")
+        self.assertEqual(out["sideBFacts"][1]["fact"], "The latter instead of the former wins.")
         self.assertEqual(out["sharedFacts"][0]["fact"], "It does something.")
         self.assertEqual(out["confidence"], 0.7)
 
