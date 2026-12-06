@@ -2222,16 +2222,28 @@ class RosePcBackend:
 
         threading.Thread(target=_job, daemon=True, name="RoseMemoryConsolidator").start()
 
-    def _dispatch_hook(self, event: str, payload: Optional[Dict[str, Any]] = None) -> None:
+    def _dispatch_hook(
+        self, event: str, payload: Optional[Dict[str, Any]] = None, *, background: bool = False
+    ) -> None:
         """Fire a lifecycle event at the hook registry (Run 71, OpenClaw
         internal hooks).
 
         Hooks run synchronously in this thread and the registry already
         isolates a failing handler — this extra try/except is belt and
         braces so a hook can never break a session, a reply, or boot.
+
+        ``background=True`` (Run 74) sends the event through the
+        registry's bounded fire-and-forget dispatch instead: the caller
+        never waits on a hook, so a slow hook cannot delay the reply
+        thread. Only after-the-fact events use it (``message:replied``)
+        — ordering-sensitive events (session start/end, wake, compact
+        boundaries) stay synchronous.
         """
         try:
-            self.hooks.dispatch(event, payload or {})
+            if background:
+                self.hooks.dispatch_async(event, payload or {})
+            else:
+                self.hooks.dispatch(event, payload or {})
         except Exception:
             logger.exception("Hook dispatch failed for event %s", event)
 
@@ -2553,7 +2565,9 @@ class RosePcBackend:
                 else:
                     self.memory_store.update_task(task_id, "answered", reply[:1000])
                     self._append_log(f"Rose ({used})", reply, kind="chat")
-                    self._dispatch_hook("message:replied", {"reply": reply, "mode": provider_key})
+                    self._dispatch_hook(
+                        "message:replied", {"reply": reply, "mode": provider_key}, background=True
+                    )
                     self._record_exchange(text, reply, f"provider:{used}", "chat_batch")
             except Exception as exc:
                 self.memory_store.update_task(task_id, "failed", str(exc))
@@ -2657,7 +2671,9 @@ class RosePcBackend:
                     raise InterruptedError("Task stopped")
                 self._append_text_history(text, reply)
                 self._append_log("Rose (Mercury)", reply, kind="chat")
-                self._dispatch_hook("message:replied", {"reply": reply, "mode": "mercury"})
+                self._dispatch_hook(
+                    "message:replied", {"reply": reply, "mode": "mercury"}, background=True
+                )
                 self.memory_store.update_task(run_id, "answered", reply)
                 if getattr(self, "intelligence", None) is not None:
                     self.intelligence.observe(source="mercury_task", content=text, success=True)

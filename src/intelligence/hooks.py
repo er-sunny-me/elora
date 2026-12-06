@@ -53,6 +53,15 @@ Keep only the minimum the side effect needs.
   and the rest still run. The backend wraps dispatch in one more
   try/except, so a hook can never break a session (OpenClaw's "a failed
   flush does not discard history" discipline, applied to hooks).
+  :meth:`dispatch_async` (Run 74) is the bounded fire-and-forget
+  alternative for events where the caller must not wait: jobs run on a
+  small daemon worker pool, the queue is bounded and full queues drop
+  (with a log line) instead of blocking, and a per-job timeout only
+  *logs* — it never cancels the handler, because a Python thread cannot
+  be killed safely (OpenClaw's docs say the same: no general handler
+  timeout or cancellation signal). Use it for after-the-fact events
+  such as ``message:replied``; keep ordering-sensitive events
+  (``session:compact:before/after``) on synchronous dispatch.
 * Handlers that take a third argument receive a ``context`` dict —
   currently ``{"log_dir": ...}`` when the registry was built with one —
   so a file-writing hook never has to guess where logs live.
@@ -68,8 +77,11 @@ Keep only the minimum the side effect needs.
 import inspect
 import logging
 import os
+import queue
 import re
 import sys
+import threading
+import time
 import types
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -86,6 +98,14 @@ _MAX_DISCOVERY_DEPTH = 6
 _MAX_HOOK_BYTES = 256 * 1024
 #: A hook name is a lowercase slug, at most this long.
 _MAX_NAME_LEN = 64
+#: OpenClaw's fire-and-forget defaults (``src/hooks/fire-and-forget.ts``):
+#: 16 hooks at once, 256 queued, a 2s timeout that only logs.
+_DEFAULT_ASYNC_CONCURRENCY = 16
+_DEFAULT_ASYNC_QUEUE = 256
+_DEFAULT_ASYNC_TIMEOUT_MS = 2_000
+#: A JS timer cannot be longer than this (OpenClaw's
+#: ``resolveTimerTimeoutMs`` caps oversized timeouts at the same bound).
+_MAX_ASYNC_TIMEOUT_MS = 2**31 - 1
 _NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 #: An event name: lowercase segments joined by ":", or the "*" wildcard.
 #: A subscription pattern may use "*" as a whole segment (``session:*``).
@@ -107,6 +127,27 @@ KNOWN_EVENTS = frozenset(
         "wake:detected",
     }
 )
+
+
+def _resolve_timeout_ms(value: Any, default: int) -> int:
+    """An async timeout in milliseconds: a positive int, capped at the
+    JS-timer bound (OpenClaw's ``resolveTimerTimeoutMs`` behaviour).
+    Anything else (None, a bool, a string, zero or negative) falls back
+    to ``default`` instead of raising — a bad timeout must never stop a
+    dispatch."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return default
+    if value <= 0:
+        return default
+    return min(value, _MAX_ASYNC_TIMEOUT_MS)
+
+
+def _resolve_positive_int(value: Any, default: int) -> int:
+    """A registry bound (concurrency / queue depth): a positive int, or
+    the default when the caller passed something unusable."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return default
+    return value if value > 0 else default
 
 
 def _as_bool(value: Any, default: bool = True) -> bool:
@@ -254,10 +295,42 @@ class HookRegistry:
         *,
         log_dir: Optional[str] = None,
         workspace_opt_in: Optional[List[str]] = None,
+        max_async_concurrency: int = _DEFAULT_ASYNC_CONCURRENCY,
+        max_async_queue: int = _DEFAULT_ASYNC_QUEUE,
+        async_timeout_ms: int = _DEFAULT_ASYNC_TIMEOUT_MS,
     ):
         self.dirs: List[str] = list(dirs) if dirs is not None else _default_hook_dirs()
         self.log_dir: Optional[str] = log_dir
         self.workspace_opt_in: frozenset = frozenset(workspace_opt_in or [])
+        #: Bounded fire-and-forget bounds (Run 74, OpenClaw defaults).
+        self.max_async_concurrency = _resolve_positive_int(
+            max_async_concurrency, _DEFAULT_ASYNC_CONCURRENCY
+        )
+        self.max_async_queue = _resolve_positive_int(max_async_queue, _DEFAULT_ASYNC_QUEUE)
+        self.async_timeout_ms = _resolve_timeout_ms(async_timeout_ms, _DEFAULT_ASYNC_TIMEOUT_MS)
+        #: dispatch counters (stats, not a log of payloads).
+        self.stats: Dict[str, int] = {
+            "dispatches": 0,
+            "handlerCalls": 0,
+            "handlerErrors": 0,
+            "asyncDispatches": 0,
+            "asyncQueued": 0,
+            "asyncDropped": 0,
+            "asyncTimeouts": 0,
+            "asyncHandlerErrors": 0,
+        }
+        #: Fire-and-forget worker state (Run 74). ``_ff_inflight`` counts
+        #: jobs accepted but not yet finished — incremented before the
+        #: job is enqueued (a worker may pick it up at once), decremented
+        #: when the worker finishes it, so :meth:`wait_async` can never
+        #: observe a half-enqueued job as "done".
+        self._ff_queue: "queue.Queue[Tuple[Hook, str, Dict[str, Any], Dict[str, Any], int]]" = (
+            queue.Queue(maxsize=self.max_async_queue)
+        )
+        self._ff_lock = threading.Lock()
+        self._ff_drained = threading.Condition(self._ff_lock)
+        self._ff_inflight = 0
+        self._ff_workers_started = False
         self.hooks: Dict[str, Hook] = {}
         #: directory name -> reason, for files that failed to load.
         self.errors: Dict[str, str] = {}
@@ -267,8 +340,6 @@ class HookRegistry:
         self.skipped: List[Tuple[str, str, str]] = []
         #: roots that did not exist at discovery time (not an error).
         self.missing_dirs: List[str] = []
-        #: dispatch counters (stats, not a log of payloads).
-        self.stats: Dict[str, int] = {"dispatches": 0, "handlerCalls": 0, "handlerErrors": 0}
         self._discovered = False
         self._load_seq = 0
 
@@ -535,7 +606,31 @@ class HookRegistry:
             "dispatches": self.stats["dispatches"],
             "handlerCalls": self.stats["handlerCalls"],
             "handlerErrors": self.stats["handlerErrors"],
+            "asyncDispatches": self.stats["asyncDispatches"],
+            "asyncQueued": self.stats["asyncQueued"],
+            "asyncDropped": self.stats["asyncDropped"],
+            "asyncTimeouts": self.stats["asyncTimeouts"],
+            "asyncHandlerErrors": self.stats["asyncHandlerErrors"],
         }
+
+    # ---- matching (shared by sync and async dispatch) ----
+
+    def _matching_hooks(self, event: str) -> Tuple[List[Hook], List[Hook]]:
+        """Matching hooks for ``event``: (family listeners, exact
+        listeners), each in registration order. Disabled, ineligible, or
+        handler-less hooks never match."""
+        family: List[Hook] = []
+        exact: List[Hook] = []
+        for hook in self.hooks.values():
+            if not hook.enabled or not hook.eligible or hook.handler is None:
+                continue
+            if not hook.matches(event):
+                continue
+            if hook.is_family_match(event):
+                family.append(hook)
+            else:
+                exact.append(hook)
+        return family, exact
 
     # ---- dispatch ----
 
@@ -561,17 +656,7 @@ class HookRegistry:
         if context:
             ctx.update(context)
         self.stats["dispatches"] += 1
-        family: List[Hook] = []
-        exact: List[Hook] = []
-        for hook in self.hooks.values():
-            if not hook.enabled or not hook.eligible or hook.handler is None:
-                continue
-            if not hook.matches(event):
-                continue
-            if hook.is_family_match(event):
-                family.append(hook)
-            else:
-                exact.append(hook)
+        family, exact = self._matching_hooks(event)
         results: List[Dict[str, Any]] = []
         for hook in family + exact:
             self.stats["handlerCalls"] += 1
@@ -588,3 +673,157 @@ class HookRegistry:
                 logger.exception("Hook %s failed on event %s", hook.name, event)
             results.append(entry)
         return {"event": event, "handled": len(results), "results": results}
+
+    # ---- bounded fire-and-forget dispatch (Run 74) ----
+
+    def dispatch_async(
+        self,
+        event: str,
+        payload: Optional[Dict[str, Any]] = None,
+        *,
+        context: Optional[Dict[str, Any]] = None,
+        timeout_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Fire ``event`` at every matching hook **without waiting** —
+        OpenClaw's ``fireAndForgetBoundedHook`` (``src/hooks/
+        fire-and-forget.ts``), in Elora's own Python shape.
+
+        Each matching hook becomes one job on a bounded queue, run by a
+        small pool of daemon worker threads (``max_async_concurrency``,
+        default 16). When the queue is full the job is *dropped* and
+        logged (``"hook <name>: queue full; dropping hook"``) instead of
+        blocking the caller — a slow hook can delay a log line, never a
+        session or a reply. A per-job watchdog logs ``"hook <name>:
+        timed out after <ms>ms"`` when the handler overruns
+        ``timeout_ms`` (default the registry's ``async_timeout_ms``,
+        2000ms); the timeout is informational only — the handler keeps
+        running on its thread, and if it later raises, the error is
+        counted but not logged twice (OpenClaw's rule). Jobs run in
+        enqueue order only while one worker is free at a time, so
+        strict family-before-exact ordering is a property of
+        :meth:`dispatch`, not of this method.
+
+        Never raises for a hook fault (a bad event name or payload still
+        raises ValueError, exactly like :meth:`dispatch`). Returns
+        ``{"event", "queued", "dropped", "accepted"}`` — ``accepted`` is
+        False when any job was dropped.
+        """
+        if not isinstance(event, str) or not event:
+            raise ValueError("event must be a non-empty string")
+        data = dict(payload or {})
+        ctx: Dict[str, Any] = {}
+        if self.log_dir:
+            ctx["log_dir"] = self.log_dir
+        if context:
+            ctx.update(context)
+        timeout = (
+            self.async_timeout_ms
+            if timeout_ms is None
+            else _resolve_timeout_ms(timeout_ms, self.async_timeout_ms)
+        )
+        self.stats["asyncDispatches"] += 1
+        family, exact = self._matching_hooks(event)
+        self._ensure_ff_workers()
+        queued = 0
+        dropped = 0
+        for hook in family + exact:
+            job = (hook, event, dict(data), dict(ctx), timeout)
+            with self._ff_lock:
+                self._ff_inflight += 1
+            try:
+                self._ff_queue.put_nowait(job)
+            except queue.Full:
+                with self._ff_lock:
+                    self._ff_inflight -= 1
+                    self.stats["asyncDropped"] += 1
+                dropped += 1
+                logger.warning("hook %s: queue full; dropping hook", hook.name)
+                continue
+            with self._ff_lock:
+                self.stats["asyncQueued"] += 1
+            queued += 1
+        return {"event": event, "queued": queued, "dropped": dropped, "accepted": dropped == 0}
+
+    def wait_async(self, timeout: Optional[float] = None) -> bool:
+        """Block until every accepted async job has finished (queue
+        drained and no worker still running one). Returns True when
+        drained, False when ``timeout`` seconds ran out first. A
+        registry with no async jobs returns True at once."""
+        deadline = None if timeout is None else time.monotonic() + timeout
+        with self._ff_drained:
+            while self._ff_inflight > 0:
+                if deadline is None:
+                    self._ff_drained.wait()
+                else:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return False
+                    self._ff_drained.wait(timeout=remaining)
+            return True
+
+    def _ensure_ff_workers(self) -> None:
+        """Start the daemon worker pool once, lazily — a registry that
+        never dispatches async never spawns a thread."""
+        with self._ff_lock:
+            if self._ff_workers_started:
+                return
+            self._ff_workers_started = True
+            for i in range(self.max_async_concurrency):
+                thread = threading.Thread(
+                    target=self._ff_worker, daemon=True, name=f"EloraHookWorker-{i}"
+                )
+                thread.start()
+
+    def _ff_worker(self) -> None:
+        """One pool worker: take jobs until the process exits (daemon
+        threads never block shutdown). A worker fault is logged, never
+        fatal — the next job still runs."""
+        while True:
+            job = self._ff_queue.get()
+            try:
+                self._ff_run_job(*job)
+            except Exception:  # noqa: BLE001 — belt and braces
+                logger.exception("Async hook worker failed")
+            finally:
+                self._ff_queue.task_done()
+                with self._ff_lock:
+                    self._ff_inflight -= 1
+                    self._ff_drained.notify_all()
+
+    def _ff_run_job(
+        self,
+        hook: Hook,
+        event: str,
+        data: Dict[str, Any],
+        ctx: Dict[str, Any],
+        timeout_ms: int,
+    ) -> None:
+        """Run one hook on a worker thread with an informational
+        watchdog. The watchdog only logs — it cannot stop the handler
+        (no safe way to kill a Python thread), exactly as OpenClaw's
+        docs state there is no cancellation signal."""
+        timed_out = [False]
+
+        def _on_timeout() -> None:
+            timed_out[0] = True
+            with self._ff_lock:
+                self.stats["asyncTimeouts"] += 1
+            logger.warning("hook %s: timed out after %sms", hook.name, timeout_ms)
+
+        timer = threading.Timer(timeout_ms / 1000.0, _on_timeout)
+        timer.daemon = True
+        timer.start()
+        try:
+            if hook.arity == 3:
+                hook.handler(event, dict(data), dict(ctx))
+            else:
+                hook.handler(event, dict(data))
+        except Exception:
+            with self._ff_lock:
+                self.stats["asyncHandlerErrors"] += 1
+            if not timed_out[0]:
+                # OpenClaw's rule: a timeout already logged must not
+                # double-report the eventual failure.
+                logger.exception("Hook %s failed on event %s", hook.name, event)
+        finally:
+            timer.cancel()

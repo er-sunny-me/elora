@@ -15,6 +15,7 @@ tearDown so no stray thread ever runs a real Gemini session).
 import json
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -175,6 +176,215 @@ class TestRegistryDispatch(unittest.TestCase):
         self.reg.dispatch("wake:detected", {})
         self.reg.dispatch("session:end", {})
         self.assertEqual(len(self.calls), 2)
+
+
+class TestAsyncDispatch(unittest.TestCase):
+    """Bounded fire-and-forget dispatch (Run 74 — OpenClaw's
+    ``fire-and-forget.ts``: bounded concurrency, bounded queue, and a
+    timeout that only logs)."""
+
+    def setUp(self):
+        self.reg = HookRegistry(dirs=[])
+        self.calls = []
+
+    def tearDown(self):
+        # Never leave a worker thread running a test hook after the
+        # test ends — drain first so a slow hook cannot leak into the
+        # next test.
+        self.reg.wait_async(timeout=5)
+
+    def test_dispatch_async_returns_without_waiting_for_slow_hook(self):
+        started = threading.Event()
+        finished = threading.Event()
+
+        def slow(event, payload):
+            started.set()
+            time.sleep(0.6)
+            finished.set()
+
+        self.reg.register("slow", ["session:start"], slow)
+        t0 = time.monotonic()
+        res = self.reg.dispatch_async("session:start", {})
+        elapsed = time.monotonic() - t0
+        self.assertEqual(res, {"event": "session:start", "queued": 1, "dropped": 0, "accepted": True})
+        # The call returned while the handler was still sleeping.
+        self.assertLess(elapsed, 0.3, f"dispatch_async blocked for {elapsed:.2f}s")
+        self.assertTrue(started.wait(timeout=3))
+        self.assertFalse(finished.is_set())
+        self.assertTrue(self.reg.wait_async(timeout=3))
+        self.assertTrue(finished.is_set())
+
+    def test_family_runs_before_exact_with_one_worker(self):
+        order = []
+        reg = HookRegistry(dirs=[], max_async_concurrency=1)
+        reg.register("exact-a", ["session:start"], lambda e, p: order.append("exact-a"))
+        reg.register("fam-a", ["session:*"], lambda e, p: order.append("fam-a"))
+        reg.register("exact-b", ["session:start"], lambda e, p: order.append("exact-b"))
+        res = reg.dispatch_async("session:start", {})
+        self.assertEqual(res["queued"], 3)
+        self.assertTrue(reg.wait_async(timeout=3))
+        self.assertEqual(order, ["fam-a", "exact-a", "exact-b"])
+
+    def test_throwing_handler_does_not_stop_later_handlers(self):
+        def boom(event, payload):
+            raise RuntimeError("hook blew up")
+
+        self.reg.register("boom", ["session:start"], boom)
+        self.reg.register("rec", ["session:start"], _recorder(self.calls, "rec"))
+        res = self.reg.dispatch_async("session:start", {})
+        self.assertEqual(res["queued"], 2)
+        self.assertTrue(self.reg.wait_async(timeout=3))
+        self.assertEqual(self.calls, [("rec", "session:start", {})])
+        self.assertEqual(self.reg.stats["asyncHandlerErrors"], 1)
+
+    def test_timeout_is_informational_and_handler_still_finishes(self):
+        finished = threading.Event()
+
+        def slow(event, payload):
+            time.sleep(0.5)
+            finished.set()
+
+        self.reg.register("slow", ["session:start"], slow)
+        with self.assertLogs("src.intelligence.hooks", level="WARNING") as logs:
+            self.reg.dispatch_async("session:start", {}, timeout_ms=100)
+            self.assertTrue(self.reg.wait_async(timeout=3))
+        self.assertTrue(finished.is_set())
+        joined = "\n".join(logs.output)
+        self.assertIn("timed out after 100ms", joined)
+        # No double report: the handler finished cleanly, so no
+        # "failed on event" line follows the timeout.
+        self.assertNotIn("failed on event", joined)
+        self.assertEqual(self.reg.stats["asyncTimeouts"], 1)
+
+    def test_timeout_then_raise_logs_only_the_timeout(self):
+        def slow_boom(event, payload):
+            time.sleep(0.4)
+            raise RuntimeError("late failure")
+
+        self.reg.register("slow-boom", ["session:start"], slow_boom)
+        with self.assertLogs("src.intelligence.hooks", level="WARNING") as logs:
+            self.reg.dispatch_async("session:start", {}, timeout_ms=100)
+            self.assertTrue(self.reg.wait_async(timeout=3))
+        joined = "\n".join(logs.output)
+        self.assertIn("timed out after 100ms", joined)
+        self.assertNotIn("failed on event", joined)
+        self.assertEqual(self.reg.stats["asyncTimeouts"], 1)
+        self.assertEqual(self.reg.stats["asyncHandlerErrors"], 1)
+
+    def test_queue_full_drops_instead_of_blocking(self):
+        reg = HookRegistry(dirs=[], max_async_concurrency=1, max_async_queue=1)
+        started = threading.Event()
+        release = threading.Event()
+
+        def blocker(event, payload):
+            started.set()
+            release.wait(timeout=5)
+
+        # The blocker runs on its own event so the queue is empty when
+        # the three session hooks are dispatched into it.
+        reg.register("blocker", ["wake:detected"], blocker)
+        reg.register("first", ["session:start"], _recorder(self.calls, "first"))
+        reg.register("second", ["session:start"], _recorder(self.calls, "second"))
+        reg.register("third", ["session:start"], _recorder(self.calls, "third"))
+        res = reg.dispatch_async("wake:detected", {})
+        self.assertEqual(res["queued"], 1)
+        self.assertTrue(started.wait(timeout=3))
+        # One worker is busy, one slot is queued: the other two drop.
+        res = reg.dispatch_async("session:start", {})
+        self.assertEqual(res, {"event": "session:start", "queued": 1, "dropped": 2, "accepted": False})
+        self.assertEqual(reg.stats["asyncDropped"], 2)
+        release.set()
+        self.assertTrue(reg.wait_async(timeout=3))
+        self.assertEqual([c[0] for c in self.calls], ["first"])
+
+    def test_wait_async_false_on_timeout_then_true_after_release(self):
+        release = threading.Event()
+
+        def blocker(event, payload):
+            release.wait(timeout=5)
+
+        self.reg.register("blocker", ["session:start"], blocker)
+        self.reg.dispatch_async("session:start", {})
+        self.assertFalse(self.reg.wait_async(timeout=0.1))
+        release.set()
+        self.assertTrue(self.reg.wait_async(timeout=3))
+
+    def test_dispatch_async_validates_event_and_payload(self):
+        with self.assertRaises(ValueError):
+            self.reg.dispatch_async("", {})
+        with self.assertRaises(ValueError):
+            self.reg.dispatch_async("session:start", payload="not-a-dict")
+
+    def test_payload_copy_isolation(self):
+        seen = []
+
+        def mutator(event, payload):
+            payload["x"] = "rewritten"
+
+        def watcher(event, payload):
+            seen.append(dict(payload))
+
+        reg = HookRegistry(dirs=[], max_async_concurrency=1)
+        reg.register("mutator", ["session:start"], mutator)
+        reg.register("watcher", ["session:start"], watcher)
+        reg.dispatch_async("session:start", {"x": "original"})
+        self.assertTrue(reg.wait_async(timeout=3))
+        self.assertEqual(seen, [{"x": "original"}])
+
+    def test_disabled_and_ineligible_hooks_never_run_async(self):
+        self.reg.register("off", ["session:start"], _recorder(self.calls, "off"))
+        self.reg.register("gated", ["session:start"], _recorder(self.calls, "gated"))
+        self.reg.disable("off")
+        self.reg.hooks["gated"].eligible = False
+        res = self.reg.dispatch_async("session:start", {})
+        self.assertEqual(res["queued"], 0)
+        self.assertTrue(self.reg.wait_async(timeout=3))
+        self.assertEqual(self.calls, [])
+
+    def test_no_matching_hooks_returns_empty_accepted(self):
+        res = self.reg.dispatch_async("session:start", {})
+        self.assertEqual(res, {"event": "session:start", "queued": 0, "dropped": 0, "accepted": True})
+        self.assertEqual(self.reg.stats["asyncDispatches"], 1)
+
+    def test_invalid_timeout_falls_back_to_default(self):
+        finished = threading.Event()
+
+        def slow(event, payload):
+            time.sleep(0.3)
+            finished.set()
+
+        self.reg.register("slow", ["session:start"], slow)
+        # Zero, negative, non-int and oversized timeouts all fall back
+        # to the registry default (2000ms) — no timeout fires, no raise.
+        for bad in (0, -5, "fast", 2**40):
+            res = self.reg.dispatch_async("session:start", {}, timeout_ms=bad)
+            self.assertEqual(res["queued"], 1)
+        self.assertTrue(self.reg.wait_async(timeout=3))
+        self.assertTrue(finished.is_set())
+        self.assertEqual(self.reg.stats["asyncTimeouts"], 0)
+
+    def test_stats_track_async_work(self):
+        self.reg.register("rec", ["session:start"], _recorder(self.calls, "rec"))
+        self.reg.dispatch_async("session:start", {})
+        self.reg.dispatch_async("wake:detected", {})
+        self.assertTrue(self.reg.wait_async(timeout=3))
+        stats = self.reg.get_stats()
+        self.assertEqual(stats["asyncDispatches"], 2)
+        self.assertEqual(stats["asyncQueued"], 1)
+        self.assertEqual(stats["asyncDropped"], 0)
+        self.assertEqual(stats["asyncTimeouts"], 0)
+        self.assertEqual(stats["asyncHandlerErrors"], 0)
+
+    def test_constructor_bounds_fall_back_to_defaults(self):
+        reg = HookRegistry(
+            dirs=[], max_async_concurrency=0, max_async_queue=-1, async_timeout_ms="x"
+        )
+        self.assertEqual(reg.max_async_concurrency, 16)
+        self.assertEqual(reg.max_async_queue, 256)
+        self.assertEqual(reg.async_timeout_ms, 2000)
+
+    def test_wait_async_true_with_no_jobs(self):
+        self.assertTrue(self.reg.wait_async(timeout=1))
 
 
 class TestRegistryDiscovery(unittest.TestCase):
@@ -655,6 +865,49 @@ class TestBackendHookWiring(unittest.TestCase):
             patcher.stop()
         replied = [p for e, p in self.events if e == "message:replied"][0]
         self.assertEqual(replied, {"reply": "Mercury says hi", "mode": "mercury"})
+
+    def test_slow_message_replied_hook_does_not_delay_the_reply_task(self):
+        """Run 74: message:replied runs on the bounded fire-and-forget
+        path, so a slow hook cannot hold the Mercury thread — the task
+        is marked answered while the hook is still sleeping."""
+        self.b.settings.use_inception_for_non_voice = True
+        self.b.settings.inception_api_key = "test-key"
+        self.b.settings.non_voice_provider = "mercury"
+        hook_done = threading.Event()
+
+        def slow_hook(event, payload):
+            time.sleep(1.0)
+            hook_done.set()
+
+        self.reg.register("slow-replied", ["message:replied"], slow_hook)
+        # The workspace DB is shared across tests in this class, so
+        # only a task created by *this* send counts as the proof.
+        before = {t["id"] for t in self.b.memory_store.list_tasks()}
+        # The patch must stay up until the background thread calls
+        # run_task — a `with` block would unpatch before the thread runs.
+        patcher = patch.object(
+            self.b.inception_client, "run_task", return_value="Mercury says hi"
+        )
+        patcher.start()
+        try:
+            res = self.b.send_text("hello rose")
+            self.assertTrue(res["ok"], res)
+            self.assertTrue(
+                self._wait_until(
+                    lambda: any(
+                        t["id"] not in before and t.get("state") == "answered"
+                        for t in self.b.memory_store.list_tasks()
+                    ),
+                    timeout=5,
+                ),
+                self.b.memory_store.list_tasks(),
+            )
+            self.assertFalse(hook_done.is_set())
+            self.assertTrue(self.reg.wait_async(timeout=3))
+            self.assertTrue(hook_done.is_set())
+        finally:
+            patcher.stop()
+
 
     def test_message_replied_fires_on_provider_reply(self):
         self.b.settings.non_voice_provider = "opencode"
