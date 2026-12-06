@@ -2126,6 +2126,19 @@ body,
   border-color: rgba(244, 63, 94, 0.45);
 }
 
+/* Plain-language routing hint + easier targets/keyboard focus (UI ease pass) */
+.composer-mode-hint {
+  font-size: 11px;
+  color: #8e8e98;
+  margin-left: 2px;
+}
+.rail-btn { min-height: 48px; }
+button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible {
+  outline: 2px solid rgba(244, 63, 94, 0.75);
+  outline-offset: 2px;
+}
+.is-live-pill { color: #fecdd3; border-color: rgba(244, 63, 94, 0.45); }
+
 .chip-accent {
   border-color: rgba(244, 63, 94, 0.35);
   background: rgba(190, 24, 93, 0.16);

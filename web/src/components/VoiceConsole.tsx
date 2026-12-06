@@ -63,6 +63,7 @@ interface VoiceConsoleProps {
 const QUICK_CHIPS = [
   { label: "Screen dekho", icon: Monitor },
   { label: "Browser kholo", icon: Globe },
+  { label: "Browser status dikhao", icon: Globe },
   { label: "System status batao", icon: Cpu },
   { label: "Volume down", icon: Volume2 },
 ];
@@ -570,6 +571,8 @@ export function VoiceConsole({
               <p>
                 Talk via <strong>Live Voice</strong>, send a chat prompt, or spawn a{" "}
                 <strong>Multi-Agent Team</strong> &amp; watch every worker live.
+                <br />
+                Quick kaam (chat, browser status, screen) turant hoga — bada coding/research kaam auto agents ko jayega.
               </p>
               <div className="chip-row" style={{ marginTop: 14 }}>
                 {QUICK_CHIPS.map(({ label, icon: Icon }) => (
@@ -763,6 +766,7 @@ export function VoiceConsole({
               <Layers size={12} />
               Spawn Multi-Task
             </button>
+            <span className="composer-mode-hint">Chat/Auto = fast kaam turant, bada kaam agents ko</span>
           </div>
 
           <form
@@ -781,7 +785,7 @@ export function VoiceConsole({
                   ? "Describe goal -> spawns Research, Coding, Testing & Judge agents..."
                   : composerMode === "multi_task"
                   ? "Describe parallel work -> spawns independent workers side-by-side..."
-                  : "Message Elora... (runs Voice if live, else Mercury)"
+                  : "Message Elora... quick task turant, bada task auto-delegate hoga"
               }
             />
           <div className="composer-actions">

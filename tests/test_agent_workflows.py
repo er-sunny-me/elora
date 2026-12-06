@@ -358,8 +358,16 @@ $form.Add_Shown({ [Console]::WriteLine($form.Handle.ToInt64()); [Console]::Out.F
             self.assertFalse(busy["ok"])
             self.assertTrue(busy.get("terminalBusy"), busy)
 
-            # Status check returns live progress without spawning a new terminal
-            st = ctrl.execute("run_powershell", {"action": "status", "session": "t_bg", "jobId": job_id})
+            # Status check returns live progress without spawning a new terminal.
+            # Background output streams asynchronously, so poll briefly for
+            # step1 instead of assuming it has already flushed (flaky race
+            # under full-suite load: status read before the reader thread ran).
+            st = {}
+            for _ in range(50):
+                st = ctrl.execute("run_powershell", {"action": "status", "session": "t_bg", "jobId": job_id})
+                if "step1" in st.get("stdout", ""):
+                    break
+                time.sleep(0.1)
             self.assertIn("step1", st.get("stdout", ""))
             self.assertTrue(st.get("running"))
 

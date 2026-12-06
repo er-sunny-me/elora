@@ -332,6 +332,12 @@ export function App() {
               <span className="simple-brand">Elora</span>
               <span className={`simple-status-dot ${wsConnected ? "online" : "offline"}`} title={wsConnected ? "Connected" : "Reconnecting"} />
               <span className="simple-model-pill">{settings.model_id}</span>
+              <span
+                className={`simple-model-pill ${liveConnected ? "is-live-pill" : ""}`}
+                title={liveConnected ? "Gemini Live voice ON — fast tasks answered here" : wakeArmed ? "Wake word armed — bolo 'Hey Rose'" : "Live voice off — Chat/Auto se message bhejo"}
+              >
+                {liveConnected ? "● Live" : wakeArmed ? "Wake ON" : "Live OFF"}
+              </span>
               <button
                 type="button"
                 className={`simple-agents-pill ${activeAgentCount > 0 ? "is-live" : ""}`}

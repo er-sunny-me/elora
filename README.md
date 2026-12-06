@@ -37,6 +37,16 @@ flowchart LR
 
 ---
 
+## Fast vs Heavy Routing (auto rules)
+
+Elora decides where work goes before acting (`intelligence/multi_agent.py: classify_task_speed`):
+
+- **FAST — Gemini Live / supervisor handles it directly, no swarm:** normal chat & questions, status checks ("browser status", "system status batao"), quick browser-automation chains in the same real Chrome (open → fill → wait → read), opening apps/URLs, volume/media, screenshots, single reads/clicks. One tool chain, verify once, answer briefly.
+- **HEAVY/LONG — prompt-enhanced multi-agent DAG:** coding/bug-fix/refactor/features, research+writing, compare/audit reports, test-and-fix loops, installs spanning files, and long multi-clause (incl. Hinglish) instructions. The supervisor first enhances your raw words into a structured prompt (objective, gathered context, working dir, acceptance criteria) and specialized Research/Coding/Testing/Judge agents execute and verify in parallel.
+- Explicit mode (`single` / `multi_agent` / `multi_task` / `multi_model`) always overrides the auto rule. The dashboard composer exposes the same choice: **Chat/Auto** vs **Spawn Multi-Agent / Multi-Task**.
+
+---
+
 ## System Architecture
 
 ### 1. Complete Architecture Map

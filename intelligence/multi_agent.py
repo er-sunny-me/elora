@@ -393,6 +393,54 @@ class PolicyEngine:
         return {"allowed": True}
 
 
+def classify_task_speed(objective: str, requested_mode: str = "auto") -> str:
+    """Classify a request as ``"fast"`` or ``"heavy"`` (routing rule).
+
+    FAST work stays with the Gemini Live supervisor / a single direct
+    agent: normal chat, questions, status checks ("browser status",
+    "system status batao"), quick browser-automation chains in the same
+    Chrome (open -> fill -> wait -> read), opening apps/URLs, volume,
+    screenshots, single reads/clicks. Spawning a swarm for these only
+    adds latency.
+
+    HEAVY work goes to the prompt-enhanced multi-agent DAG of smart LLM
+    agents: coding/bug-fix/refactor/feature builds, research+writing,
+    compare/audit reports, test-and-fix loops, installs/setups spanning
+    files, and long multi-clause instructions (English or Hinglish).
+
+    An explicit non-auto ``requested_mode`` always wins. In auto mode the
+    rule is: >=2 distinct heavy categories (research/code/test/review)
+    is heavy, one heavy category in a long objective (>=18 words) and
+    chained ("and then"/"after that"/"phir ... karo" + a heavy verb) is
+    heavy, everything else fast.
+    """
+    mode = requested_mode if requested_mode in EXECUTION_MODES else "auto"
+    if mode == "single":
+        return "fast"
+    if mode in ("multi_agent", "multi_task", "multi_model"):
+        return "heavy"
+    low = (objective or "").lower()
+    words = low.split()
+    if any(p in low for p in ("multi agent", "multi-agent", "parallel agent", "spawn agent", "swarm")):
+        return "heavy"
+    wants_research = any(k in low for k in ("research", "compare", "audit", "analyze", "analyse", "review", "write a report", "report likho"))
+    wants_code = any(k in low for k in ("fix", "bug", "code", "implement", "refactor", "debug", "develop", "build a", "create a", "feature", "script", "repo", "repository"))
+    wants_test = any(k in low for k in ("test", "pytest", "unittest", "verify the fix", "tests chalao", "test chalao"))
+    wants_write = any(k in low for k in ("likho", "write the", "essay", "article", "document", "documentation"))
+    categories = sum([wants_research, wants_code, wants_test, wants_write])
+    if categories >= 2:
+        return "heavy"
+    chained_heavy = (
+        any(p in low for p in ("and then", "after that", "then fix", "phir fix", "aur phir"))
+        and (wants_code or wants_research or wants_test)
+    )
+    if chained_heavy:
+        return "heavy"
+    if categories == 1 and len(words) >= 18:
+        return "heavy"
+    return "fast"
+
+
 class DecisionEngine:
     """Selects execution mode, agents, models, and task DAG dependencies."""
 
@@ -480,24 +528,21 @@ class DecisionEngine:
         wants_code = any(k in low for k in ("fix", "bug", "code", "implement", "refactor", "script", "feature", "file"))
         wants_test = any(k in low for k in ("test", "verify", "check", "pytest", "unittest", "build"))
         wants_review = any(k in low for k in ("review", "audit", "security", "judge"))
-        multi_parts = (" and " in low or "," in low or ";" in low or "aur" in words)
-        is_simple = (
-            mode == "single"
-            or (
-                mode == "auto"
-                and len(words) <= 7
-                and not multi_parts
-                and sum([wants_research, wants_code, wants_test, wants_review]) <= 1
-            )
-        )
+        # FAST vs HEAVY routing (see classify_task_speed): fast chat /
+        # status / quick browser-automation stays with ONE direct agent
+        # (Gemini Live supervisor handles it conversationally); heavy
+        # multi-category or long chained work goes to the enhanced-prompt
+        # multi-agent DAG. An explicit mode always overrides the rule.
+        speed = classify_task_speed(clean, mode)
+        is_simple = speed == "fast"
 
-        if is_simple and mode != "multi_agent":
+        if is_simple and mode not in ("multi_agent", "multi_task", "multi_model"):
             chosen_mode = "single"
             role = "research" if wants_research else ("coding" if wants_code else "general")
             selected_agents = [role]
             deps: Dict[str, List[str]] = {"t1": []}
             complexity = "low"
-            reason = "Simple single-intent request routed directly to one agent."
+            reason = "FAST task: handled directly by the supervisor/one agent (chat, status, quick browser action) — no swarm spawned."
         elif mode == "multi_model":
             chosen_mode = "multi_model"
             selected_agents = ["research", "review", "judge"]
@@ -561,6 +606,8 @@ class DecisionEngine:
                 "risk_level": risk,
                 "requires_approval": "delete" in low or "format" in low,
                 "routing_reason": reason,
+                "task_speed": speed,
+                "prompt_enhancement": speed == "heavy",
             }
         )
 
@@ -589,11 +636,19 @@ def enhance_voice_prompt(
     if memory_context:
         sections.append(f"Relevant Memory: {memory_context[:600]}")
     sections.append("Acceptance Criteria:\n- " + "\n- ".join(criteria))
+    sections.append(
+        "Execution Rules:\n"
+        "- Gather real facts (files, repo state, docs) BEFORE changing anything; never guess paths, package names or URLs.\n"
+        "- Make the smallest clean change with least-privilege tools; reuse the persistent terminal for shell work.\n"
+        "- Verify with real checks/tests/readback and report ONLY observed results (exit codes, test output) — never claim unverified success."
+    )
     return {
         "rawRequest": clean,
         "enhancedPrompt": "\n\n".join(sections),
         "workingDir": working_dir,
         "acceptanceCriteria": criteria,
+        "speedClass": classify_task_speed(clean),
+        "promptEnhanced": True,
     }
 
 

@@ -245,6 +245,11 @@ def _real_models_available():
 class TestMultiAlignmentRealModel(unittest.TestCase):
     def _load(self, name):
         path = os.path.join(TESTSET, name)
+        if not os.path.exists(path):
+            # The verified real-mic test set is a private local fixture
+            # (~/workspace/wakeword/testset) that is intentionally not in
+            # the repo. A fresh clone must SKIP these tests, not error.
+            self.skipTest(f"real wake testset file not present: {path}")
         with wave.open(path, "rb") as w:
             self.assertEqual(w.getframerate(), 16000)
             return np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)

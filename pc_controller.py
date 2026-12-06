@@ -786,9 +786,11 @@ PC_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
     {
         "name": "run_multi_agent",
         "description": (
-            "Top-level Voice Supervisor delegation: enhance the user's raw request into a clear structured prompt "
+            "HEAVY/LONG tasks ONLY — Top-level Voice Supervisor delegation: enhance the user's raw request into a clear structured prompt "
             "and execute it through the parallel Multi-Agent DAG engine (Research, Coding, Testing, Review, Judge). "
-            "Use this for multi-step coding, bug fixing, research+writing, or parallel tasks."
+            "Use this for multi-step coding, bug fixing, research+writing, test-and-fix loops, or parallel tasks. "
+            "For FAST tasks (chat, status checks like 'browser status', quick browser automation chains, opening apps/URLs, volume, "
+            "screenshots, single-step actions) do NOT call this — handle it yourself directly with the normal tools in the same turn."
         ),
         "parameters": {
             "type": "OBJECT",
