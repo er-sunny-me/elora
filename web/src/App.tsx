@@ -24,6 +24,12 @@ import type { ActiveTab, UiMode } from "./types";
 
 export function App() {
   const [mode, setMode] = useState<UiMode>(() => {
+    const migrated = window.localStorage.getItem("rose_ui_layout_v2");
+    if (!migrated) {
+      window.localStorage.setItem("rose_ui_layout_v2", "1");
+      window.localStorage.setItem("rose_ui_mode", "normal");
+      return "normal";
+    }
     const saved = window.localStorage.getItem("rose_ui_mode");
     return saved === "normal" || saved === "jarvis" ? saved : "normal";
   });

@@ -2873,6 +2873,12 @@ def make_http_handler(backend: RosePcBackend):
                 data = f.read()
             self.send_response(200)
             self.send_header("Content-Type", ctype)
+            if candidate.endswith(".html"):
+                self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+                self.send_header("Pragma", "no-cache")
+                self.send_header("Expires", "0")
+            elif rel.startswith("assets/"):
+                self.send_header("Cache-Control", "public, max-age=31536000, immutable")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
