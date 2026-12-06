@@ -1,5 +1,6 @@
-"""Always-on-Top Mini Floating Desktop HUD Pill featuring the 2D Elora Avatar."""
+"""Always-on-Top Frameless Floating 2D Elora Avatar HUD with bottom control dock."""
 import ctypes
+import ctypes.wintypes as wt
 import logging
 import os
 import shutil
@@ -10,9 +11,17 @@ from typing import Any, Dict, Optional
 
 logger = logging.getLogger("rose.desktop_hud")
 
+_GWL_STYLE = -16
+_GWL_EXSTYLE = -20
+_WS_CAPTION = 0x00C00000
+_WS_THICKFRAME = 0x00040000
+_WS_EX_LAYERED = 0x00080000
+_LWA_COLORKEY = 0x00000001
+_COLORKEY_BLACK = 0x00000000
 _HWND_TOPMOST = -1
 _SWP_NOSIZE = 0x0001
 _SWP_NOMOVE = 0x0002
+_SWP_FRAMECHANGED = 0x0020
 _SWP_SHOWWINDOW = 0x0040
 
 
@@ -37,7 +46,7 @@ def find_chromium_exe() -> Optional[str]:
 
 
 def build_desktop_hud_html(http_port: int, ws_port: int) -> str:
-    """Return the self-contained HTML capsule for /desktop-hud powered by /avatar-2d/Elora.html."""
+    """Vertical frameless HUD: transparent 2D Elora puppet on top, sleek controls below."""
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -52,149 +61,170 @@ def build_desktop_hud_html(http_port: int, ws_port: int) -> str:
     height: 100%;
     overflow: hidden;
     font-family: "Segoe UI", system-ui, sans-serif;
-    background: #0c101b;
+    background: #000000;
     color: #f1f5f9;
+    user-select: none;
   }}
-  .capsule {{
+  .hud-root {{
+    width: 100%;
     height: 100%;
     display: flex;
+    flex-direction: column;
     align-items: center;
-    gap: 10px;
-    padding: 8px 10px;
-    background: radial-gradient(circle at 18% 35%, rgba(56, 189, 248, 0.16), rgba(12, 16, 27, 0.98) 65%);
-    border: 1px solid rgba(56, 189, 248, 0.34);
+    justify-content: flex-end;
+    padding: 0 8px 8px;
+    gap: 2px;
+    background: #000000;
   }}
-  .avatar-wrap {{
+  .model-stage {{
     position: relative;
-    width: 82px;
-    height: 82px;
+    width: 185px;
+    height: 162px;
     flex-shrink: 0;
-    border-radius: 50%;
-    overflow: hidden;
-    border: 2px solid rgba(56, 189, 248, 0.5);
-    background: radial-gradient(circle, rgba(244, 239, 232, 0.14), rgba(15, 23, 42, 0.9));
-    box-shadow: 0 0 18px rgba(56, 189, 248, 0.25);
-    transition: border-color 0.2s ease, box-shadow 0.2s ease;
+    background: #000000;
   }}
-  .avatar-wrap.speaking {{
-    border-color: #34d399;
-    box-shadow: 0 0 22px rgba(52, 211, 153, 0.45);
+  .drag-handle {{
+    position: absolute;
+    inset: 0 0 24px 0;
+    -webkit-app-region: drag;
+    z-index: 2;
+    cursor: move;
   }}
-  .avatar-wrap.acting {{
-    border-color: #f43f5e;
-    box-shadow: 0 0 22px rgba(244, 63, 94, 0.45);
-  }}
-  .avatar-wrap iframe {{
+  .model-stage iframe {{
     width: 100%;
     height: 100%;
     border: none;
     background: transparent;
+    display: block;
   }}
-  .controls {{
-    flex: 1;
-    min-width: 0;
+  .close-mini {{
+    position: absolute;
+    top: 4px;
+    right: -4px;
+    z-index: 5;
+    -webkit-app-region: no-drag;
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    border: 1px solid rgba(255, 255, 255, 0.28);
+    background: rgb(16, 22, 36);
+    color: #cbd5e1;
+    font-size: 12px;
+    line-height: 1;
+    cursor: pointer;
+    opacity: 0.72;
+  }}
+  .close-mini:hover {{ opacity: 1; background: rgb(225, 29, 72); color: #fff; }}
+  .bottom-dock {{
+    width: 100%;
+    max-width: 256px;
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 5px;
+    padding: 7px 9px;
+    border-radius: 16px;
+    background: rgb(15, 21, 36);
+    border: 1px solid rgba(56, 189, 248, 0.42);
+    -webkit-app-region: no-drag;
   }}
-  .top-strip {{
+  .bottom-dock.speaking {{ border-color: rgba(52, 211, 153, 0.72); }}
+  .bottom-dock.acting {{ border-color: rgba(244, 63, 94, 0.72); }}
+  .dock-row {{
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 6px;
-    -webkit-app-region: drag;
-    cursor: move;
+    gap: 4px;
   }}
   .status-pill {{
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    font-size: 11.5px;
+    gap: 5px;
+    font-size: 10.5px;
     font-weight: 700;
     color: #bae6fd;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+    -webkit-app-region: drag;
+    cursor: move;
   }}
   .dot {{
-    width: 8px;
-    height: 8px;
+    width: 7px;
+    height: 7px;
     border-radius: 50%;
     background: #64748b;
     flex-shrink: 0;
   }}
-  .dot.live {{ background: #38bdf8; box-shadow: 0 0 8px #38bdf8; }}
-  .dot.speaking {{ background: #34d399; box-shadow: 0 0 8px #34d399; }}
-  .dot.acting {{ background: #f43f5e; box-shadow: 0 0 8px #f43f5e; }}
+  .dot.live {{ background: #38bdf8; }}
+  .dot.speaking {{ background: #34d399; }}
+  .dot.acting {{ background: #f43f5e; }}
   .btn-row {{
     display: flex;
     align-items: center;
-    gap: 5px;
-    -webkit-app-region: no-drag;
+    gap: 4px;
   }}
-  button {{
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    background: rgba(255, 255, 255, 0.06);
+  button.pill {{
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    background: rgb(28, 36, 56);
     color: #e2e8f0;
     border-radius: 999px;
-    padding: 3px 9px;
-    font-size: 11px;
+    padding: 3px 7px;
+    font-size: 10px;
     font-weight: 600;
     cursor: pointer;
   }}
-  button:hover {{ background: rgba(56, 189, 248, 0.22); }}
-  button.primary {{
-    border-color: rgba(56, 189, 248, 0.55);
-    background: rgba(14, 165, 233, 0.26);
-    color: #e0f2fe;
+  button.pill:hover {{ background: rgb(35, 58, 92); }}
+  button.pill.primary {{
+    border-color: rgba(56, 189, 248, 0.65);
+    background: rgb(14, 116, 168);
+    color: #f0f9ff;
   }}
-  button.danger {{
-    border-color: rgba(244, 63, 94, 0.55);
-    background: rgba(244, 63, 94, 0.22);
-    color: #fecdd3;
+  button.pill.danger {{
+    border-color: rgba(244, 63, 94, 0.65);
+    background: rgb(190, 18, 60);
+    color: #ffe4e6;
   }}
   .ask-form {{
     display: flex;
-    gap: 5px;
-    -webkit-app-region: no-drag;
+    gap: 4px;
   }}
   .ask-form input {{
     flex: 1;
     min-width: 0;
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    background: rgba(2, 6, 23, 0.72);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    background: rgb(9, 13, 24);
     color: #f8fafc;
     border-radius: 999px;
-    padding: 4px 10px;
-    font-size: 11.5px;
+    padding: 4px 9px;
+    font-size: 11px;
     outline: none;
   }}
-  .ask-form input:focus {{
-    border-color: #38bdf8;
-  }}
+  .ask-form input:focus {{ border-color: #38bdf8; }}
 </style>
 </head>
 <body>
-  <div class="capsule">
-    <div class="avatar-wrap" id="avatarWrap" title="Elora 2D Avatar">
-      <iframe id="avatarFrame" src="/avatar-2d/Elora.html?transparent=1" title="Elora 2D"></iframe>
+  <div class="hud-root">
+    <div class="model-stage" title="Elora 2D Avatar (drag to move)">
+      <div class="drag-handle"></div>
+      <button type="button" class="close-mini" onclick="window.close()" title="Close HUD">×</button>
+      <iframe id="avatarFrame" src="/avatar-2d/Elora.html?transparent=1" allowtransparency="true" title="Elora 2D"></iframe>
     </div>
-    <div class="controls">
-      <div class="top-strip">
+    <div class="bottom-dock" id="bottomDock">
+      <div class="dock-row">
         <div class="status-pill">
           <span class="dot" id="stateDot"></span>
-          <span id="stateText">Elora · Idle</span>
+          <span id="stateText">Elora · idle</span>
         </div>
-        <button type="button" style="padding:1px 6px;-webkit-app-region:no-drag;" onclick="window.open('http://127.0.0.1:{http_port}/','_blank')" title="Open full Dashboard">↗</button>
-      </div>
-      <div class="btn-row">
-        <button type="button" id="liveBtn" class="primary" onclick="toggleLive()">Live</button>
-        <button type="button" id="muteBtn" onclick="toggleMute()">Mute</button>
-        <button type="button" id="helperBtn" onclick="toggleHelpers()" title="Summon Mint &amp; Star helpers">Helpers</button>
+        <div class="btn-row">
+          <button type="button" id="liveBtn" class="pill primary" onclick="toggleLive()">Live</button>
+          <button type="button" id="muteBtn" class="pill" onclick="toggleMute()">Mute</button>
+          <button type="button" class="pill" onclick="toggleHelpers()" title="Summon Mint &amp; Star">★</button>
+          <button type="button" class="pill" onclick="window.open('http://127.0.0.1:{http_port}/','_blank')" title="Open full Dashboard">↗</button>
+        </div>
       </div>
       <form class="ask-form" onsubmit="sendAsk(event)">
         <input id="askInput" placeholder="Ask Elora..." />
-        <button type="submit" class="primary">Ask</button>
+        <button type="submit" class="pill primary">Ask</button>
       </form>
     </div>
   </div>
@@ -218,18 +248,18 @@ def build_desktop_hud_html(http_port: int, ws_port: int) -> str:
   function setUiState(st, isMuted, activeAgents) {{
     agentState = st || "idle";
     muted = Boolean(isMuted);
-    const wrap = document.getElementById("avatarWrap");
+    const dock = document.getElementById("bottomDock");
     const dot = document.getElementById("stateDot");
     const label = document.getElementById("stateText");
     const liveBtn = document.getElementById("liveBtn");
     const muteBtn = document.getElementById("muteBtn");
     const active = agentState !== "idle" && agentState !== "error";
 
-    wrap.className = "avatar-wrap " + (agentState === "speaking" ? "speaking" : agentState === "acting" ? "acting" : "");
+    dock.className = "bottom-dock " + (agentState === "speaking" ? "speaking" : agentState === "acting" ? "acting" : "");
     dot.className = "dot " + (agentState === "speaking" ? "speaking" : agentState === "acting" ? "acting" : active ? "live" : "");
-    label.textContent = activeAgents > 0 ? ("Elora · " + activeAgents + " agents") : ("Elora · " + agentState);
+    label.textContent = activeAgents > 0 ? ("Elora · " + activeAgents + " live") : ("Elora · " + agentState);
     liveBtn.textContent = active ? "Stop" : "Live";
-    liveBtn.className = active ? "danger" : "primary";
+    liveBtn.className = active ? "pill danger" : "pill primary";
     muteBtn.textContent = muted ? "Unmute" : "Mute";
     syncAvatar();
   }}
@@ -312,6 +342,11 @@ def _pin_window_topmost_by_title(title_substr: str = "Elora HUD", timeout_s: flo
     if os.name != "nt":
         return False
     user32 = ctypes.windll.user32
+    gdi32 = ctypes.windll.gdi32
+    try:
+        user32.SetProcessDPIAware()
+    except Exception:
+        pass
     found_hwnd = [0]
 
     @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
@@ -332,16 +367,28 @@ def _pin_window_topmost_by_title(title_substr: str = "Elora HUD", timeout_s: flo
     while time.time() < deadline:
         found_hwnd[0] = 0
         user32.EnumWindows(enum_cb, 0)
-        if found_hwnd[0]:
+        hwnd = found_hwnd[0]
+        if hwnd:
+            style = user32.GetWindowLongW(hwnd, _GWL_STYLE)
+            user32.SetWindowLongW(hwnd, _GWL_STYLE, style & ~_WS_CAPTION & ~_WS_THICKFRAME)
+            ex_style = user32.GetWindowLongW(hwnd, _GWL_EXSTYLE)
+            user32.SetWindowLongW(hwnd, _GWL_EXSTYLE, ex_style | _WS_EX_LAYERED)
+            user32.SetLayeredWindowAttributes(hwnd, _COLORKEY_BLACK, 0, _LWA_COLORKEY)
             user32.SetWindowPos(
-                found_hwnd[0],
+                hwnd,
                 _HWND_TOPMOST,
                 0,
                 0,
                 0,
                 0,
-                _SWP_NOMOVE | _SWP_NOSIZE | _SWP_SHOWWINDOW,
+                _SWP_NOMOVE | _SWP_NOSIZE | _SWP_FRAMECHANGED | _SWP_SHOWWINDOW,
             )
+            rect = wt.RECT()
+            user32.GetWindowRect(hwnd, ctypes.byref(rect))
+            w = max(120, rect.right - rect.left)
+            h = max(120, rect.bottom - rect.top)
+            rgn = gdi32.CreateRoundRectRgn(8, 38, w - 8, h - 8, 22, 22)
+            user32.SetWindowRgn(hwnd, rgn, True)
             return True
         time.sleep(0.25)
     return False
@@ -385,7 +432,8 @@ class DesktopHudController:
                 exe,
                 f"--app={url}",
                 f"--user-data-dir={self.profile_dir}",
-                "--window-size=380,148",
+                "--window-size=280,335",
+                "--disable-gpu-compositing",
                 "--no-first-run",
                 "--disable-features=TranslateUI",
             ]

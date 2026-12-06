@@ -21,7 +21,8 @@ footer{display:flex;justify-content:center;align-items:center;gap:10px;flex-wrap
 nav{display:flex;gap:2px;max-width:100%;border:1px solid #dfd5dd;padding:3px;background:#f8f4ed;border-radius:999px}
 p{color:#6b5c70;font-size:14px;line-height:1.5;margin:14px 0 0}
 [hidden]{display:none!important}
-body.compact,body.clear{min-height:100vh;background:transparent}
+html:has(body.clear){background:transparent!important}
+body.compact,body.clear{min-height:100vh;background:transparent!important}
 body.compact{background:#f6f1eb}
 body.clear main,body.compact main{width:100%;padding:0}
 body.clear header,body.clear section:not(.stage),body.clear footer,body.clear p{display:none}
@@ -78,7 +79,7 @@ body.clear .stage,body.compact .stage{height:100vh;min-height:0}
   let mode="idle",show=false,lookX=0,lookY=0,targetX=0,targetY=0,mouth=null;
   let time=0,last=0,lastDraw=0,birth=-10,mint=0,star=0,listen=0,nap=0;
   let pip=null,clockWindow=window,frame=0,clear=new URLSearchParams(location.search).has("transparent");
-  if(clear)document.body.classList.add("clear");
+  if(clear){document.documentElement.style.background="transparent";document.body.classList.add("clear");}
   function setMode(value){
     if(!["idle","listen","talk","nap"].includes(value))return;
     mode=value;mouth=null;

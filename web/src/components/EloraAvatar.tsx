@@ -83,6 +83,7 @@ export function EloraAvatar({
       <iframe
         ref={frameRef}
         src={AVATAR_SRC}
+        allowTransparency
         title="Elora 2D Companion"
         onLoad={() => {
           const api = getApi();

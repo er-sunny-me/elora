@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Elora HUD UI Test</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    font-family: "Segoe UI", system-ui, sans-serif;
+    background: #000000;
+    color: #f1f5f9;
+    user-select: none;
+  }
+  .hud-root {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: flex-end;
+    padding: 0 8px 8px;
+    gap: 2px;
+    background: #000000;
+  }
+  /* Pure 2D model on top — transparent #000000 background around character */
+  .model-stage {
+    position: relative;
+    width: 190px;
+    height: 176px;
+    flex-shrink: 0;
+    background: #000000;
+  }
+  .drag-handle {
+    position: absolute;
+    inset: 0 0 24px 0;
+    -webkit-app-region: drag;
+    z-index: 2;
+    cursor: move;
+  }
+  .model-stage iframe {
+    width: 100%;
+    height: 100%;
+    border: none;
+    background: transparent;
+    display: block;
+  }
+  .close-mini {
+    position: absolute;
+    top: 4px;
+    right: 0;
+    z-index: 5;
+    -webkit-app-region: no-drag;
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    border: 1px solid rgba(255,255,255,0.28);
+    background: rgb(16, 22, 36);
+    color: #e2e8f0;
+    font-size: 12px;
+    line-height: 1;
+    cursor: pointer;
+    opacity: 0.78;
+  }
+  .close-mini:hover { opacity: 1; background: rgb(225, 29, 72); color: #fff; }
+
+  /* Controls cleanly stacked BELOW the 2D model */
+  .bottom-dock {
+    width: 100%;
+    max-width: 256px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding: 7px 9px;
+    border-radius: 16px;
+    background: rgb(15, 21, 36);
+    border: 1px solid rgba(56, 189, 248, 0.42);
+    -webkit-app-region: no-drag;
+  }
+  .dock-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+  }
+  .status-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 10.5px;
+    font-weight: 700;
+    color: #bae6fd;
+    -webkit-app-region: drag;
+    cursor: move;
+  }
+  .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #38bdf8;
+  }
+  .btn-group {
+    display: flex;
+    gap: 4px;
+  }
+  button.pill {
+    border: 1px solid rgba(255,255,255,0.18);
+    background: rgb(28, 36, 56);
+    color: #e2e8f0;
+    border-radius: 999px;
+    padding: 3px 8px;
+    font-size: 10.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  button.pill.primary {
+    border-color: rgba(56, 189, 248, 0.65);
+    background: rgb(14, 116, 168);
+    color: #f0f9ff;
+  }
+  .ask-row {
+    display: flex;
+    gap: 4px;
+  }
+  .ask-row input {
+    flex: 1;
+    min-width: 0;
+    border: 1px solid rgba(255,255,255,0.18);
+    background: rgb(9, 13, 24);
+    color: #f8fafc;
+    border-radius: 999px;
+    padding: 4px 9px;
+    font-size: 11px;
+    outline: none;
+  }
+</style>
+</head>
+<body>
+  <div class="hud-root">
+    <div class="model-stage">
+      <div class="drag-handle" title="Drag Elora anywhere"></div>
+      <button type="button" class="close-mini" onclick="window.close()" title="Close HUD">×</button>
+      <iframe id="avatarFrame" src="/avatar-2d/Elora.html?transparent=1" allowtransparency="true" title="Elora 2D"></iframe>
+    </div>
+    <div class="bottom-dock">
+      <div class="dock-row">
+        <span class="status-badge"><span class="dot"></span>Elora · idle</span>
+        <div class="btn-group">
+          <button type="button" class="pill primary">Live</button>
+          <button type="button" class="pill">Mute</button>
+          <button type="button" class="pill" onclick="toggleHelpers()">Helpers</button>
+        </div>
+      </div>
+      <form class="ask-row" onsubmit="event.preventDefault()">
+        <input placeholder="Ask Elora..." />
+        <button type="submit" class="pill primary">Ask</button>
+      </form>
+    </div>
+  </div>
+<script>
+  let helpers = false;
+  function toggleHelpers() {
+    const f = document.getElementById("avatarFrame");
+    const api = f && f.contentWindow && f.contentWindow.eloraAvatar;
+    if (!api) return;
+    helpers = !helpers;
+    api.summon(helpers);
+  }
+</script>
+</body>
+</html>

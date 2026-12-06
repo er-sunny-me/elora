@@ -15,6 +15,8 @@ class TestDesktopHud(unittest.TestCase):
         self.assertIn("/avatar-2d/Elora.html?transparent=1", html)
         self.assertIn("ws://127.0.0.1:8766", html)
         self.assertIn("eloraAvatar", html)
+        self.assertIn("bottom-dock", html)
+        self.assertIn("model-stage", html)
         self.assertIn("/api/chat", html)
 
     def test_hud_controller_respects_disable_env(self):
