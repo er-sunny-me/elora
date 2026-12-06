@@ -3288,10 +3288,12 @@ def make_http_handler(backend: RosePcBackend):
                 # waitForManualRun): the dashboard polls this after
                 # POST /api/cron/<id>/run returns a runId. The record
                 # carries no instruction text — only the run result
-                # shape (ok/ran/reason/jobId). Unknown covers a bad id
-                # and a record lost to a restart or the finished-
-                # records cap; the dashboard reports that as "run no
-                # longer tracked", never as still queued.
+                # shape (ok/ran/reason/jobId). Run 92 made the
+                # records durable: finished and interrupted runs
+                # survive a restart, so unknown now covers only a bad
+                # id and a record lost to the finished-records cap;
+                # the dashboard reports that as "run no longer
+                # tracked", never as still queued.
                 run_id = urllib.parse.unquote(path[len("/api/cron/runs/"):])
                 if not run_id or "/" in run_id:
                     self._send_json(400, {"ok": False, "error": "Invalid run ID"})

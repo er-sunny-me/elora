@@ -588,6 +588,16 @@ class MemoryVectorStore:
                     outcome TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS cron_runs_job ON cron_runs(job_id, id);
+                CREATE TABLE IF NOT EXISTS cron_manual_runs (
+                    run_id TEXT PRIMARY KEY,
+                    job_id INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    result_json TEXT,
+                    created_at INTEGER NOT NULL,
+                    finished_at INTEGER
+                );
+                CREATE INDEX IF NOT EXISTS cron_manual_runs_created
+                    ON cron_manual_runs(created_at, run_id);
                 CREATE TABLE IF NOT EXISTS task_runs (
                     id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,
                     state TEXT NOT NULL, started_at INTEGER NOT NULL, summary TEXT NOT NULL DEFAULT '',
@@ -1625,6 +1635,165 @@ class MemoryVectorStore:
             conn.execute("""DELETE FROM cron_runs WHERE job_id=? AND id NOT IN
                          (SELECT id FROM cron_runs WHERE job_id=? ORDER BY id DESC LIMIT 50)""",
                          (job_id, job_id))
+
+    # -- durable manual-run records (Run 92, OpenClaw
+    # commitCronRunRequests / cron.requestRuns) -----------------------
+    # Run 91 kept queued manual runs in memory only: a restart dropped
+    # every queued/running/finished record, so the dashboard's GET
+    # /api/cron/runs/<id> answered 404 ("run no longer tracked") and a
+    # run that was queued across the restart fired never, leaving no
+    # trace at all. These rows are the durable commit OpenClaw makes
+    # before its run-queue adopts a request: the scheduler writes the
+    # record at enqueue, updates it at every status change, and on
+    # boot marks whatever is still unfinished as interrupted — the
+    # owner always sees what happened to the run they asked for.
+    # Statuses: 'queued' | 'running' | 'done' | 'interrupted'. The
+    # result is the run_job_now-shaped dict (ok/ran/reason/jobId),
+    # JSON-encoded; it never carries the instruction text.
+
+    def save_manual_run(
+        self, run_id: str, job_id: int, created_at_ms: Optional[int] = None
+    ) -> None:
+        """Durably admit one queued manual run (status 'queued')."""
+        now = created_at_ms if created_at_ms is not None else int(time.time() * 1000)
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT INTO cron_manual_runs(run_id, job_id, status, result_json,"
+                " created_at, finished_at) VALUES (?, ?, 'queued', NULL, ?, NULL)",
+                (str(run_id), int(job_id), now),
+            )
+
+    def update_manual_run(
+        self,
+        run_id: str,
+        status: str,
+        result: Optional[Dict[str, Any]] = None,
+        finished_at_ms: Optional[int] = None,
+    ) -> bool:
+        """Move one durable run record to ``status``; True when it existed.
+
+        ``result`` is stored JSON-encoded (or NULL to leave it unset);
+        ``finished_at_ms`` defaults to now for 'done'/'interrupted'
+        and stays NULL for 'queued'/'running' unless given.
+        """
+        if status in ("done", "interrupted") and finished_at_ms is None:
+            finished_at_ms = int(time.time() * 1000)
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE cron_manual_runs SET status = ?, result_json = ?,"
+                " finished_at = ? WHERE run_id = ?",
+                (
+                    status,
+                    json.dumps(result) if result is not None else None,
+                    finished_at_ms,
+                    str(run_id),
+                ),
+            )
+            return cur.rowcount > 0
+
+    @staticmethod
+    def _manual_run_record(row: sqlite3.Row) -> Dict[str, Any]:
+        """One cron_manual_runs row in the API record shape."""
+        result = None
+        if row["result_json"]:
+            try:
+                result = json.loads(row["result_json"])
+            except (TypeError, ValueError):
+                result = None
+        return {
+            "runId": row["run_id"],
+            "jobId": row["job_id"],
+            "status": row["status"],
+            "result": result,
+            "createdAtMs": row["created_at"],
+            "finishedAtMs": row["finished_at"],
+        }
+
+    def get_manual_run(self, run_id: str) -> Optional[Dict[str, Any]]:
+        """One durable manual-run record, or None when unknown."""
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM cron_manual_runs WHERE run_id = ?", (str(run_id),)
+            ).fetchone()
+        return self._manual_run_record(row) if row is not None else None
+
+    def list_manual_runs(self, limit: int = 50) -> List[Dict[str, Any]]:
+        """Durable manual-run records, newest first (cap = ``limit``)."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM cron_manual_runs"
+                " ORDER BY created_at DESC, run_id DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+        return [self._manual_run_record(r) for r in rows]
+
+    def list_unfinished_manual_runs(self) -> List[Dict[str, Any]]:
+        """Durable runs that never settled ('queued' / 'running')."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM cron_manual_runs WHERE status IN ('queued', 'running')"
+                " ORDER BY created_at ASC, run_id ASC"
+            ).fetchall()
+        return [self._manual_run_record(r) for r in rows]
+
+    def mark_interrupted_manual_runs(
+        self,
+        now_ms: Optional[int] = None,
+        exclude_run_ids: Optional[Any] = None,
+    ) -> int:
+        """Mark every unfinished durable run 'interrupted'; returns the count.
+
+        This is the boot-recovery step: a run that was queued or
+        running when the process died never fired and never will — it
+        is recorded honestly as interrupted (``reason: "interrupted"``)
+        instead of vanishing. ``exclude_run_ids`` are runs live in the
+        current process (a recovery called while the worker is
+        running) — those keep their in-memory record and settle
+        normally; they are never marked interrupted from under the
+        worker.
+        """
+        now = now_ms if now_ms is not None else int(time.time() * 1000)
+        exclude = {str(r) for r in (exclude_run_ids or [])}
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT run_id, job_id FROM cron_manual_runs"
+                " WHERE status IN ('queued', 'running')"
+            ).fetchall()
+            count = 0
+            for row in rows:
+                if row["run_id"] in exclude:
+                    continue
+                result = {
+                    "ok": False,
+                    "ran": False,
+                    "reason": "interrupted",
+                    "jobId": row["job_id"],
+                }
+                conn.execute(
+                    "UPDATE cron_manual_runs SET status = 'interrupted',"
+                    " result_json = ?, finished_at = ? WHERE run_id = ?",
+                    (json.dumps(result), now, row["run_id"]),
+                )
+                count += 1
+            return count
+
+    def prune_manual_runs(self, keep: int = 50) -> int:
+        """Drop finished durable run records past the newest ``keep``.
+
+        Only 'done' / 'interrupted' rows are ever pruned — a queued
+        or running row is a run that has not fired yet, and losing it
+        would silently drop the owner's request (same rule as the
+        scheduler's in-memory cap, Run 91). Returns rows deleted.
+        """
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM cron_manual_runs WHERE status IN ('done', 'interrupted')"
+                " AND run_id NOT IN (SELECT run_id FROM cron_manual_runs"
+                " WHERE status IN ('done', 'interrupted')"
+                " ORDER BY created_at DESC, run_id DESC LIMIT ?)",
+                (int(keep),),
+            )
+            return cur.rowcount
 
     def schedule_retry(self, job_id: int, delay_ms: int, now_ms: Optional[int] = None) -> Optional[int]:
         """Queue a retry for a failed occurrence (Run 81).

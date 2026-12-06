@@ -60,11 +60,11 @@ SKIP_REASON_ALREADY_RUNNING = "already_running"
 SKIPPED_ALREADY_RUNNING = "skipped_already_running"
 
 #: How many finished manual-run records the scheduler keeps (Run 91).
-#: The run queue is in-memory, like the poll loop's in-flight set — a
-#: restart drops queued/running history, which the dashboard reports
-#: as "run no longer tracked". Queued/running records are never
-#: pruned, only finished ones, so a burst of enqueues can never lose
-#: a run that has not fired yet.
+#: The same cap applies to the durable rows (Run 92): the in-memory
+#: cache and the SQLite table are pruned together, so the two can
+#: never disagree about which runs exist. Queued/running records are
+#: never pruned, only finished ones, so a burst of enqueues can never
+#: lose a run that has not fired yet.
 MAX_MANUAL_RUN_RECORDS = 50
 
 
@@ -120,11 +120,15 @@ class PcCronScheduler:
         # started lazily on the first enqueue; it lives as long as the
         # scheduler object (stop() only stops polling — a queued run
         # must still fire after a poll stop, exactly like run_job_now
-        # works while the loop is stopped). Records are in-memory only:
-        # a restart drops them, and get/wait then report the run as
-        # unknown — the dashboard treats that as "run no longer
-        # tracked". _manual_run_events holds one threading.Event per
-        # run id so wait_for_manual_run can block without polling.
+        # works while the loop is stopped). Records live in memory for
+        # fast get/wait AND durably in the store (Run 92, OpenClaw
+        # commitCronRunRequests): a restart no longer drops them —
+        # recover_manual_runs() (called by start()) marks whatever
+        # was still unfinished as interrupted and reloads the
+        # finished records, so GET /api/cron/runs/<id> keeps working
+        # across a restart. _manual_run_events holds one
+        # threading.Event per run id so wait_for_manual_run can block
+        # without polling.
         self._manual_queue: queue.Queue = queue.Queue()
         self._manual_runs: Dict[str, Dict[str, Any]] = {}
         self._manual_run_events: Dict[str, threading.Event] = {}
@@ -410,6 +414,104 @@ class PcCronScheduler:
             del self._manual_runs[oldest_done]
             self._manual_run_events.pop(oldest_done, None)
 
+    # -- durable manual-run records (Run 92, OpenClaw
+    # commitCronRunRequests) ------------------------------------------
+    # Every status change is written to the store as well as to the
+    # in-memory cache, best-effort: a store that cannot persist (an
+    # old double without the new methods, a locked DB) must never
+    # break the run itself — the in-memory record still fires and
+    # settles, exactly like Run 91. All three helpers swallow their
+    # own exceptions and log, so callers never need try/except.
+
+    def _persist_manual_run(self, record: Dict[str, Any]) -> None:
+        """Durably admit one queued run (best-effort, never raises)."""
+        try:
+            save = getattr(self.store, "save_manual_run", None)
+            if save is not None:
+                save(record["runId"], record["jobId"], record["createdAtMs"])
+        except Exception:
+            logger.exception(
+                "cron manual run could not be persisted (run id=%s); continuing in-memory",
+                record.get("runId"),
+            )
+
+    def _persist_manual_run_update(
+        self,
+        run_id: str,
+        status: str,
+        result: Optional[Dict[str, Any]] = None,
+        finished_at_ms: Optional[int] = None,
+    ) -> None:
+        """Durably record one run's status change (best-effort)."""
+        try:
+            update = getattr(self.store, "update_manual_run", None)
+            if update is not None:
+                update(run_id, status, result=result, finished_at_ms=finished_at_ms)
+        except Exception:
+            logger.exception(
+                "cron manual run update could not be persisted (run id=%s); continuing in-memory",
+                run_id,
+            )
+
+    def _prune_persisted_manual_runs(self) -> None:
+        """Prune durable finished records to the same cap (best-effort)."""
+        try:
+            prune = getattr(self.store, "prune_manual_runs", None)
+            if prune is not None:
+                prune(MAX_MANUAL_RUN_RECORDS)
+        except Exception:
+            logger.exception("cron manual run prune could not be persisted; continuing")
+
+    def recover_manual_runs(self) -> Dict[str, Any]:
+        """Recover durable manual-run records after a restart (Run 92).
+
+        Boot-time step, called by :meth:`start`: whatever was still
+        queued/running when the process died is marked interrupted
+        (it never fired and never will — the owner gets an honest
+        record instead of a vanished run), and the finished records
+        are reloaded into the in-memory cache so get/wait keep working
+        across the restart. Runs live in *this* process are excluded
+        from the interruption — a recovery called while the worker is
+        running must never mark a live run from under it. Safe to
+        call twice: the second call finds nothing unfinished and
+        loads nothing new. An old store double without the new
+        methods degrades to ``{"ok": True, "interrupted": 0,
+        "loaded": 0}`` — Run 91 behaviour, no crash.
+        """
+        interrupted = 0
+        loaded = 0
+        try:
+            with self._manual_runs_lock:
+                live_ids = set(self._manual_runs)
+            marker = getattr(self.store, "mark_interrupted_manual_runs", None)
+            if marker is not None:
+                interrupted = marker(exclude_run_ids=live_ids) or 0
+        except Exception:
+            logger.exception("cron manual-run recovery could not mark interrupted runs")
+        try:
+            lister = getattr(self.store, "list_manual_runs", None)
+            if lister is not None:
+                for row in lister(MAX_MANUAL_RUN_RECORDS) or []:
+                    # Only settled rows reload: after marking, no
+                    # queued/running row should remain — if one does
+                    # (the marker failed), it stays unknown rather
+                    # than becoming a wait that can never settle.
+                    if row.get("status") not in ("done", "interrupted"):
+                        continue
+                    with self._manual_runs_lock:
+                        if row["runId"] in self._manual_runs:
+                            continue
+                        self._manual_runs[row["runId"]] = dict(row)
+                        # Settled rows only (guard above), so the event
+                        # is set: wait returns their stored result.
+                        event = threading.Event()
+                        event.set()
+                        self._manual_run_events[row["runId"]] = event
+                    loaded += 1
+        except Exception:
+            logger.exception("cron manual-run recovery could not reload finished runs")
+        return {"ok": True, "interrupted": interrupted, "loaded": loaded}
+
     def _ensure_manual_worker(self) -> None:
         """Start the manual-run worker thread if it is not alive."""
         with self._manual_worker_lock:
@@ -465,6 +567,14 @@ class PcCronScheduler:
             record["result"] = dict(result)
             record["finishedAtMs"] = int(time.time() * 1000)
             event = self._manual_run_events.get(run_id)
+        # Durable first, then wake the waiters: a waiter that reads
+        # through the store fallback sees the settled row either way.
+        # The store row carries the same finished timestamp as the
+        # in-memory record, so the two never disagree by a millisecond.
+        self._persist_manual_run_update(
+            run_id, "done", result=dict(result), finished_at_ms=record["finishedAtMs"]
+        )
+        self._prune_persisted_manual_runs()
         if event is not None:
             event.set()
         if self.on_manual_run_finished is not None and record is not None:
@@ -492,6 +602,7 @@ class PcCronScheduler:
             if record is None:
                 return
             record["status"] = "running"
+        self._persist_manual_run_update(run_id, "running")
         job = self._get_job(job_id)
         if job is None:
             self._finish_manual_run(
@@ -578,6 +689,12 @@ class PcCronScheduler:
             }
             self._manual_run_events[run_id] = threading.Event()
             self._prune_manual_runs_locked()
+            admitted = dict(self._manual_runs[run_id])
+        # Run 92: the durable commit (OpenClaw commitCronRunRequests)
+        # happens at admission — the request survives a restart even
+        # if the worker never gets to it. Best-effort: a store that
+        # cannot persist never blocks the enqueue.
+        self._persist_manual_run(admitted)
         self._ensure_manual_worker()
         self._manual_queue.put((run_id, jid))
         return {"ok": True, "enqueued": True, "runId": run_id, "jobId": jid}
@@ -585,15 +702,31 @@ class PcCronScheduler:
     def get_manual_run(self, run_id: Any) -> Optional[Dict[str, Any]]:
         """One queued manual run's record, or None when unknown.
 
-        Unknown covers a bad id and a record lost to a restart or to
-        the finished-records cap — the caller cannot tell those apart,
-        and must not pretend the run is still queued.
+        Unknown covers a bad id and a record lost to the finished-
+        records cap. A restart no longer loses records (Run 92): a
+        run missing from the in-memory cache is read back from the
+        durable store — finished and interrupted runs survive it, so
+        the dashboard keeps showing what happened to the run it
+        asked for. The fallback returns a copy and never re-caches:
+        a record the cap pruned from memory stays pruned.
         """
         if not isinstance(run_id, str):
             return None
         with self._manual_runs_lock:
             record = self._manual_runs.get(run_id)
-            return dict(record) if record is not None else None
+            if record is not None:
+                return dict(record)
+        try:
+            getter = getattr(self.store, "get_manual_run", None)
+            if getter is not None:
+                stored = getter(run_id)
+                return dict(stored) if stored is not None else None
+        except Exception:
+            logger.exception(
+                "cron manual run lookup failed in store (run id=%s); treating as unknown",
+                run_id,
+            )
+        return None
 
     def wait_for_manual_run(
         self, run_id: Any, timeout_sec: Optional[float] = None
@@ -610,13 +743,23 @@ class PcCronScheduler:
         (One narrow edge: a run that settles and is then pruned by
         the finished-records cap before the waiter reads it also
         returns None — the caller treats it as unknown, never as
-        still queued.)
+        still queued.) A run recovered from the durable store after
+        a restart (Run 92) has no live event: a settled one returns
+        its stored result at once, an unfinished one was already
+        marked interrupted by recovery, so it returns that result.
         """
         if not isinstance(run_id, str):
             return None
         with self._manual_runs_lock:
             event = self._manual_run_events.get(run_id)
         if event is None:
+            # No live event: either the run settled before this
+            # process started (durable record) or the id is unknown.
+            # A settled durable record answers at once; anything
+            # else is unknown, never "still queued".
+            stored = self.get_manual_run(run_id)
+            if stored is not None and stored.get("result") is not None:
+                return dict(stored["result"])
             return None
         if not event.wait(timeout_sec):
             return None
@@ -734,6 +877,10 @@ class PcCronScheduler:
         if self._thread is not None and self._thread.is_alive():
             logger.warning("cron scheduler start() ignored: previous thread still running")
             return
+        # Run 92: recover durable manual-run records before polling
+        # starts — a restart must not silently drop the run the owner
+        # asked for (see recover_manual_runs).
+        self.recover_manual_runs()
         self._running = True
         self._thread = threading.Thread(target=self._loop, daemon=True, name="RosePcCronThread")
         self._thread.start()
