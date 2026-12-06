@@ -523,7 +523,12 @@ class RosePcBackend:
             controller=self.controller,
             on_change=lambda: self._broadcast({"type": "macros_changed", "macros": self.macro_recorder.list_macros()}),
         )
-        self.desktop_hud = DesktopHudController(http_port=self.http_port)
+        self.desktop_hud = DesktopHudController(
+            http_port=self.http_port,
+            on_toggle_live=lambda: self.stop_session() if self.state not in ("idle", "error") else self.start_session(),
+            on_toggle_mute=self.toggle_mute,
+            on_ask=self.send_text,
+        )
         self.telegram_bridge = TelegramRemoteBridge(
             token_getter=lambda: self.settings.telegram_bot_token,
             enabled_getter=lambda: bool(self.settings.telegram_enabled),
@@ -1633,7 +1638,7 @@ class RosePcBackend:
         if getattr(self, "telegram_bridge", None):
             self.telegram_bridge.stop()
         if getattr(self, "desktop_hud", None):
-            self.desktop_hud.close()
+            self.desktop_hud.shutdown()
         self.cron_scheduler.stop()
         self.stop_session()
         if getattr(self, "intelligence", None) is not None:
@@ -1671,6 +1676,8 @@ class RosePcBackend:
                 mic = round(self.mic_amp if active else 0.0, 4)
                 spk = round(self.speaker_amp if active else 0.0, 4)
                 self._broadcast({"type": "amplitude", "mic": mic, "speaker": spk})
+                if getattr(self, "desktop_hud", None):
+                    self.desktop_hud.update_live_state(state=self.state, muted=self.muted, speaker_amp=float(spk))
                 last_sent_zero = not active
             time.sleep(0.05)
 
@@ -1766,6 +1773,13 @@ class RosePcBackend:
                 "activeOutput": self.audio_engine.active_output_label,
             }
         )
+        if getattr(self, "desktop_hud", None):
+            try:
+                runs = (self.multi_agent.get_overview() or {}).get("runs") or []
+                active_w = sum(1 for r in runs if r.get("status") in ("RUNNING", "QUEUED"))
+            except Exception:
+                active_w = 0
+            self.desktop_hud.update_live_state(state=self.state, muted=self.muted, active_workers=active_w)
 
     def _set_state(self, state: str, status: str) -> None:
         with self._lock:

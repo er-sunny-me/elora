@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from desktop_hud import DesktopHudController, build_desktop_hud_html
+from desktop_hud import DesktopHudController, EloraPuppetRenderer, build_desktop_hud_html
 
 
 class TestDesktopHud(unittest.TestCase):
@@ -19,9 +19,23 @@ class TestDesktopHud(unittest.TestCase):
         self.assertIn("model-stage", html)
         self.assertIn("/api/chat", html)
 
-    def test_hud_controller_respects_disable_env(self):
+    def test_native_puppet_renderer_produces_transparent_colorkey_frame(self):
+        inp = Path(__file__).resolve().parents[1] / "avatar-2d" / "Elora.inp"
+        renderer = EloraPuppetRenderer(str(inp), width=160, height=150)
+        rgb = renderer.render_colorkey_rgb()
+        self.assertEqual(rgb.size, (160, 150))
+        # Outer corner pixel is exact colorkey #010203 -> (1, 2, 3) for Win32 transparency
+        self.assertEqual(rgb.getpixel((2, 2)), (1, 2, 3))
+        # Center of character is non-transparent
+        self.assertNotEqual(rgb.getpixel((80, 90)), (1, 2, 3))
+
+    def test_hud_controller_respects_disable_env_and_state_updates(self):
         with patch.dict(os.environ, {"ROSE_DISABLE_DESKTOP_HUD": "1"}):
             ctl = DesktopHudController(http_port=8765)
+            ctl.update_live_state(state="speaking", muted=True, speaker_amp=0.6, active_workers=2)
+            self.assertEqual(ctl._state, "speaking")
+            self.assertTrue(ctl._muted)
+            self.assertEqual(ctl._active_workers, 2)
             res = ctl.show()
             self.assertTrue(res["ok"])
             self.assertTrue(res["disabled"])
