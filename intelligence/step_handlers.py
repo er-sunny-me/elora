@@ -843,14 +843,31 @@ _COMPARATIVE_MARKERS = (
     # match — a mid-clause "with the first" ("The box comes with
     # the first, contains the manual.") reads the ordinal as the
     # object there, marker or no marker (probe-measured).
+    # Run 62: a pause comma (or semicolon) after the verb is a joint
+    # of the shape too — "And with the second outshines, the prize."
+    # stayed shared (the Run 61 residual) although the kind gate
+    # already read it as the verb: it strips punctuation from its
+    # word lists, so the comma never reached it — only the marker
+    # saw the comma and refused. The verb slot now carries an
+    # optional ``[,;]?`` in both arms, so a comma before the article
+    # object ("outshines, the prize"), before a bare-noun object
+    # ("outshines, victory"), and before a post-verb adverb
+    # ("outshines, clearly the prize") all consult their ordinals
+    # the way the no-comma forms already did. The kind gate still
+    # does the attributing, so nothing the gate fails closed on
+    # moves: a noun in the verb slot ("CEO, wins the prize"),
+    # a homograph bare object ("outshines, change"), a denylist
+    # word ("outshines, home") and the three-adverb cap all stay
+    # shared, and a double comma ("outshines,, the prize") still
+    # fails closed — one ``[,;]?`` matches one comma.
     r"\bwith\s+the\s+(?:first|second)[,;]?\s+(?:"
     + _FRONTED_WITH_ADVERB
-    + r"[,;]?\s+){0,2}(?!the\b|a\b|an\b)[a-z]+(?:\s+"
+    + r"[,;]?\s+){0,2}(?!the\b|a\b|an\b)[a-z]+[,;]?(?:\s+"
     + _FRONTED_WITH_ADVERB
     + r"[,;]?){0,2}\s+(?:the|a|an)\s+[a-z]+\b",
     r"\bwith\s+the\s+(?:first|second)[,;]?\s+(?:"
     + _FRONTED_WITH_ADVERB
-    + r"[,;]?\s+){0,2}(?!the\b|a\b|an\b)[a-z]+(?:\s+"
+    + r"[,;]?\s+){0,2}(?!the\b|a\b|an\b)[a-z]+[,;]?(?:\s+"
     + _FRONTED_WITH_ADVERB
     + r"[,;]?){0,2}\s+"
     + _FRONTED_WITH_BARE_OBJECT_DENY

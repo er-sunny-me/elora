@@ -3084,14 +3084,14 @@ class TestCompareHandlers(unittest.TestCase):
                 ),
                 "b",
             )
-        # a comma after the verb is not a joint of the shape
-        # (residual, safe direction), and a third adverb still fails
-        # closed (the Run 42 cap):
+        # a comma after the verb is a joint of the shape now (Run
+        # 62) — the pin below flipped shared -> "b" — and a third
+        # adverb still fails closed (the Run 42 cap):
         self.assertEqual(
             _fact_side(
                 "And with the second outshines, the prize.", "Gemini 4", "Claude Opus"
             ),
-            "shared",
+            "b",
         )
         self.assertEqual(
             _fact_side(
@@ -7552,6 +7552,322 @@ class TestCompareHandlers(unittest.TestCase):
         self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (2, 2, 1))
         self.assertEqual(out["sideAFacts"][1]["fact"], "And with the first quite follows the prize.")
         self.assertEqual(out["sideBFacts"][1]["fact"], "And with the second outshines the prize.")
+        self.assertEqual(out["sharedFacts"][0]["fact"], "It does something.")
+        self.assertEqual(out["confidence"], 0.7)
+
+    def test_fact_side_fronted_with_verb_comma(self):
+        # Run 62: a pause comma (or semicolon) after the verb is a
+        # joint of the fronted-"with" shape — "And with the second
+        # outshines, the prize." stayed shared (Run 61 residual,
+        # probe-measured: kind "verb", context False — the marker
+        # was the only gap), while the pronoun twin already landed
+        # on its side. The pin in
+        # test_fact_side_fronted_with_shape_marker flips with it.
+        # Unknown verbs, both directions, article object:
+        for verb in ("outshines", "eclipses", "trounces", "dwarfs", "surpasses"):
+            self.assertEqual(
+                _fact_side(
+                    f"And with the second {verb}, the prize.", "Gemini 4", "Claude Opus"
+                ),
+                "b",
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"And with the first {verb}, the prize.", "Gemini 4", "Claude Opus"
+                ),
+                "a",
+            )
+        self.assertEqual(
+            _fact_side_detail(
+                "And with the second outshines, the prize.", "Gemini 4", "Claude Opus"
+            ),
+            ("b", "pronoun"),
+        )
+        # Listed verbs read the same way:
+        for verb in ("comes", "follows", "arrives"):
+            self.assertEqual(
+                _fact_side(
+                    f"And with the second {verb}, the prize.", "Gemini 4", "Claude Opus"
+                ),
+                "b",
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"And with the first {verb}, the prize.", "Gemini 4", "Claude Opus"
+                ),
+                "a",
+            )
+        # Bare-noun object, both directions:
+        for noun in ("victory", "success", "glory"):
+            self.assertEqual(
+                _fact_side(
+                    f"And with the second outshines, {noun}.", "Gemini 4", "Claude Opus"
+                ),
+                "b",
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"And with the first outshines, {noun}.", "Gemini 4", "Claude Opus"
+                ),
+                "a",
+            )
+        self.assertEqual(
+            _fact_side(
+                "And with the second comes, victory.", "Gemini 4", "Claude Opus"
+            ),
+            "b",
+        )
+        # Indefinite articles, and "the other" as the object:
+        for article in ("a prize", "an award", "the other"):
+            self.assertEqual(
+                _fact_side(
+                    f"And with the second outshines, {article}.", "Gemini 4", "Claude Opus"
+                ),
+                "b",
+            )
+        # A semicolon after the verb, and a comma before a
+        # post-verb adverb (with and without its own comma):
+        self.assertEqual(
+            _fact_side(
+                "And with the second outshines; the prize.", "Gemini 4", "Claude Opus"
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the second outshines; clearly the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the second outshines, clearly the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the second outshines, clearly, the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the second outshines, clearly victory.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        # A pre-verb adverb with the comma after the verb:
+        self.assertEqual(
+            _fact_side(
+                "And with the second quite outshines, the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        # All 13 leaders, both directions:
+        for leader in (
+            "And", "But", "So", "Then", "Now", "Well", "Also", "Yet",
+            "However", "Still", "Even", "Just", "Only",
+        ):
+            self.assertEqual(
+                _fact_side(
+                    f"{leader} with the second outshines, the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "b",
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"{leader} with the first outshines, the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "a",
+            )
+        # Punctuation lead-ins, and an unattributed first clause:
+        for lead_in in ("In the end,", "Note:", "After the break,"):
+            self.assertEqual(
+                _fact_side(
+                    f"{lead_in} with the second outshines, the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "b",
+            )
+        self.assertEqual(
+            _fact_side(
+                "It is cheap, and with the second outshines, the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        # Two clauses, two subjects — shared-"both", the Run 53 way:
+        self.assertEqual(
+            _fact_side(
+                "The former wins, and with the second outshines, the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        # A comma after the verb also ends the accompaniment clause,
+        # so a second pointer after it reads as its own subject —
+        # shared-"both", where the no-comma twin reads "b" via the
+        # verb+object shape (pre-existing, stash-verified):
+        self.assertEqual(
+            _fact_side(
+                "And with the second comes, the first wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        # A second clause about a non-pointer subject reads the
+        # same way "the prize is won" already did (Run 61):
+        self.assertEqual(
+            _fact_side(
+                "And with the second walks, the dog barks.", "Gemini 4", "Claude Opus"
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the second runs, the race is over.", "Gemini 4", "Claude Opus"
+            ),
+            "b",
+        )
+        # The kind gate still does the attributing — everything it
+        # fails closed on stays shared: a noun in the verb slot,
+        # a denylist word, a homograph bare object (the article
+        # disambiguates it), the three-adverb cap, a double comma:
+        for noun in ("CEO", "model"):
+            self.assertEqual(
+                _fact_side(
+                    f"And with the second {noun}, wins the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "shared",
+            )
+        for word in sorted(_FRONTED_ACCOMPANIMENT_NON_NOUNS):
+            self.assertEqual(
+                _fact_side(
+                    f"And with the second outshines, {word}.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "shared",
+            )
+        for word in ("change", "help", "praise", "support"):
+            self.assertEqual(
+                _fact_side(
+                    f"And with the second outshines, {word}.", "Gemini 4", "Claude Opus"
+                ),
+                "shared",
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"And with the second outshines, the {word}.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "b",
+            )
+        self.assertEqual(
+            _fact_side(
+                "And with the second very clearly quite outshines, the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the second outshines,, the prize.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        # A parenthetical after the verb is NOT read through — the
+        # kind gate has no skip there (residual, safe direction):
+        self.assertEqual(
+            _fact_side(
+                "And with the second outshines, unlike the former, the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        # The old guards still hold behind the new joint: a
+        # relative clause, a mid-clause "with the ordinal", a plain
+        # sequence fact, and a dislocated subject:
+        self.assertEqual(
+            _fact_side(
+                "The guide ships with the first, appears in the index.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The box comes with the first, contains the manual.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The first step comes with the setup.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the second, the first wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+
+    def test_compare_items_fronted_with_verb_comma_pointer_facts(self):
+        # Run 62, end to end: an ordinal in a fronted "with" phrase
+        # whose verb carries a pause comma lands on its side
+        # through level 2, no embedder needed. Before Run 62 both
+        # facts stayed shared (probe-measured).
+        facts = {
+            "facts": [
+                {"fact": "Gemini 4 is fast and cheap.", "source": "Gemini 4 speed"},
+                {"fact": "Claude Opus writes careful code.", "source": "Claude Opus coding"},
+                {"fact": "And with the second outshines, the prize.", "source": "AI news roundup"},
+                {"fact": "And with the first comes, victory.", "source": "AI news roundup"},
+                {"fact": "It does something.", "source": "AI news roundup"},
+            ],
+            "factCount": 5,
+        }
+        out = self.registry.default_handler(
+            "compare_items",
+            _threaded_input(
+                "Compare Gemini 4 with Claude Opus — sort the gathered facts by side",
+                {"extract_facts": facts},
+            ),
+        )
+        self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (2, 2, 1))
+        self.assertEqual(out["sideAFacts"][1]["fact"], "And with the first comes, victory.")
+        self.assertEqual(out["sideBFacts"][1]["fact"], "And with the second outshines, the prize.")
         self.assertEqual(out["sharedFacts"][0]["fact"], "It does something.")
         self.assertEqual(out["confidence"], 0.7)
 
