@@ -506,7 +506,7 @@ PC_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "create_reminder_or_cron",
-        "description": "Schedule a one-time reminder or recurring cron/interval job. Whenever user asks to perform an action later (e.g. open Chrome after 2 minutes), set autoExecute=true and set actionType='open_app' & actionTarget='<app name>'. Examples: scheduleType='once' & scheduleValue='2m' or '2 minutes' or '19:30'; scheduleType='daily' & scheduleValue='08:30'; scheduleType='interval' & scheduleValue='60m'; scheduleType='cron' & scheduleValue='0 9 * * 1-5'. Optional activeHours='HH:MM-HH:MM' (end '24:00' allowed; overnight e.g. '22:00-06:00') restricts firing to that local-time window; creation is refused if the schedule can never land inside it.",
+        "description": "Schedule a one-time reminder or recurring cron/interval job. Whenever user asks to perform an action later (e.g. open Chrome after 2 minutes), set autoExecute=true and set actionType='open_app' & actionTarget='<app name>'. Examples: scheduleType='once' & scheduleValue='2m' or '2 minutes' or '19:30'; scheduleType='daily' & scheduleValue='08:30'; scheduleType='interval' & scheduleValue='60m'; scheduleType='cron' & scheduleValue='0 9 * * 1-5'. Optional activeHours='HH:MM-HH:MM' (end '24:00' allowed; overnight e.g. '22:00-06:00') restricts firing to that local-time window; creation is refused if the schedule can never land inside it. Optional timezone='Asia/Kolkata' (IANA name) reads the schedule clock and the active-hours window in that zone instead of PC local time.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
@@ -518,6 +518,7 @@ PC_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
                 "actionType": {"type": "STRING", "description": "Optional: agent, open_app, open_url, control_volume, media_control"},
                 "actionTarget": {"type": "STRING", "description": "Optional target app name, URL, or action arg."},
                 "activeHours": {"type": "STRING", "description": "Optional active-hours window 'HH:MM-HH:MM' in local time (end '24:00' allowed; overnight e.g. '22:00-06:00'). The job only fires inside this window."},
+                "timezone": {"type": "STRING", "description": "Optional IANA timezone, e.g. 'Asia/Kolkata' or 'America/New_York'. The schedule clock and the active-hours window are read in this zone instead of PC local time."},
             },
             "required": ["title", "instruction", "scheduleType", "scheduleValue"],
         },
@@ -1853,6 +1854,7 @@ class PcController:
                         action_type=str(args.get("actionType", "agent")),
                         action_target=str(args.get("actionTarget", "")),
                         active_hours=(args.get("activeHours") or None),
+                        timezone=(args.get("timezone") or None),
                     )
                 if name == "list_reminders":
                     jobs = self.memory_store.list_cron_jobs(

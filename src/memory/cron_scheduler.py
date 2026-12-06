@@ -10,6 +10,7 @@ except Exception:
     winsound = None
 
 from src.memory.active_hours import is_within_active_hours, parse_active_hours
+from src.memory.cron_timezone import now_in_timezone, resolve_timezone
 from src.memory.cron_retry import (
     MAX_RETRIES,
     OUTCOME_FAILED,
@@ -238,8 +239,21 @@ class PcCronScheduler:
                             window_raw,
                             job.get("id"),
                         )
+                # The window is read in the job's timezone (Run 82,
+                # OpenClaw activeHours.timezone): "now" is converted to
+                # that zone first; a stored zone that cannot be resolved
+                # on this machine fails OPEN to local time with a warning,
+                # same as a corrupt window.
+                job_tz = job.get("timezone")
+                if window is not None and job_tz and resolve_timezone(job_tz) is None:
+                    logger.warning(
+                        "cron job has unknown stored timezone %r "
+                        "(job id=%s); treating active hours as local time",
+                        job_tz,
+                        job.get("id"),
+                    )
                 if window is not None and not is_within_active_hours(
-                    window[0], window[1], self._now_fn()
+                    window[0], window[1], now_in_timezone(job_tz, self._now_fn())
                 ):
                     logger.info(
                         "cron job skipped: outside active hours %s "

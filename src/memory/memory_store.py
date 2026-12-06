@@ -21,6 +21,11 @@ from src.memory.active_hours import (
     is_minute_in_window,
     parse_active_hours,
 )
+from src.memory.cron_timezone import (
+    normalize_timezone,
+    resolve_timezone,
+    wall_to_epoch_ms,
+)
 
 LEGACY_DB_PATH = os.path.join(os.path.expanduser("~"), ".gema_pc", "gema_memory.db")
 LEGACY_ROSE_DB_PATH = os.path.join(os.path.expanduser("~"), ".rose_pc", "rose_memory.db")
@@ -160,9 +165,25 @@ def _normalize_schedule_type(schedule_type: str) -> str:
     return st
 
 
-def compute_next_run_ms(schedule_type: str, schedule_value: str, now_ms: Optional[int] = None) -> int:
+def compute_next_run_ms(
+    schedule_type: str,
+    schedule_value: str,
+    now_ms: Optional[int] = None,
+    timezone: Optional[str] = None,
+) -> int:
+    """Next occurrence of a schedule, as epoch ms.
+
+    ``timezone`` is the job's IANA zone (Run 82, OpenClaw cron ``tz``):
+    daily / once-clock / once-ISO / cron wall clocks are read in that zone
+    (``"09:00"`` in ``Asia/Kolkata`` is 09:00 IST, i.e. 03:30 UTC), while
+    interval schedules are durations and ignore it. ``None`` means PC
+    local time, exactly as before. A wall time that does not exist
+    (spring-forward gap) is skipped — daily moves to the next day, cron
+    skips that minute, and a one-time ISO time is refused.
+    """
     now_s = (now_ms or int(time.time() * 1000)) / 1000.0
-    now_dt = datetime.fromtimestamp(now_s)
+    tz = resolve_timezone(timezone)
+    now_dt = datetime.fromtimestamp(now_s, tz=tz) if tz is not None else datetime.fromtimestamp(now_s)
     st = _normalize_schedule_type(schedule_type)
     sv = schedule_value.strip()
     dur_re = re.compile(
@@ -188,7 +209,17 @@ def compute_next_run_ms(schedule_type: str, schedule_value: str, now_ms: Optiona
         candidate = now_dt.replace(hour=hh, minute=mm, second=0, microsecond=0)
         if candidate <= now_dt:
             candidate += timedelta(days=1)
-        return int(candidate.timestamp() * 1000)
+        # A nonexistent wall time (DST gap) never fires at the wrong
+        # instant: skip to the next day's same wall time (at most a few
+        # days; the gap is a single day).
+        for _ in range(4):
+            nxt = wall_to_epoch_ms(
+                candidate.year, candidate.month, candidate.day, hh, mm, tz
+            )
+            if nxt is not None:
+                return nxt
+            candidate += timedelta(days=1)
+        raise ValueError(f"Invalid daily time (no such wall time near {sv!r}): {sv}")
 
     if st == "once":
         # Supports relative ("10m", "2 minutes", "in 15m") or ISO/datetime ("2026-12-03 19:30") or "HH:MM"
@@ -200,16 +231,30 @@ def compute_next_run_ms(schedule_type: str, schedule_value: str, now_ms: Optiona
             return int((now_s + max(2, n * mult)) * 1000)
         hm = re.match(r"^(\d{1,2}):(\d{2})$", sv)
         if hm:
-            candidate = now_dt.replace(hour=int(hm.group(1)), minute=int(hm.group(2)), second=0, microsecond=0)
+            hh, mm = int(hm.group(1)), int(hm.group(2))
+            candidate = now_dt.replace(hour=hh, minute=mm, second=0, microsecond=0)
             if candidate <= now_dt:
                 candidate += timedelta(days=1)
-            return int(candidate.timestamp() * 1000)
+            for _ in range(4):
+                nxt = wall_to_epoch_ms(
+                    candidate.year, candidate.month, candidate.day, hh, mm, tz
+                )
+                if nxt is not None:
+                    return nxt
+                candidate += timedelta(days=1)
+            raise ValueError(f"Invalid one-time schedule (no such wall time near {sv!r}): {sv}")
         for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M:%S"):
             try:
                 dt = datetime.strptime(sv, fmt)
-                return int(dt.timestamp() * 1000)
             except ValueError:
-                pass
+                continue
+            # A naive ISO time is read in the job's zone (local time when
+            # no zone is set, as before). A nonexistent wall time is
+            # refused rather than silently firing at the wrong instant.
+            nxt = wall_to_epoch_ms(dt.year, dt.month, dt.day, dt.hour, dt.minute, tz)
+            if nxt is None:
+                raise ValueError(f"Invalid one-time schedule (no such wall time): {sv}")
+            return nxt
         raise ValueError(f"Invalid one-time schedule: {sv}")
 
     if st == "cron":
@@ -227,7 +272,12 @@ def compute_next_run_ms(schedule_type: str, schedule_value: str, now_ms: Optiona
                 and _match_cron_field(mon_f, candidate.month)
                 and _match_cron_field(dow_f, py_dow)
             ):
-                return int(candidate.timestamp() * 1000)
+                nxt = wall_to_epoch_ms(
+                    candidate.year, candidate.month, candidate.day,
+                    candidate.hour, candidate.minute, tz,
+                )
+                if nxt is not None:
+                    return nxt
             candidate += timedelta(minutes=1)
         raise ValueError(f"No cron match within 35 days: {sv}")
 
@@ -240,6 +290,7 @@ def can_schedule_reach_active_hours(
     start_min: int,
     end_min: int,
     now_ms: Optional[int] = None,
+    timezone: Optional[str] = None,
 ) -> bool:
     """Can this schedule EVER fire inside the active-hours window?
 
@@ -248,6 +299,11 @@ def can_schedule_reach_active_hours(
     can never land inside its window, instead of creating a job that
     silently never fires. Days (dom/mon/dow) only remove days, never add
     clock slots, so only the clock pattern matters.
+
+    The window is read in the job's timezone (Run 82): daily / once /
+    cron wall clocks ARE the job's wall clock, so those branches need no
+    conversion; the interval branch simulates occurrences, so its
+    minute-of-day is computed in the job's zone.
 
     - daily / once-with-a-clock-time: that one clock time must be inside.
     - once relative ("in 10m"): True — it fires once, soon; the
@@ -303,10 +359,17 @@ def can_schedule_reach_active_hours(
         # that cycle is at most 17280 (period >= 5s), so this is bounded
         # and sees every minute-of-day the job can ever hit — including
         # whole-day multiples, whose every occurrence shares one clock time.
+        # The minute-of-day is read in the job's timezone (Run 82): an
+        # interval anchored at 03:00 UTC is 08:30 in Asia/Kolkata.
+        tz = resolve_timezone(timezone)
         cycle = 86400000 // math.gcd(period_ms, 86400000)
         t = first
         for _ in range(min(cycle, 20000)):
-            dt = datetime.fromtimestamp(t / 1000.0)
+            dt = (
+                datetime.fromtimestamp(t / 1000.0, tz=tz)
+                if tz is not None
+                else datetime.fromtimestamp(t / 1000.0)
+            )
             if is_minute_in_window(dt.hour * 60 + dt.minute, start_min, end_min):
                 return True
             t += period_ms
@@ -390,6 +453,7 @@ class MemoryVectorStore:
                     action_type TEXT NOT NULL DEFAULT 'agent',
                     action_target TEXT NOT NULL DEFAULT '',
                     active_hours TEXT,
+                    timezone TEXT,
                     created_at INTEGER NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS cron_runs (
@@ -427,6 +491,13 @@ class MemoryVectorStore:
             # DBs gain the column with no data loss; old rows stay unrestricted.
             try:
                 conn.execute("ALTER TABLE cron_jobs ADD COLUMN active_hours TEXT")
+            except sqlite3.OperationalError:
+                pass
+            # Per-job timezone (Run 82, OpenClaw cron tz / activeHours.timezone):
+            # nullable TEXT IANA name; NULL = PC local time (old behaviour).
+            # Pre-existing DBs gain the column with no data loss.
+            try:
+                conn.execute("ALTER TABLE cron_jobs ADD COLUMN timezone TEXT")
             except sqlite3.OperationalError:
                 pass
             # Retry state (Run 81, OpenClaw cron retry-hint): how many times
@@ -936,17 +1007,22 @@ class MemoryVectorStore:
         action_type: str = "agent",
         action_target: str = "",
         active_hours: Optional[str] = None,
+        timezone: Optional[str] = None,
     ) -> Dict[str, Any]:
         now_ms = int(time.time() * 1000)
         norm_type = _normalize_schedule_type(schedule_type)
-        next_run = compute_next_run_ms(norm_type, schedule_value, now_ms)
+        # Per-job timezone (Run 82, OpenClaw cron tz): validated here,
+        # before the row exists. The zone governs both the schedule's wall
+        # clock and the active-hours window; None = PC local time.
+        zone = normalize_timezone(timezone)
+        next_run = compute_next_run_ms(norm_type, schedule_value, now_ms, timezone=zone)
         # Active-hours window (Run 80, OpenClaw cron activeHours): validated
         # here, before the row exists, so a bad window or a schedule that
         # can never land inside it is refused instead of creating a job
         # that silently never fires. Stored normalized ("08:00-22:00").
         window = parse_active_hours(active_hours)
         if window is not None and not can_schedule_reach_active_hours(
-            norm_type, schedule_value, window[0], window[1], now_ms
+            norm_type, schedule_value, window[0], window[1], now_ms, timezone=zone
         ):
             raise ValueError(
                 f"Schedule {schedule_value!r} can never fire inside active hours "
@@ -958,8 +1034,8 @@ class MemoryVectorStore:
         with self._lock, self._connect() as conn:
             cur = conn.execute(
                 """
-                INSERT INTO cron_jobs (title, instruction, schedule_type, schedule_value, next_run_at, enabled, auto_execute, action_type, action_target, active_hours, created_at)
-                VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
+                INSERT INTO cron_jobs (title, instruction, schedule_type, schedule_value, next_run_at, enabled, auto_execute, action_type, action_target, active_hours, timezone, created_at)
+                VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     title.strip(),
@@ -971,6 +1047,7 @@ class MemoryVectorStore:
                     (action_type or "agent").strip(),
                     (action_target or "").strip(),
                     stored_window,
+                    zone,
                     now_ms,
                 ),
             )
@@ -982,6 +1059,7 @@ class MemoryVectorStore:
             "nextRunAt": next_run,
             "nextRunFormatted": datetime.fromtimestamp(next_run / 1000.0).strftime("%Y-%m-%d %H:%M:%S"),
             "activeHours": stored_window,
+            "timezone": zone,
         }
 
     def list_cron_jobs(self, include_disabled: bool = True) -> List[Dict[str, Any]]:
@@ -1120,7 +1198,12 @@ class MemoryVectorStore:
                     )
                 else:
                     try:
-                        nxt = compute_next_run_ms(stype, r["schedule_value"], now)
+                        nxt = compute_next_run_ms(
+                            stype,
+                            r["schedule_value"],
+                            now,
+                            timezone=r["timezone"] if "timezone" in r.keys() else None,
+                        )
                         conn.execute(
                             "UPDATE cron_jobs SET next_run_at = ?, last_run_at = ? WHERE id = ?",
                             (nxt, now, r["id"]),

@@ -12,3 +12,4 @@ tavily-python
 onnxruntime>=1.18.0
 langgraph==1.2.25
 httpx>=0.28,<0.30
+tzdata; sys_platform == "win32"  # Run 82: zoneinfo needs a tz database on Windows for per-job cron timezones

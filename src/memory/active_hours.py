@@ -9,9 +9,11 @@ Elora's shape:
 - A window is stored on the job as one string, ``"HH:MM-HH:MM"``
   (``"22:00-06:00"`` for an overnight window, ``"24:00"`` allowed as the
   end for a window that runs to midnight).
-- The window is in the PC's local time. There is no per-job timezone
-  (OpenClaw has one); Elora has no timezone config, so local time is the
-  only honest reading.
+- The window is in the PC's local time unless the job carries a
+  ``timezone`` (Run 82, ``src/memory/cron_timezone.py``): then the
+  window — and the schedule's wall clock — are read in that IANA zone.
+  This module itself stays zone-free; the scheduler converts "now"
+  into the job's zone before calling :func:`is_within_active_hours`.
 - Start is inclusive, end is exclusive — a job due at exactly the end
   minute waits for the next occurrence.
 - A zero-length window (start == end) is refused at creation time.
