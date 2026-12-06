@@ -331,7 +331,7 @@ def _annotate_tool_result(name: str, args: Optional[Dict[str, Any]], res: Dict[s
     return res
 
 
-SECRET_FIELDS = ("api_key", "inception_api_key", "tavily_api_key")
+SECRET_FIELDS = ("api_key", "inception_api_key", "tavily_api_key", "openrouter_api_key", "openai_api_key", "opencode_api_key")
 SAVED_KEY = "••••••••"
 
 

@@ -1,6 +1,7 @@
 """Multi-Model Intelligence Orchestration with task routing, fallbacks, retries, and local-first efficiency."""
 import json
 import logging
+import os
 import random
 import threading
 import time
@@ -111,8 +112,33 @@ TASK_PROVIDER_PREFERENCE: Dict[str, List[str]] = {
     "pattern_analysis": ["local_heuristic", "mercury"],
     "prediction": ["local_heuristic", "mercury"],
     "recommendation_ranking": ["local_heuristic"],
-    "deep_analysis": ["hermes", "mercury", "gemini", "local_heuristic"],
+    "deep_analysis": ["hermes", "mercury", "gemini", "openrouter", "opencode", "openai", "local_heuristic"],
+    # Judge verification prefers strong external GPT-class providers when
+    # the user has authed them (keys in .env), then Gemini, then Mercury.
+    "judge": ["local_heuristic", "openrouter", "opencode", "openai", "gemini", "mercury"],
 }
+
+# OpenAI-compatible external agent providers. Each entry:
+# provider -> (endpoint, settings key attr, env key, env model, settings model attr, default model)
+OPENAI_COMPATIBLE_PROVIDERS: Dict[str, Any] = {
+    "openrouter": (
+        "https://openrouter.ai/api/v1/chat/completions",
+        "openrouter_api_key", "OPENROUTER_API_KEY",
+        "ELORA_OPENROUTER_MODEL", "openrouter_model", "openai/gpt-5-mini",
+    ),
+    "opencode": (
+        "https://opencode.ai/zen/v1/chat/completions",
+        "opencode_api_key", "OPENCODE_API_KEY",
+        "ELORA_OPENCODE_MODEL", "opencode_model", "gpt-5-codex",
+    ),
+    "openai": (
+        "https://api.openai.com/v1/chat/completions",
+        "openai_api_key", "OPENAI_API_KEY",
+        "ELORA_OPENAI_MODEL", "openai_model", "gpt-5-mini",
+    ),
+}
+# Judge preference order among authed external providers.
+EXTERNAL_PROVIDER_ORDER = ("openrouter", "opencode", "openai")
 
 
 class IntelligenceModelOrchestrator:
@@ -136,13 +162,28 @@ class IntelligenceModelOrchestrator:
     def _get_keys(self) -> Dict[str, Any]:
         s = self.settings_getter() if self.settings_getter else None
         if s is None:
-            return {"gemini": "", "inception": "", "mercury_model": "mercury-3", "allow_llm": True}
-        return {
-            "gemini": str(getattr(s, "api_key", "") or "").strip(),
-            "inception": str(getattr(s, "inception_api_key", "") or "").strip(),
-            "mercury_model": str(getattr(s, "inception_model_id", "mercury-3") or "mercury-3").strip(),
-            "allow_llm": bool(getattr(s, "use_inception_for_non_voice", True)),
-        }
+            base: Dict[str, Any] = {"gemini": "", "inception": "", "mercury_model": "mercury-3", "allow_llm": True}
+        else:
+            base = {
+                "gemini": str(getattr(s, "api_key", "") or "").strip(),
+                "inception": str(getattr(s, "inception_api_key", "") or "").strip(),
+                "mercury_model": str(getattr(s, "inception_model_id", "mercury-3") or "mercury-3").strip(),
+                "allow_llm": bool(getattr(s, "use_inception_for_non_voice", True)),
+            }
+        base["judge_model"] = (
+            str(getattr(s, "judge_model", "") or "").strip().lower()
+            if s is not None else ""
+        ) or os.environ.get("ELORA_JUDGE_MODEL", "").strip().lower() or "auto"
+        for provider, (_ep, attr, env_key, env_model, model_attr, default_model) in OPENAI_COMPATIBLE_PROVIDERS.items():
+            key = str(getattr(s, attr, "") or "").strip() if s is not None else ""
+            if not key:
+                key = os.environ.get(env_key, "").strip()
+            model = str(getattr(s, model_attr, "") or "").strip() if s is not None else ""
+            if not model:
+                model = os.environ.get(env_model, "").strip()
+            base[provider] = key
+            base[f"{provider}_model"] = model or default_model
+        return base
 
     def get_routing_matrix(self) -> Dict[str, Any]:
         keys = self._get_keys()
@@ -156,6 +197,9 @@ class IntelligenceModelOrchestrator:
             "gemini": bool(keys["gemini"]),
             "gemini_embedding": bool(keys["gemini"]),
             "hermes": bool(hermes_ready),
+            "openrouter": bool(keys.get("openrouter")),
+            "opencode": bool(keys.get("opencode")),
+            "openai": bool(keys.get("openai")),
         }
         return {
             "availableProviders": available,
@@ -242,6 +286,60 @@ class IntelligenceModelOrchestrator:
             return "".join(str(p.get("text", "")) for p in parts).strip()
         return None
 
+    def _call_openai_compatible(self, provider: str, system_msg: str, user_msg: str, timeout: float = 25.0) -> Optional[str]:
+        """Call an OpenAI-compatible external provider (OpenRouter / OpenCode Zen / OpenAI GPT).
+
+        Returns None (not an error) when no key is configured, so routing
+        falls through to the next provider. Raises _ProviderFailure with
+        classified fatal/transient kinds on HTTP/network errors, matching
+        the Mercury/Gemini callers.
+        """
+        spec = OPENAI_COMPATIBLE_PROVIDERS.get(provider)
+        if spec is None:
+            return None
+        endpoint, _attr, _env_key, _env_model, _model_attr, _default = spec
+        keys = self._get_keys()
+        api_key = str(keys.get(provider, "") or "").strip()
+        if not api_key:
+            return None
+        model = str(keys.get(f"{provider}_model", "") or "").strip()
+        payload = json.dumps(
+            {
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": system_msg},
+                    {"role": "user", "content": user_msg[:6000]},
+                ],
+                "temperature": 0.1,
+                "max_tokens": 700,
+            }
+        ).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+        }
+        if provider == "openrouter":
+            headers["X-Title"] = "Elora"
+        req = urllib.request.Request(endpoint, data=payload, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            raise _ProviderFailure(
+                _classify_http_status(e.code),
+                f"{provider} HTTP {e.code}",
+                status=e.code,
+                category=classify_error_category(status=e.code),
+            ) from e
+        except (urllib.error.URLError, TimeoutError) as e:
+            raise _ProviderFailure("transient", f"{provider} network error: {e}", category=classify_error_category(exc=e)) from e
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            raise _ProviderFailure("transient", f"{provider} unreadable response: {e}", category="parse_error") from e
+        choices = data.get("choices") or []
+        if choices:
+            return str(choices[0].get("message", {}).get("content", "")).strip()
+        return None
+
     def _try_provider(
         self,
         provider: str,
@@ -268,6 +366,8 @@ class IntelligenceModelOrchestrator:
                     out = self._call_mercury(sys_msg, text)
                 elif provider == "gemini":
                     out = self._call_gemini_text(sys_msg, text)
+                elif provider in OPENAI_COMPATIBLE_PROVIDERS:
+                    out = self._call_openai_compatible(provider, sys_msg, text)
                 elif provider == "hermes":
                     h_res = agent_caller.call_pc_agent(agent="hermes", task_type="research", prompt=text)
                     if h_res.get("ok"):
@@ -337,6 +437,7 @@ class IntelligenceModelOrchestrator:
         retries: int = 1,
         escalate_below: Optional[float] = 0.55,
         backoff_base: float = 0.5,
+        system_msg: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Run local deterministic analysis first; escalate to cloud/Hermes only if needed.
 
@@ -403,8 +504,13 @@ class IntelligenceModelOrchestrator:
             return _finish("local_heuristic", local_result)
 
         llm_routes = [p for p in routes if p != "local_heuristic"]
+        if capability == "judge":
+            # Honour the user's Judge preference (settings/env) first.
+            forced = str(self._get_keys().get("judge_model", "auto") or "auto").strip().lower()
+            if forced in EXTERNAL_PROVIDER_ORDER and forced in llm_routes:
+                llm_routes = [forced] + [p for p in llm_routes if p != forced]
         for prov in llm_routes:
-            res = self._try_provider(prov, text, retries, backoff_base, attempts)
+            res = self._try_provider(prov, text, retries, backoff_base, attempts, system_msg=system_msg)
             if res is not None:
                 if confidence_triggered:
                     self.stats["escalations"] += 1

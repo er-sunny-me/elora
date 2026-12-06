@@ -131,6 +131,26 @@ def get_env_overrides(env_path: str = ENV_PATH) -> Dict[str, str]:
     tavily_key = pick("TAVILY_API_KEY")
     if tavily_key:
         out["tavily_api_key"] = tavily_key
+    openrouter_key = pick("OPENROUTER_API_KEY")
+    if openrouter_key:
+        out["openrouter_api_key"] = openrouter_key
+    openai_key = pick("OPENAI_API_KEY")
+    if openai_key:
+        out["openai_api_key"] = openai_key
+    opencode_key = pick("OPENCODE_API_KEY")
+    if opencode_key:
+        out["opencode_api_key"] = opencode_key
+    judge_model = pick("ELORA_JUDGE_MODEL")
+    if judge_model:
+        out["judge_model"] = judge_model
+    for env_name, field in (
+        ("ELORA_OPENROUTER_MODEL", "openrouter_model"),
+        ("ELORA_OPENAI_MODEL", "openai_model"),
+        ("ELORA_OPENCODE_MODEL", "opencode_model"),
+    ):
+        val = pick(env_name)
+        if val:
+            out[field] = val
     gemini_model = pick("GEMINI_MODEL", "GEMINI_LIVE_MODEL")
     if gemini_model:
         out["model_id"] = gemini_model
@@ -172,6 +192,17 @@ class PcSettings:
     inception_model_id: str = "mercury-3"
     use_inception_for_non_voice: bool = True
     tavily_api_key: str = ""
+    # External agent/Judge providers (OpenAI-compatible). Keys only come
+    # from .env / environment; empty = provider unavailable, Judge falls
+    # back to Gemini Flash -> local_heuristic.
+    openrouter_api_key: str = ""
+    openai_api_key: str = ""
+    opencode_api_key: str = ""
+    # Which external provider Judge prefers: auto|openrouter|opencode|openai
+    judge_model: str = "auto"
+    openrouter_model: str = "openai/gpt-5-mini"
+    openai_model: str = "gpt-5-mini"
+    opencode_model: str = "gpt-5-codex"
     mercury_reasoning_effort: str = "high"
     input_device: str = "auto"
     output_device: str = "auto"
@@ -230,6 +261,13 @@ class PcSettings:
             inception_model_id=str(data.get("inception_model_id", "mercury-3")),
             use_inception_for_non_voice=bool(data.get("use_inception_for_non_voice", True)),
             tavily_api_key=str(data.get("tavily_api_key", "")),
+            openrouter_api_key=str(data.get("openrouter_api_key", "")),
+            openai_api_key=str(data.get("openai_api_key", "")),
+            opencode_api_key=str(data.get("opencode_api_key", "")),
+            judge_model=str(data.get("judge_model", "auto") or "auto"),
+            openrouter_model=str(data.get("openrouter_model", "openai/gpt-5-mini") or "openai/gpt-5-mini"),
+            openai_model=str(data.get("openai_model", "gpt-5-mini") or "gpt-5-mini"),
+            opencode_model=str(data.get("opencode_model", "gpt-5-codex") or "gpt-5-codex"),
             mercury_reasoning_effort=str(data.get("mercury_reasoning_effort", "high")),
             input_device=str(data.get("input_device", "auto") or "auto"),
             output_device=str(data.get("output_device", "auto") or "auto"),

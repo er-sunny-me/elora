@@ -45,6 +45,17 @@ Elora decides where work goes before acting (`intelligence/multi_agent.py: class
 - **HEAVY/LONG — prompt-enhanced multi-agent DAG:** coding/bug-fix/refactor/features, research+writing, compare/audit reports, test-and-fix loops, installs spanning files, and long multi-clause (incl. Hinglish) instructions. The supervisor first enhances your raw words into a structured prompt (objective, gathered context, working dir, acceptance criteria) and specialized Research/Coding/Testing/Judge agents execute and verify in parallel.
 - Explicit mode (`single` / `multi_agent` / `multi_task` / `multi_model`) always overrides the auto rule. The dashboard composer exposes the same choice: **Chat/Auto** vs **Spawn Multi-Agent / Multi-Task**.
 
+**Judge & external agent providers:** the Judge verifies the final result with a real LLM verdict (a FAIL blocks the run; failed steps can never be overridden by a PASS). By default it uses **Gemini 2.5 Flash**, falling back to the local heuristic. Add keys in `.env` to upgrade the Judge (and agent pool) to stronger GPT-class models — preference order **OpenRouter → OpenCode Zen → OpenAI (GPT auth) → Gemini Flash → local**:
+
+```ini
+OPENROUTER_API_KEY=...        # ELORA_OPENROUTER_MODEL=openai/gpt-5-mini
+OPENCODE_API_KEY=...          # ELORA_OPENCODE_MODEL=gpt-5-codex
+OPENAI_API_KEY=...            # ELORA_OPENAI_MODEL=gpt-5-mini
+ELORA_JUDGE_MODEL=auto        # force one: openrouter | opencode | openai
+```
+
+A configured key is the explicit opt-in, so the Judge may use these providers even under `FREE_ONLY` (all other roles still respect FREE_ONLY). No keys = previous behaviour, unchanged.
+
 ---
 
 ## System Architecture
