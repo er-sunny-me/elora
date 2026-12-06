@@ -22,6 +22,11 @@ copied):
 - ``list_sessions()`` is the inventory: id, label, created/updated
   timestamps, message count, compaction count — the dashboard and
   Telegram ``/sessions`` read this, never the files directly.
+- Run 77 adds OpenClaw's ``session.reset`` policy
+  (``evaluate_session_reset`` in this module): a session can roll
+  over automatically on the next user message after a daily local-
+  hour boundary or an idle window — checked only on user turns, so
+  no system event ever extends freshness.
 - New ids are minted by ``create_session()`` (``s-<UTC stamp>-<hex>``);
   ids are validated against a slug pattern everywhere, so a session
   id from the dashboard can never escape the sessions directory
@@ -55,6 +60,7 @@ import os
 import re
 import tempfile
 import time
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
@@ -89,6 +95,17 @@ _VALID_ROLES = ("user", "assistant")
 #: empty, over-long) is rejected before it ever touches a path.
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
+#: OpenClaw session.reset defaults (Run 77): the daily boundary is at
+#: 04:00 local time; the idle window is off (0) until configured.
+#: OpenClaw's own defaults are the same (``reset-policy.ts``:
+#: ``DEFAULT_RESET_AT_HOUR = 4``, ``DEFAULT_IDLE_MINUTES = 0``).
+DEFAULT_RESET_AT_HOUR = 4
+DEFAULT_RESET_IDLE_MINUTES = 0
+
+#: Modes Elora accepts for ``session_reset_mode`` — OpenClaw's
+#: ``"none"`` is Elora's ``"manual"`` (the default: never auto-reset).
+RESET_MODES = ("manual", "daily", "idle")
+
 #: Sentinel for "leave the stored label untouched" (distinct from
 #: ``None``, which clears it).
 _UNSET: Any = object()
@@ -116,6 +133,104 @@ def default_session_dir() -> str:
 def is_valid_session_id(session_id: Any) -> bool:
     """True only for file-name-safe session-id slugs."""
     return isinstance(session_id, str) and bool(_SESSION_ID_RE.match(session_id))
+
+
+def _clean_timestamp(value: Any) -> Optional[float]:
+    """An epoch timestamp as a float, or None for anything unusable."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if value <= 0:
+        return None
+    return float(value)
+
+
+def _resolve_at_hour(at_hour: Any) -> int:
+    """The daily boundary hour, clamped to 0-23; garbage falls back to
+    OpenClaw's default 4."""
+    try:
+        if at_hour is None:
+            return DEFAULT_RESET_AT_HOUR
+        return max(0, min(23, int(at_hour)))
+    except (TypeError, ValueError):
+        return DEFAULT_RESET_AT_HOUR
+
+
+def evaluate_session_reset(
+    created_at: Any,
+    updated_at: Any,
+    mode: Any,
+    at_hour: Any = DEFAULT_RESET_AT_HOUR,
+    idle_minutes: Any = DEFAULT_RESET_IDLE_MINUTES,
+    now: Optional[float] = None,
+) -> Optional[str]:
+    """Is this text session stale under OpenClaw's session.reset policy?
+
+    Ported idea (Run 77, NEW MANDATE): OpenClaw's
+    ``evaluateSessionFreshness`` in ``src/config/sessions/reset-policy.ts``
+    (local clone ``~/workspace/agent-refs/openclaw``, MIT-licensed) —
+    adapted to Elora's stored timestamps (``createdAt`` = session start,
+    ``updatedAt`` = last user interaction; Elora only persists on user
+    turns, so no system event can extend freshness, which is OpenClaw's
+    rule too). Returns ``"daily"``, ``"idle"``, or ``None`` (fresh).
+
+    - ``mode`` ``"manual"`` (OpenClaw's ``"none"``, the default) or
+      anything unrecognised: never stale.
+    - ``"daily"``: stale when the session started before the most
+      recent local-hour boundary (``at_hour``, default 4) — the new
+      session starts on the next message after that boundary.
+    - ``"idle"``: stale when the last interaction is more than
+      ``idle_minutes`` ago (strictly past the expiry, as in OpenClaw).
+    - Daily + idle both configured: whichever boundary went stale
+      first wins (tie goes to ``"daily"``, as in OpenClaw's ``<=``).
+    - An idle window of 0 (the default) disables the idle check, so
+      ``"daily"`` mode alone never idle-expires — and ``"idle"`` mode
+      with ``idle_minutes`` 0 never expires either (OpenClaw's own
+      quirk, kept deliberately: pick a window to use idle mode).
+    - Unusable timestamps (missing, wrong type, <= 0) never trigger a
+      reset — a bad file must not throw the session away. A missing
+      start falls back to the last interaction, and vice versa.
+    """
+    mode = str(mode or "").strip().lower()
+    if mode not in ("daily", "idle"):
+        return None
+    moment = time.time() if now is None else now
+    if isinstance(moment, bool) or not isinstance(moment, (int, float)):
+        return None
+    moment = float(moment)
+    started = _clean_timestamp(created_at)
+    last_touch = _clean_timestamp(updated_at)
+    if started is None:
+        started = last_touch
+    if last_touch is None:
+        last_touch = started
+    if started is None or last_touch is None:
+        return None
+    stale_daily = False
+    daily_boundary: Optional[float] = None
+    if mode == "daily":
+        hour = _resolve_at_hour(at_hour)
+        local_now = datetime.fromtimestamp(moment)
+        boundary = local_now.replace(hour=hour, minute=0, second=0, microsecond=0)
+        if local_now < boundary:
+            boundary = boundary - timedelta(days=1)
+        daily_boundary = boundary.timestamp()
+        stale_daily = started < daily_boundary
+    idle_expires_at: Optional[float] = None
+    try:
+        window = float(idle_minutes) if idle_minutes is not None else 0
+    except (TypeError, ValueError):
+        window = 0
+    if window > 0:
+        idle_expires_at = last_touch + window * 60
+    stale_idle = idle_expires_at is not None and moment > idle_expires_at
+    if stale_daily and stale_idle:
+        assert daily_boundary is not None and idle_expires_at is not None
+        return "daily" if daily_boundary <= idle_expires_at else "idle"
+    if stale_idle:
+        return "idle"
+    if stale_daily:
+        return "daily"
+    return None
 
 
 def _clean_label(label: Any) -> Optional[str]:

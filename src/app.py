@@ -68,7 +68,11 @@ from src.core.workspace_manager import (
 from src.core.paths import AVATAR_2D_DIR, REPO_ROOT, WEB_DIST_DIR
 from src.intelligence.compaction import TranscriptCompactor
 from src.intelligence.hooks import HookRegistry
-from src.intelligence.session_store import DEFAULT_SESSION_ID, TextSessionStore
+from src.intelligence.session_store import (
+    DEFAULT_SESSION_ID,
+    TextSessionStore,
+    evaluate_session_reset,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -2169,6 +2173,9 @@ class RosePcBackend:
                     "restored": getattr(self, "_session_restored", False),
                     "messages": len(self._text_history),
                     "savedAt": getattr(self, "_session_saved_at", None),
+                    "resetMode": str(getattr(self.settings, "session_reset_mode", "manual") or "manual"),
+                    "resetAtHour": getattr(self.settings, "session_reset_at_hour", 4),
+                    "resetIdleMinutes": getattr(self.settings, "session_reset_idle_minutes", 0),
                 },
                 "tasks": self.memory_store.list_tasks(),
                 "telemetry": self.get_telemetry(),
@@ -2370,12 +2377,17 @@ class RosePcBackend:
             "sessions": sessions,
         }
 
-    def new_text_session(self, label: Optional[str] = None) -> Dict[str, Any]:
+    def new_text_session(
+        self, label: Optional[str] = None, reason: Optional[str] = None
+    ) -> Dict[str, Any]:
         """OpenClaw's ``/new`` reset boundary, Elora-shaped: the
         current session is saved as-is, then a fresh session id
         becomes active with empty history and a fresh checkpoint.
         Nothing is deleted — the old session stays resumable via
-        ``switch_text_session``. Never raises."""
+        ``switch_text_session``. ``reason`` (``"daily"`` / ``"idle"``)
+        marks an automatic rollover (Run 77) and rides along in the
+        ``session:new`` hook payload and the return dict. Never raises.
+        """
         try:
             store = getattr(self, "_session_store", None)
             if store is None:
@@ -2392,19 +2404,82 @@ class RosePcBackend:
             if label:
                 store.rename_session(session_id, label)
             logger.info("New text session %s (was %s)", session_id, previous)
-            self._dispatch_hook(
-                "session:new",
-                {"sessionId": session_id, "previousSessionId": previous},
-            )
-            return {
+            hook_payload: Dict[str, Any] = {
+                "sessionId": session_id,
+                "previousSessionId": previous,
+            }
+            if reason:
+                hook_payload["resetReason"] = reason
+            self._dispatch_hook("session:new", hook_payload)
+            result: Dict[str, Any] = {
                 "ok": True,
                 "sessionId": session_id,
                 "previousSessionId": previous,
                 "label": label,
             }
+            if reason:
+                result["resetReason"] = reason
+            return result
         except Exception as exc:
             logger.exception("New text session failed")
             return {"ok": False, "error": str(exc)}
+
+    def _maybe_rollover_text_session(self) -> Optional[Dict[str, Any]]:
+        """OpenClaw ``session.reset`` (Run 77): roll the active text
+        session over when the configured policy says it is stale
+        (daily local-hour boundary, or idle window — whichever went
+        stale first). Checked only on a user message, before the turn
+        is processed, so the fresh session gets the message and no
+        system event can ever trigger or extend a rollover. ``"manual"``
+        (the default) never rolls over. The old session is saved, not
+        deleted, and a ``session:new`` hook fires with
+        ``resetReason`` — exactly like an explicit ``/new``. Never
+        raises; returns the ``new_text_session`` result, or None when
+        no rollover was due."""
+        try:
+            store = getattr(self, "_session_store", None)
+            if store is None:
+                return None
+            mode = str(
+                getattr(self.settings, "session_reset_mode", "manual")
+                or "manual"
+            ).strip().lower()
+            if mode not in ("daily", "idle"):
+                return None
+            active = getattr(self, "_active_text_session_id", DEFAULT_SESSION_ID)
+            state = store.load(active)
+            if state is None:
+                return None
+            reason = evaluate_session_reset(
+                state.get("createdAt"),
+                state.get("updatedAt"),
+                mode,
+                at_hour=getattr(self.settings, "session_reset_at_hour", 4),
+                idle_minutes=getattr(
+                    self.settings, "session_reset_idle_minutes", 0
+                ),
+            )
+            if reason is None:
+                return None
+            res = self.new_text_session(reason=reason)
+            if res.get("ok"):
+                logger.info(
+                    "Text session auto-reset (%s): %s -> %s",
+                    reason,
+                    res.get("previousSessionId"),
+                    res.get("sessionId"),
+                )
+                self._append_log(
+                    "System",
+                    f"Session auto-reset ({reason}): started a new text "
+                    "session. Previous session saved; switch back from "
+                    "/sessions.",
+                    kind="system",
+                )
+            return res
+        except Exception:
+            logger.exception("Session auto-reset check failed")
+            return None
 
     def switch_text_session(self, session_id: str) -> Dict[str, Any]:
         """Resume a stored session: save the active one, then restore
@@ -2687,6 +2762,12 @@ class RosePcBackend:
             return {"ok": True, "mode": "gemini_live"}
         if self.state == "connecting":
             return {"ok": False, "error": "Wait for the live session to connect before sending text."}
+        # OpenClaw session.reset (Run 77): a stale text session rolls
+        # over to a fresh id before this message is processed — only
+        # here, on the Mercury/provider text path (live-voice messages
+        # never touch the text session, so they never roll it over),
+        # never mid-turn, and never on a system event.
+        self._maybe_rollover_text_session()
         non_voice = str(getattr(self.settings, "non_voice_provider", "mercury") or "mercury").strip().lower()
         if non_voice and non_voice != "mercury":
             return self._run_provider_chat_task(clean, non_voice)
@@ -2963,6 +3044,10 @@ class RosePcBackend:
             return f"Session command failed: {exc}"
 
     def _telegram_execute_prompt(self, prompt: str) -> str:
+        # OpenClaw session.reset (Run 77): same rollover check as the
+        # dashboard text path — a stale session starts fresh before
+        # this prompt is answered.
+        self._maybe_rollover_text_session()
         if not self.settings.inception_api_key.strip():
             res = self.multi_agent.run(prompt, mode="auto", background=False)
             return str((res.get("result") or {}).get("voiceSummary") or f"Status: {res.get('status')}")

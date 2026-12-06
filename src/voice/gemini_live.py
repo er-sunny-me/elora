@@ -185,6 +185,15 @@ def _clamped_float(value, default, lo, hi):
         return default
 
 
+def _reset_mode(value) -> str:
+    """A text-session auto-reset mode: ``manual`` (default — never
+    auto-reset), ``daily`` or ``idle`` (Run 77, OpenClaw's
+    ``session.reset``). Anything unrecognised is ``manual`` — a bad
+    settings value must never start resetting sessions."""
+    mode = str(value or "manual").strip().lower()
+    return mode if mode in ("manual", "daily", "idle") else "manual"
+
+
 @dataclass
 class PcSettings:
     api_key: str = ""
@@ -257,6 +266,14 @@ class PcSettings:
     telegram_bot_token: str = ""
     telegram_allowed_chat_ids: str = ""
     floating_hud_on_start: bool = True
+    # Text-session auto-reset (Run 77, OpenClaw session.reset): "manual"
+    # (default — never auto-reset), "daily" (new session on the first
+    # message after the local-hour boundary), or "idle" (new session
+    # after the idle window). The idle window is 0 = disabled by
+    # default, as in OpenClaw; set it to use idle mode (or daily+idle).
+    session_reset_mode: str = "manual"
+    session_reset_at_hour: int = 4
+    session_reset_idle_minutes: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -310,6 +327,9 @@ class PcSettings:
             telegram_bot_token=str(data.get("telegram_bot_token", "") or ""),
             telegram_allowed_chat_ids=str(data.get("telegram_allowed_chat_ids", "") or ""),
             floating_hud_on_start=bool(data.get("floating_hud_on_start", True)),
+            session_reset_mode=_reset_mode(data.get("session_reset_mode", "manual")),
+            session_reset_at_hour=int(_clamped_float(data.get("session_reset_at_hour", 4), 4, 0, 23)),
+            session_reset_idle_minutes=int(_clamped_float(data.get("session_reset_idle_minutes", 0), 0, 0, 10080)),
         )
 
     def with_env_overrides(self, env_path: str = ENV_PATH) -> "PcSettings":

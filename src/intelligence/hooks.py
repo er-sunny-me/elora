@@ -31,7 +31,8 @@ in-process with :meth:`HookRegistry.register` (no files involved).
 * ``message:replied`` — a text task produced a reply (Mercury / provider
   paths only — a live-session reply arrives as a transcript stream, not
   one reply, so no event fires there). Payload: ``{"reply": ..., "mode": ...}``.
-* ``session:new`` — a fresh text session started (``/new``, Run 76).
+* ``session:new`` — a fresh text session started (``/new``, Run 76;
+  automatic daily/idle rollover, Run 77, adds ``resetReason``).
   Payload: ``{"sessionId": ..., "previousSessionId": ...}``.
 * ``session:compact:before`` / ``session:compact:after`` — text history
   compaction ran (Run 72). Payloads carry token/message counts.
