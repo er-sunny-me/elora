@@ -605,6 +605,67 @@ _FRONTED_ACCOMPANIMENT_NON_NOUNS = frozenset({
     "these", "those", "who", "what", "which",
 })
 
+# Role nouns (Run 68): people/roles, collectives, and step-like
+# process nouns whose REGULAR PLURAL slips through the
+# ``first_verb_shaped`` gate in ``_is_fronted_accompaniment`` — the
+# stem strip cannot tell "employees" the noun from "outshines" the
+# verb, so both carried an inflection and both passed. The gate
+# already knew the whole-thing nouns in ``_POINTER_NOUNS``
+# ("models" stays shared through ``_is_fronted_accompaniment_verb``),
+# and the singulars never reached it (nothing to strip), so this
+# set only has to name the nouns the gate does not already know.
+# Base forms only — ``_is_plural_role_noun`` strips the plural the
+# same way ``_word_stems`` does, so "employees" -> "employee" and
+# "bosses" -> "boss". Deliberately disjoint from ``_POINTER_VERBS``
+# (verified programmatically): a listed verb always wins the gate,
+# so "builds"/"releases" still land — the verb reading of a listed
+# verb is real, the noun reading of a role noun is the one that
+# fails closed. Words already in ``_POINTER_NOUNS`` ("editor",
+# "client") are not repeated here — they never reach the gate.
+_FRONTED_ROLE_NOUNS = frozenset({
+    # people / roles
+    "employee", "worker", "manager", "developer", "engineer",
+    "user", "customer", "student", "teacher", "member", "leader",
+    "analyst", "designer", "researcher", "operator",
+    "administrator", "owner", "author", "reviewer", "tester",
+    "supporter", "follower", "subscriber", "player",
+    "participant", "colleague", "partner", "vendor", "contractor",
+    "intern", "executive", "director", "founder", "supervisor",
+    "chief", "officer", "consultant", "specialist", "expert",
+    "teammate", "ceo", "boss", "staff",
+    # collectives
+    "team", "group", "crew",
+    # step-like process nouns
+    "step", "stage", "phase", "task", "item", "part", "piece",
+    "component", "element", "function", "module", "unit", "level",
+    "point", "aspect", "factor", "detail", "result", "outcome",
+    "attempt", "effort", "action", "event", "case", "example",
+    "instance",
+})
+
+
+def _is_plural_role_noun(word: str) -> bool:
+    """True when ``word`` is the regular plural of a role noun
+    (Run 68): strip the plural suffix the same way ``_word_stems``
+    does ("employees" -> "employee", "bosses" -> "boss",
+    "colleagues" -> "colleague") and check the base against
+    ``_FRONTED_ROLE_NOUNS``. Only the plural is checked on
+    purpose: the "-ed"/"-ing" forms of the same roots are verb
+    forms with no noun reading ("stepped" is never a noun), so
+    they keep passing the gate as verbs — the hole was the
+    plural, and only the plural is closed. Irregular plurals
+    ("people", "men") never stripped anything, so they already
+    failed the gate before this run."""
+    if len(word) > 3 and word.endswith("ies"):
+        return word[:-3] + "y" in _FRONTED_ROLE_NOUNS
+    if len(word) > 2 and word.endswith(
+        ("ches", "shes", "sses", "xes", "zes", "oes")
+    ):
+        return word[:-2] in _FRONTED_ROLE_NOUNS
+    if len(word) > 1 and word.endswith("s") and not word.endswith("ss"):
+        return word[:-1] in _FRONTED_ROLE_NOUNS
+    return False
+
 # Time adverbials that may sit between a comparative pointer and its
 # verb (Run 66): "The latter yesterday wins the prize.", "And with
 # the latter last week wins the prize." Both forms stayed shared —
@@ -1431,13 +1492,19 @@ def _is_fronted_accompaniment(words_after: "list[str]") -> bool:
     # after it to prove the slot the way the article check does in
     # the single-clause form, so a bare noun in the slot ("CEO",
     # "model", "step" — nothing to strip) must fail closed there,
-    # the way the Run 55/62 pins require. A plural role-noun
-    # ("employees", "steps") still reads as a verb — its stem is no
-    # noun the gate knows — a known hole, pinned by test, for a
-    # later run's role-noun set.
+    # the way the Run 55/62 pins require. Run 68: a plural role-noun
+    # ("employees", "steps") ALSO stripped one — its stem is no noun
+    # the gate knew — so it passed the same check and landed. The
+    # inflection arm now excludes regular plurals of role nouns
+    # (``_is_plural_role_noun``): only the plural is closed, because
+    # the "-ed"/"-ing" forms of the same roots are verb forms with
+    # no noun reading ("stepped" is never a noun) and keep passing
+    # as verbs. A listed verb still wins the gate first, so
+    # "builds"/"releases" — verbs the list knows — still land.
+    stems = _word_stems(head[0])
     first_verb_shaped = (
-        _word_stems(head[0]) & _POINTER_VERBS
-        or len(_word_stems(head[0])) > 1
+        stems & _POINTER_VERBS
+        or (len(stems) > 1 and not _is_plural_role_noun(head[0]))
     )
     # Run 64: the parenthetical is tried BEFORE the adverbs are
     # skipped — "instead" is an adverb in its own right, so the

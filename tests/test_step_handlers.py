@@ -87,6 +87,7 @@ from intelligence.step_handlers import (
     _API_SEMANTIC_MIN_SIM,
     _FRONTED_ACCOMPANIMENT_DENYLIST_VERBS,
     _FRONTED_ACCOMPANIMENT_NON_NOUNS,
+    _FRONTED_ROLE_NOUNS,
     _FRONTED_TIME_ADVERBIALS,
     _FRONTED_TIME_HEADS,
     _FRONTED_TIME_NOUNS,
@@ -95,12 +96,15 @@ from intelligence.step_handlers import (
     _POINTER_CONTRAST_PHRASES_2,
     _POINTER_CONTRAST_PHRASES_3,
     _POINTER_DISCOURSE_MARKERS,
+    _POINTER_NOUNS,
     _POINTER_PRECEDERS,
+    _POINTER_VERBS,
     _fact_side,
     _fact_side_detail,
     _has_subject,
     _is_fronted_accompaniment,
     _is_fronted_accompaniment_verb,
+    _is_plural_role_noun,
     _is_unknown_pointer_adverb,
     _object_pointer_side,
     _pointer_use_kind,
@@ -9796,18 +9800,19 @@ class TestCompareHandlers(unittest.TestCase):
             ),
             "b",
         )
-        # The plural-noun hole, pinned: a plural role-noun in the
-        # first slot ("employees", "steps") still reads as a verb —
-        # its stem is no noun the gate knows, so the verb-shape
-        # check passes it. Closing it needs a role-noun set, a
-        # later run's job; the singular forms above stay shared.
+        # The plural-noun hole, closed by Run 68: a plural role-noun
+        # in the first slot ("employees", "steps") used to read as a
+        # verb — its stem was no noun the gate knew — and landed on
+        # B. The role-noun set now fails it closed, both directions,
+        # with and without a parenthetical. The singular forms above
+        # stay shared, as before.
         self.assertEqual(
             _fact_side(
                 "And with the second employees, wins the prize.",
                 "Gemini 4",
                 "Claude Opus",
             ),
-            "b",
+            "shared",
         )
         self.assertEqual(
             _fact_side(
@@ -9815,7 +9820,7 @@ class TestCompareHandlers(unittest.TestCase):
                 "Gemini 4",
                 "Claude Opus",
             ),
-            "b",
+            "shared",
         )
         self.assertEqual(
             _fact_side(
@@ -10253,6 +10258,185 @@ class TestCompareHandlers(unittest.TestCase):
         self.assertEqual(out["sideBFacts"][1]["fact"], "And with the second outshines, in contrast to the first, comes the prize.")
         self.assertEqual(out["sharedFacts"][0]["fact"], "It does something.")
         self.assertEqual(out["confidence"], 0.7)
+
+    def test_fact_side_fronted_with_second_clause_role_nouns(self):
+        # Run 68: a plural role-noun in the first slot of the
+        # second-clause read fails closed instead of reading as a
+        # verb. Sweep the whole set — every plural stays shared in
+        # the same shape the Run 67 pins landed on B in.
+        for base in sorted(_FRONTED_ROLE_NOUNS):
+            plural = base + "es" if base.endswith("s") else base + "s"
+            with self.subTest(base=base, plural=plural):
+                self.assertEqual(
+                    _fact_side(
+                        f"And with the second {plural}, wins the prize.",
+                        "Gemini 4",
+                        "Claude Opus",
+                    ),
+                    "shared",
+                )
+        # The same close, both directions, with a parenthetical,
+        # without one, and with a bare-noun object after the second
+        # verb — the gate is the only thing that changed, so the
+        # shape around it does not matter.
+        self.assertEqual(
+            _fact_side(
+                "And with the first employees, wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the second employees wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the second employees, wins victory.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side_detail(
+                "And with the second employees, wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            ("shared", "unattributed"),
+        )
+        # The helper itself: plurals read, "-ed"/"-ing" forms and
+        # real verbs do not, a bare singular does not.
+        self.assertTrue(_is_plural_role_noun("employees"))
+        self.assertTrue(_is_plural_role_noun("steps"))
+        self.assertTrue(_is_plural_role_noun("bosses"))
+        self.assertTrue(_is_plural_role_noun("colleagues"))
+        self.assertTrue(_is_plural_role_noun("teams"))
+        self.assertTrue(_is_plural_role_noun("staffs"))
+        self.assertFalse(_is_plural_role_noun("stepped"))
+        self.assertFalse(_is_plural_role_noun("outshines"))
+        self.assertFalse(_is_plural_role_noun("builds"))
+        self.assertFalse(_is_plural_role_noun("step"))
+        self.assertFalse(_is_plural_role_noun("employeesx"))
+        # The set is curated disjoint: no member's stems hit a
+        # listed verb, and no member is already a known noun — so
+        # the gate change cannot close a real verb reading, and the
+        # set never duplicates ``_POINTER_NOUNS``.
+        for base in _FRONTED_ROLE_NOUNS:
+            self.assertFalse(
+                _word_stems(base) & _POINTER_VERBS,
+                base,
+            )
+        self.assertFalse(_FRONTED_ROLE_NOUNS & _POINTER_NOUNS)
+        # Verb precedence: a listed verb still wins the gate even
+        # when its stem is also a noun ("build"/"release" are in
+        # both sets), so those plurals still land.
+        self.assertEqual(
+            _fact_side(
+                "And with the second builds, wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the second releases, wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        # Plural-only scope: the "-ed" forms of the same roots are
+        # verb forms with no noun reading, so they still land as
+        # verbs — only the plural is closed.
+        self.assertEqual(
+            _fact_side(
+                "And with the second stepped, wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the second staged, wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the second tasked, wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        # The helper itself, direct: a role-noun plural fails the
+        # second-clause read, a real verb and a listed verb pass it.
+        self.assertFalse(
+            _is_fronted_accompaniment(["employees", "wins", "the", "prize"])
+        )
+        self.assertFalse(
+            _is_fronted_accompaniment(["steps", "wins", "the", "prize"])
+        )
+        self.assertTrue(
+            _is_fronted_accompaniment(["outshines", "comes", "the", "prize"])
+        )
+        self.assertTrue(
+            _is_fronted_accompaniment(["builds", "wins", "the", "prize"])
+        )
+        # Deliberate non-change: the single-clause trade-off is
+        # untouched — a role-noun plural with an article object
+        # directly after it still reads as a verb, the way "CEO
+        # the prize" does.
+        self.assertEqual(
+            _fact_side(
+                "And with the second employees the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+
+    def test_compare_items_fronted_with_second_clause_role_noun_facts(self):
+        # Run 68, end to end: a role-noun-plural second-clause fact
+        # stays shared through level 2, no embedder needed. Before
+        # Run 68 both facts landed on their side (probe-measured).
+        facts = {
+            "facts": [
+                {"fact": "Gemini 4 is fast and cheap.", "source": "Gemini 4 speed"},
+                {"fact": "Claude Opus writes careful code.", "source": "Claude Opus coding"},
+                {"fact": "And with the second employees, wins the prize.", "source": "AI news roundup"},
+                {"fact": "And with the first steps, comes victory.", "source": "AI news roundup"},
+                {"fact": "It does something.", "source": "AI news roundup"},
+            ],
+            "factCount": 5,
+        }
+        out = self.registry.default_handler(
+            "compare_items",
+            _threaded_input(
+                "Compare Gemini 4 with Claude Opus — sort the gathered facts by side",
+                {"extract_facts": facts},
+            ),
+        )
+        self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (1, 1, 3))
+        self.assertEqual(
+            [f["fact"] for f in out["sharedFacts"]],
+            [
+                "And with the second employees, wins the prize.",
+                "And with the first steps, comes victory.",
+                "It does something.",
+            ],
+        )
 
     def test_compare_items_fronted_with_multi_word_parenthetical_pointer_facts(self):
         # Run 64, end to end: an ordinal in a fronted "with" phrase
