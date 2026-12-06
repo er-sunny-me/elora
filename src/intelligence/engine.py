@@ -495,7 +495,7 @@ class UserIntelligenceEngine:
     def list_skills(self) -> Dict[str, Any]:
         """The installed skill catalog (Run 70): summaries, discovery
         errors, and stats — the dashboard's view of what the agent knows
-        how to do."""
+        how to do. Served to the dashboard at GET /api/skills (Run 75)."""
         self.skills.discover()
         return {
             "ok": True,

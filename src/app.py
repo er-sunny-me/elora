@@ -2250,7 +2250,7 @@ class RosePcBackend:
     def list_hooks(self) -> Dict[str, Any]:
         """The installed hook catalog (Run 71): summaries, load errors,
         and stats — the dashboard's view of what reacts to lifecycle
-        events. No HTTP route yet (same as Run 70 skills)."""
+        events. Served to the dashboard at GET /api/hooks (Run 75)."""
         return {
             "ok": True,
             "hooks": self.hooks.list(),
@@ -2999,6 +2999,20 @@ def make_http_handler(backend: RosePcBackend):
                 return
             if path == "/api/memory-files":
                 self._send_json(200, backend.consolidator.read_files())
+                return
+            if path == "/api/skills":
+                # Run 75 (OpenClaw gateway inventory): the dashboard's
+                # Skills panel reads the installed catalog here — the
+                # same summaries/errors/stats list_skills() already
+                # returned to Python callers since Run 70.
+                self._send_json(200, backend.intelligence.list_skills())
+                return
+            if path == "/api/hooks":
+                # Run 75 (OpenClaw `hooks list`): the dashboard's Hooks
+                # panel reads the installed hook inventory here — the
+                # same summaries/errors/stats list_hooks() already
+                # returned to Python callers since Run 71.
+                self._send_json(200, backend.list_hooks())
                 return
             if path == "/desktop-hud":
                 html = build_desktop_hud_html(backend.http_port, backend.ws_port).encode("utf-8")
