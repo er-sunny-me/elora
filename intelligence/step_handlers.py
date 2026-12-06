@@ -149,6 +149,64 @@ def _first_sentence(text: str, max_len: int = 300) -> str:
     return (parts[0].strip() if parts else clean)[:max_len]
 
 
+def _compare_sides(text: Any) -> "tuple[str, str]":
+    """The two sides of a compare step's input: "Compare A with B — ...",
+    "Compare A and B", or a bare "A vs B" topic. Raises naming the
+    problem when only one side can be found — a comparison against
+    nothing must fail honestly, not silently compare a thing with itself."""
+    first = ""
+    if isinstance(text, str) and text.strip():
+        first = text.strip().splitlines()[0].strip()
+    for pattern in (
+        # No "vs" in the verb form: the lazy first group would stop at
+        # the "VS" inside "VS Code" (see goal_decomposer.py) — "compare A
+        # vs B" is covered by the bare-vs pattern below instead.
+        r"compare\s+(.+?)\s+(?:with|and|versus)\s+(.+?)\s*(?:—.*)?$",
+        r"(?:compare\s+)?(.+?)\s+(?:vs\.?|versus)\s+(.+?)\s*(?:—.*)?$",
+        # The present_comparison step's own phrasing: "Present the
+        # comparison of A with B".
+        r"comparison\s+of\s+(.+?)\s+(?:with|and|vs\.?|versus)\s+(.+?)\s*(?:—.*)?$",
+    ):
+        m = re.search(pattern, first, re.IGNORECASE)
+        if m:
+            a = m.group(1).strip().strip(" .!?,\"'")
+            b = m.group(2).strip().strip(" .!?,\"'")
+            if a and b:
+                return a, b
+    raise RuntimeError("compare: could not find two sides to compare in the step input")
+
+
+def _side_tokens(side: str) -> List[str]:
+    """Distinctive words of a side name, for matching facts to sides:
+    full-name containment first (see ``_fact_side``), these tokens catch
+    "Claude Opus is fast" for side "Claude Opus 5.5". Short words are
+    dropped — "pro"/"air"/"4" match everything and prove nothing."""
+    return [t for t in re.split(r"[^a-z0-9]+", (side or "").lower()) if len(t) >= 4]
+
+
+def _fact_side(fact: str, a: str, b: str) -> str:
+    """Which side a fact belongs to: "a", "b", or "shared" (mentions both,
+    or neither — a fact about the comparison itself, e.g. "both support
+    long context", belongs to neither side alone). Full-name containment
+    wins; distinctive-token containment is the fallback. Matching is
+    word-boundary based, so a one-letter side ("A") never matches the
+    "a" inside "quantum"."""
+    text = (fact or "").lower()
+
+    def _mentions(side: str, tokens: List[str]) -> bool:
+        if re.search(r"\b" + re.escape(side.lower()) + r"\b", text):
+            return True
+        return any(re.search(r"\b" + re.escape(tok) + r"\b", text) for tok in tokens)
+
+    in_a = _mentions(a, _side_tokens(a))
+    in_b = _mentions(b, _side_tokens(b))
+    if in_a and not in_b:
+        return "a"
+    if in_b and not in_a:
+        return "b"
+    return "shared"
+
+
 def _safe_filename_from_url(url: str) -> str:
     base = os.path.basename(urllib.parse.urlparse(url).path) or ""
     base = urllib.parse.unquote(base)
@@ -218,6 +276,8 @@ class StepHandlerRegistry:
             "gather_sources": self._gather_sources,
             "extract_facts": self._extract_facts,
             "write_summary": self._write_summary,
+            "compare_items": self._compare_items,
+            "present_comparison": self._present_comparison,
             "collect_material": self._collect_material,
             "extract_key_points": self._extract_key_points,
             "present_summary": self._present_summary,
@@ -425,6 +485,73 @@ class StepHandlerRegistry:
             facts = [f["fact"] for f in self._extract_facts(text)["facts"]]
         lines = [f"Summary: {topic}", ""] + [f"- {fact}" for fact in facts[:6]]
         return {"confidence": 0.7, "topic": topic, "summary": "\n".join(lines)[:2000], "factCount": len(facts)}
+
+    # ---- compare shape ----
+
+    def _compare_items(self, text: str) -> Dict[str, Any]:
+        """Sort the gathered facts by side: each fact from ``extract_facts``
+        goes to side A, side B, or "shared" (both/neither — see
+        ``_fact_side``). Standalone (no prior facts) it gathers the facts
+        itself, like ``_extract_facts`` does. Confidence is lower when one
+        side has nothing to say — a one-sided comparison is a weak result
+        and the plan report should flag it."""
+        a, b = _compare_sides(text)
+        prior = _prior_results(text)
+        facts = _prior_step(prior, "extract_facts").get("facts", []) or []
+        if not facts:
+            facts = self._extract_facts(text)["facts"]
+        side_a: List[Dict[str, Any]] = []
+        side_b: List[Dict[str, Any]] = []
+        shared: List[Dict[str, Any]] = []
+        for item in facts:
+            if not isinstance(item, dict) or not item.get("fact"):
+                continue
+            bucket = {"a": side_a, "b": side_b, "shared": shared}[_fact_side(str(item["fact"]), a, b)]
+            bucket.append({"fact": str(item["fact"]), "source": str(item.get("source") or "")[:180]})
+        return {
+            "confidence": 0.7 if side_a and side_b else 0.5,
+            "topic": f"{a} vs {b}",
+            "sideA": a,
+            "sideB": b,
+            "sideAFacts": side_a,
+            "sideBFacts": side_b,
+            "sharedFacts": shared,
+            "sideACount": len(side_a),
+            "sideBCount": len(side_b),
+            "sharedCount": len(shared),
+        }
+
+    def _present_comparison(self, text: str) -> Dict[str, Any]:
+        """Render the comparison as readable text: one section per side,
+        then the shared facts. Standalone it runs ``_compare_items``
+        itself, so it is usable on its own like the other presenters."""
+        a, b = _compare_sides(text)
+        prior = _prior_results(text)
+        compared = _prior_step(prior, "compare_items")
+        if not compared:
+            compared = self._compare_items(text)
+        sections = [f"Comparison: {a} vs {b}", ""]
+
+        def _block(heading: str, facts: Any) -> None:
+            items = [f for f in (facts or []) if isinstance(f, dict) and f.get("fact")]
+            if not items:
+                return
+            sections.append(f"{heading}:")
+            sections.extend(f"- {f['fact']}" for f in items)
+            sections.append("")
+
+        _block(a, compared.get("sideAFacts"))
+        _block(b, compared.get("sideBFacts"))
+        _block("Both", compared.get("sharedFacts"))
+        summary = "\n".join(sections).strip()
+        return {
+            "confidence": 0.7,
+            "topic": f"{a} vs {b}",
+            "summary": summary[:2000],
+            "sideACount": compared.get("sideACount") or 0,
+            "sideBCount": compared.get("sideBCount") or 0,
+            "sharedCount": compared.get("sharedCount") or 0,
+        }
 
     # ---- summarise shape ----
 

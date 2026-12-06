@@ -122,6 +122,50 @@ class TestTemplateDecomposition(unittest.TestCase):
             ["resolve_source", "download", "verify_download"],
         )
 
+    def test_compare_goal_uses_template_and_never_calls_llm(self):
+        out = self.dec.decompose("compare Gemini 4 with Claude Opus 5.5")
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(out["source"], "template")
+        self.assertEqual(out["confidence"], 0.85)
+        self.assertEqual(
+            [s["name"] for s in out["steps"]],
+            ["gather_sources", "extract_facts", "compare_items", "present_comparison"],
+        )
+        self.assertTrue(all("Gemini 4" in s["input"] and "Claude Opus 5.5" in s["input"] for s in out["steps"]))
+        self.assertEqual(self.stub.calls, [])
+
+    def test_compare_variants_match(self):
+        for goal, a, b in (
+            ("compare salt and pepper", "salt", "pepper"),
+            ("Gemini vs Claude", "Gemini", "Claude"),
+            ("compare Gemini vs Claude", "Gemini", "Claude"),
+            ("Kimi K3 versus Gemini 4 Neon", "Kimi K3", "Gemini 4 Neon"),
+            ("compare VS Code with Cursor", "VS Code", "Cursor"),
+        ):
+            out = self.dec.decompose(goal)
+            self.assertTrue(out["ok"], goal)
+            self.assertEqual(out["source"], "template")
+            self.assertEqual([s["name"] for s in out["steps"]][2], "compare_items")
+            self.assertIn(a, out["steps"][2]["input"], goal)
+            self.assertIn(b, out["steps"][2]["input"], goal)
+
+    def test_research_vs_goal_stays_research(self):
+        # The bare "A vs B" entry sits after research on purpose: a
+        # research goal that happens to contain "vs" must not become a
+        # comparison of ("research X", "Y").
+        out = self.dec.decompose("research Gemini vs Claude pricing")
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(out["steps"][-1]["name"], "write_summary")
+        self.assertIn("Gemini vs Claude pricing", out["steps"][0]["input"])
+
+    def test_one_sided_compare_falls_through_to_llm(self):
+        # "compare X" names no second side — no template fits, so the LLM
+        # path runs; with no LLM available that fails honestly.
+        out = self.dec.decompose("compare quantum computing")
+        self.assertFalse(out["ok"], out)
+        self.assertIsNone(out["source"])
+        self.assertIn("LLM decomposition unavailable", out["error"])
+
     def test_matching_is_case_insensitive(self):
         out = self.dec.decompose("RESEARCH Mars rovers")
         self.assertTrue(out["ok"], out)

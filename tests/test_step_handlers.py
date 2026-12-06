@@ -9,6 +9,9 @@ Covered here, all offline (stub search/fetch, temp workspace):
 - Research shape end to end through the real planner: later steps see
   earlier steps' results (threading), and the summary is built from the
   sources the first step actually found.
+- Compare shape (Run 34): facts are sorted by side (word-boundary
+  matching, shared when both/neither side is named) and presented as a
+  side-by-side comparison; one-sided results are flagged low-confidence.
 - Unknown steps fail honestly, naming the step, with earlier results kept.
 - Write shape: a real file lands under the workspace notes folder, and
   the draft is flagged low-confidence (skeleton, escalates to LLM).
@@ -32,7 +35,7 @@ import unittest
 
 from intelligence.orchestrator import IntelligenceModelOrchestrator
 from intelligence.planner import TaskPlanner
-from intelligence.step_handlers import CONTEXT_MARKER, StepHandlerRegistry, _prior_results, _topic_of
+from intelligence.step_handlers import CONTEXT_MARKER, StepHandlerRegistry, _fact_side, _prior_results, _topic_of
 from memory_store import MemoryVectorStore
 
 
@@ -73,6 +76,25 @@ _CANNED_QC = [
         "title": "Quantum hardware in 2026",
         "url": "https://example.com/qc3",
         "content": "Hardware makers now ship hundred-qubit chips. Coherence times keep improving. Commercial use is still narrow.",
+    },
+]
+
+
+_CANNED_COMPARE = [
+    {
+        "title": "Gemini 4 speed",
+        "url": "https://example.com/g1",
+        "content": "Gemini 4 is fast and cheap. It answers in milliseconds.",
+    },
+    {
+        "title": "Claude Opus coding",
+        "url": "https://example.com/c1",
+        "content": "Claude Opus writes careful code. It reviews its own output.",
+    },
+    {
+        "title": "Both support long context",
+        "url": "https://example.com/b1",
+        "content": "Both Gemini 4 and Claude Opus support long context. Both models handle large files.",
     },
 ]
 
@@ -187,6 +209,129 @@ class TestResearchHandlers(unittest.TestCase):
         self.assertEqual(set(handlers), set(self.registry._handlers))
         out = handlers["gather_sources"]("Find reliable sources about: quantum computing")
         self.assertEqual(out["sourceCount"], 3)
+
+
+class TestCompareHandlers(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.registry = _make_registry(self.tmp.name, search_fn=_canned_search(_CANNED_COMPARE))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _facts(self):
+        gathered = self.registry.default_handler(
+            "gather_sources", "Find reliable sources comparing: Gemini 4 vs Claude Opus"
+        )
+        return self.registry.default_handler(
+            "extract_facts",
+            _threaded_input(
+                "Extract the key facts about: Gemini 4 vs Claude Opus", {"gather_sources": gathered}
+            ),
+        )
+
+    def test_compare_items_sorts_facts_by_side(self):
+        facts = self._facts()
+        self.assertEqual(facts["factCount"], 3)
+        out = self.registry.default_handler(
+            "compare_items",
+            _threaded_input(
+                "Compare Gemini 4 with Claude Opus — sort the gathered facts by side",
+                {"extract_facts": facts},
+            ),
+        )
+        self.assertEqual(out["sideA"], "Gemini 4")
+        self.assertEqual(out["sideB"], "Claude Opus")
+        self.assertEqual(out["sideACount"], 1)
+        self.assertEqual(out["sideBCount"], 1)
+        self.assertEqual(out["sharedCount"], 1)
+        self.assertEqual(out["sideAFacts"][0]["fact"], "Gemini 4 is fast and cheap.")
+        self.assertEqual(out["sideBFacts"][0]["fact"], "Claude Opus writes careful code.")
+        self.assertEqual(out["sharedFacts"][0]["fact"], "Both Gemini 4 and Claude Opus support long context.")
+        self.assertEqual(out["confidence"], 0.7)
+
+    def test_compare_items_standalone_gathers_itself(self):
+        out = self.registry.default_handler(
+            "compare_items", "Compare Gemini 4 with Claude Opus — sort the gathered facts by side"
+        )
+        self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (1, 1, 1))
+
+    def test_compare_items_one_sided_is_low_confidence(self):
+        gemini_only = _make_registry(
+            self.tmp.name, search_fn=_canned_search(_CANNED_COMPARE[:1])
+        )
+        out = gemini_only.default_handler(
+            "compare_items", "Compare Gemini 4 with Claude Opus — sort the gathered facts by side"
+        )
+        self.assertEqual(out["sideACount"], 1)
+        self.assertEqual(out["sideBCount"], 0)
+        # Deliberately below the 0.55 escalation bar (same convention as
+        # the skeleton draft): the plan report flags it low-confidence.
+        self.assertEqual(out["confidence"], 0.5)
+
+    def test_compare_items_unparseable_sides_raise(self):
+        with self.assertRaisesRegex(RuntimeError, "could not find two sides"):
+            self.registry.default_handler("compare_items", "Compare quantum computing")
+
+    def test_present_comparison_from_prior_comparison(self):
+        facts = self._facts()
+        compared = self.registry.default_handler(
+            "compare_items",
+            _threaded_input(
+                "Compare Gemini 4 with Claude Opus — sort the gathered facts by side",
+                {"extract_facts": facts},
+            ),
+        )
+        out = self.registry.default_handler(
+            "present_comparison",
+            _threaded_input(
+                "Present the comparison of Gemini 4 with Claude Opus",
+                {"extract_facts": facts, "compare_items": compared},
+            ),
+        )
+        self.assertIn("Comparison: Gemini 4 vs Claude Opus", out["summary"])
+        self.assertIn("Gemini 4 is fast and cheap.", out["summary"])
+        self.assertIn("Claude Opus writes careful code.", out["summary"])
+        self.assertIn("Both Gemini 4 and Claude Opus support long context.", out["summary"])
+        self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (1, 1, 1))
+
+    def test_present_comparison_standalone(self):
+        out = self.registry.default_handler(
+            "present_comparison", "Present the comparison of Gemini 4 with Claude Opus"
+        )
+        self.assertIn("Comparison: Gemini 4 vs Claude Opus", out["summary"])
+        self.assertIn("Gemini 4 is fast and cheap.", out["summary"])
+
+    def test_fact_side_word_boundaries(self):
+        # A one-letter side never matches the letter inside another word.
+        self.assertEqual(_fact_side("Quantum computing uses qubits.", "A", "B"), "shared")
+        # Mentions both sides -> shared; mentions neither -> shared.
+        self.assertEqual(_fact_side("Gemini 4 beats Claude Opus on speed.", "Gemini 4", "Claude Opus"), "shared")
+        self.assertEqual(_fact_side("Both models are fast.", "Gemini 4", "Claude Opus"), "shared")
+        # A distinctive token ("Opus") is enough to name its side.
+        self.assertEqual(_fact_side("Opus reviews its own output.", "Gemini 4", "Claude Opus"), "b")
+
+    def test_compare_goal_end_to_end(self):
+        planner = _make_planner()
+        report = planner.plan_goal(
+            "compare Gemini 4 with Claude Opus", default_handler=self.registry.default_handler
+        )
+        self.assertEqual(report["status"], "completed")
+        self.assertEqual(
+            [s["name"] for s in report["steps"]],
+            ["gather_sources", "extract_facts", "compare_items", "present_comparison"],
+        )
+        self.assertEqual(report["decomposition"]["source"], "template")
+        compared = report["results"]["compare_items"]
+        self.assertEqual((compared["sideACount"], compared["sideBCount"], compared["sharedCount"]), (1, 1, 1))
+        self.assertIn("Gemini 4 is fast and cheap.", report["results"]["present_comparison"]["summary"])
+
+    def test_compare_goal_vs_form_end_to_end(self):
+        planner = _make_planner()
+        report = planner.plan_goal("Gemini 4 vs Claude Opus", default_handler=self.registry.default_handler)
+        self.assertEqual(report["status"], "completed")
+        self.assertEqual(report["results"]["compare_items"]["sideA"], "Gemini 4")
+        self.assertEqual(report["results"]["compare_items"]["sideB"], "Claude Opus")
 
 
 class TestContextThreading(unittest.TestCase):

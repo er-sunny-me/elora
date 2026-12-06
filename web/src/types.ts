@@ -217,11 +217,11 @@ export interface GoalPlanMove {
 // One multi-step goal plan (Run 26 start, Run 27 approval gate, Run 28
 // dashboard panel, Run 29 result summary). The list endpoint strips the
 // full `report` — the panel shows status + move lists, plus the compact
-// `resultSummary` for finished non-organise plans (research/summarise
-// text, write/download file info). Organise plans have no summary —
+// `resultSummary` for finished non-organise plans (research/summarise/
+// compare text, write/download file info). Organise plans have no summary —
 // their move list is the summary.
 export interface GoalPlanResultSummary {
-  kind: "research" | "summary" | "file" | "download";
+  kind: "research" | "summary" | "compare" | "file" | "download";
   text: string;
   detail?: string;
 }

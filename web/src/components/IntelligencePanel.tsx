@@ -115,6 +115,7 @@ const formatElapsed = (startedAtMs: number | null | undefined, nowMs: number): s
 const PLAN_RESULT_LABEL: Record<string, string> = {
   research: "Research summary",
   summary: "Summary",
+  compare: "Comparison",
   file: "File saved",
   download: "Download",
 };

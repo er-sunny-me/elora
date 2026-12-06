@@ -558,6 +558,7 @@ class RosePcBackend:
 
         - research: ``write_summary``'s text (capped at 600 chars) + fact count
         - summarise: ``present_summary``'s text + key-point count
+        - compare: ``present_comparison``'s text (capped at 600 chars) + per-side point counts
         - write: ``verify_file``'s preview + saved filename/size
         - download: ``verify_download``'s filename/size
 
@@ -589,6 +590,15 @@ class RosePcBackend:
                         "kind": "summary",
                         "text": text[:600],
                         "detail": f"{presented.get('pointCount') or 0} key points",
+                    }
+            compared = results.get("present_comparison")
+            if isinstance(compared, dict):
+                text = compared.get("summary")
+                if isinstance(text, str) and text.strip():
+                    return {
+                        "kind": "compare",
+                        "text": text[:600],
+                        "detail": f"{compared.get('sideACount') or 0} vs {compared.get('sideBCount') or 0} points",
                     }
             verified_file = results.get("verify_file")
             if isinstance(verified_file, dict) and verified_file.get("verified"):

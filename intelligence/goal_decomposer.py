@@ -9,8 +9,8 @@ Two sources, in order:
 
 1. **Template library** — deterministic, offline, no LLM needed. Common
    goal shapes a PC agent actually gets ("research X", "organise the
-   Downloads folder", "summarise this", "write a file", "download Y") map
-   to a fixed, reviewed step sequence. A template match reports
+   Downloads folder", "summarise this", "write a file", "download Y",
+   "compare A and B") map to a fixed, reviewed step sequence. A template match reports
    confidence 0.85: the shape is known, only the topic varies.
 2. **LLM decomposition** — only when no template matches. The orchestrator
    is asked (``context_analysis``, ``use_llm=True``) for a JSON array of
@@ -67,9 +67,50 @@ def _step(name: str, inp: str, capability: str = _DEFAULT_CAPABILITY, required: 
     return {"name": name, "input": inp, "capability": capability, "required": required}
 
 
+def _compare_steps(a: str, b: str) -> List[Dict[str, Any]]:
+    """The compare shape (Run 34): research both sides, sort the facts by
+    side, then present the comparison. Reuses the research shape's first
+    two steps — only the last two are compare-specific."""
+    a = a[:_MAX_TOPIC_LEN]
+    b = b[:_MAX_TOPIC_LEN]
+    return [
+        _step("gather_sources", f"Find reliable sources comparing: {a} vs {b}"),
+        _step("extract_facts", f"Extract the key facts about: {a} vs {b}"),
+        _step("compare_items", f"Compare {a} with {b} — sort the gathered facts by side"),
+        _step("present_comparison", f"Present the comparison of {a} with {b}"),
+    ]
+
+
+def _compare_sides_from(match: "re.Match[str]") -> Optional[List[Dict[str, Any]]]:
+    """Two non-empty sides out of a compare match, or None when the goal
+    names only one side ("compare quantum computing") — a one-sided
+    compare is underspecified, so it falls through to the LLM path
+    instead of running a comparison against nothing."""
+    if match is None:
+        return None
+    groups = [g.strip().strip(" .!?,\"'") for g in match.groups() if g]
+    if len(groups) < 2 or not groups[0] or not groups[1]:
+        return None
+    return _compare_steps(groups[0], groups[1])
+
+
 # Each template: (pattern, builder). Checked in order — more specific
 # shapes first ("write a summary" is a summarise goal, not a write goal).
+# Compare needs TWO entries: the "compare ..." verb form is unambiguous
+# and goes first, but the bare "A vs B" form must sit AFTER research —
+# otherwise "research X vs Y" would parse as sides ("research X", "Y").
 _TEMPLATES: List[Any] = [
+    (
+        re.compile(
+            # No "vs" here on purpose: the lazy first group would stop at
+            # the "VS" inside "VS Code" ("compare VS Code with Cursor"
+            # would parse as sides "V" / "Code with Cursor"). "compare A
+            # vs B" is covered by the bare-vs entry below instead.
+            r"compare\s+(.+?)\s+(?:with|and|versus)\s+(.+)",
+            re.IGNORECASE,
+        ),
+        lambda m, goal: _compare_sides_from(m),
+    ),
     (
         re.compile(
             r"(?:summari[sz]e|brief me on|give me the gist of|tl;dr|(?:write\s+)?a summary of|summary of)\s+(.+)",
@@ -132,6 +173,18 @@ _TEMPLATES: List[Any] = [
             _step("write_summary", f"Write a short summary of: {_topic_from(m, goal)}"),
         ],
     ),
+    (
+        # Bare "A vs B" — after research on purpose (see the header
+        # comment): "research X vs Y" must stay a research goal. The
+        # optional "compare" prefix is stripped here, so "compare A vs B"
+        # (which the verb entry above cannot take — it has no "vs"
+        # separator) still parses as sides ("A", "B"), not ("compare A", "B").
+        re.compile(
+            r"(?:compare\s+)?(.+?)\s+(?:vs\.?|versus)\s+(.+)",
+            re.IGNORECASE,
+        ),
+        lambda m, goal: _compare_sides_from(m),
+    ),
 ]
 
 _DECOMPOSE_PROMPT = (
@@ -170,7 +223,12 @@ class GoalDecomposer:
         for pattern, builder in _TEMPLATES:
             m = pattern.search(goal)
             if m:
-                return builder(m, goal)
+                steps = builder(m, goal)
+                if steps is not None:
+                    return steps
+                # The pattern matched but the builder declined (e.g. a
+                # one-sided "compare ...") — keep looking: a later
+                # template, or the LLM path, may still fit the goal.
         return None
 
     # ---- LLM path ----

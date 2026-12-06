@@ -21,9 +21,9 @@ Covered here, all offline (temp workspace, stub search):
 - Run 28: `list_goal_plans` — the dashboard panel's source: empty list,
   newest-first summaries with the report stripped, and a decide
   reflected in the next list read.
-- Run 29: `resultSummary` — finished research/summarise/write/download
-  plans carry a compact result summary (text + detail) in the record
-  and the list; organise and failed plans carry none.
+- Run 29: `resultSummary` — finished research/summarise/write/download/
+  compare plans carry a compact result summary (text + detail) in the
+  record and the list; organise and failed plans carry none.
 - Run 30: `get_goal_plan` — the full-report viewer's source: the
   single-plan GET carries the whole planner report, while the list
   strips it.
@@ -88,6 +88,24 @@ _CANNED_QC = [
         "title": "Qubits and superposition",
         "url": "https://example.com/qc2",
         "content": "Superposition lets a qubit be 0 and 1 at once. Entanglement links qubits together. Error correction remains the hard part.",
+    },
+]
+
+_CANNED_COMPARE = [
+    {
+        "title": "Gemini 4 speed",
+        "url": "https://example.com/g1",
+        "content": "Gemini 4 is fast and cheap. It answers in milliseconds.",
+    },
+    {
+        "title": "Claude Opus coding",
+        "url": "https://example.com/c1",
+        "content": "Claude Opus writes careful code. It reviews its own output.",
+    },
+    {
+        "title": "Both support long context",
+        "url": "https://example.com/b1",
+        "content": "Both Gemini 4 and Claude Opus support long context. Both models handle large files.",
     },
 ]
 
@@ -456,6 +474,21 @@ class TestGoalPlanResultSummary(_GoalPlanBackendHarness):
         self.assertEqual(summary["text"], "report.pdf")
         self.assertEqual(summary["detail"], "8 bytes · verified")
 
+    def test_compare_plan_carries_summary_in_record_and_list(self):
+        self.engine.step_handlers.search_fn = _canned_search(_CANNED_COMPARE)
+        record = self._run_plan("compare Gemini 4 with Claude Opus")
+        self.assertEqual(record["status"], "completed")
+        summary = record.get("resultSummary")
+        self.assertIsNotNone(summary)
+        self.assertEqual(summary["kind"], "compare")
+        self.assertIn("Comparison: Gemini 4 vs Claude Opus", summary["text"])
+        self.assertIn("Gemini 4 is fast and cheap.", summary["text"])
+        self.assertEqual(summary["detail"], "1 vs 1 points")
+        listed = self.backend.list_goal_plans()["plans"]
+        self.assertEqual(len(listed), 1)
+        self.assertNotIn("report", listed[0])
+        self.assertEqual(listed[0].get("resultSummary"), summary)
+
     def test_organise_plan_has_no_result_summary(self):
         record = self._organise_plan()
         self.assertEqual(record["status"], "awaiting_approval")
@@ -494,6 +527,26 @@ class TestPlanResultSummaryHelper(unittest.TestCase):
         self.assertEqual(summary["kind"], "research")
         self.assertEqual(len(summary["text"]), 600)
         self.assertEqual(summary["detail"], "3 facts")
+
+    def test_compare_summary_uses_present_comparison(self):
+        summary = RosePcBackend._plan_result_summary(
+            {
+                "results": {
+                    "present_comparison": {
+                        "summary": "Comparison: Gemini 4 vs Claude Opus\n\nGemini 4:\n- fast",
+                        "sideACount": 2,
+                        "sideBCount": 1,
+                    }
+                }
+            }
+        )
+        self.assertEqual(summary["kind"], "compare")
+        self.assertIn("Comparison: Gemini 4 vs Claude Opus", summary["text"])
+        self.assertEqual(summary["detail"], "2 vs 1 points")
+        # A comparison with no rendered text is not a summary.
+        self.assertIsNone(
+            RosePcBackend._plan_result_summary({"results": {"present_comparison": {"sideACount": 1}}})
+        )
 
     def test_file_summary_uses_preview_and_basename(self):
         summary = RosePcBackend._plan_result_summary(
