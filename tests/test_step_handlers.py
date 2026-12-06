@@ -1895,6 +1895,214 @@ class TestCompareHandlers(unittest.TestCase):
             "a",
         )
 
+    def test_fact_side_fronted_dative_leading_word(self):
+        # Run 53: Run 52 limitation (9) — an inverted fronted
+        # dative with a leading word went shared: "And to the latter
+        # belongs the prize." The Run 52 backward rule read the
+        # latter as the object of "to", so no subject was recovered.
+        # A verb phrase cannot end in a conjunction or discourse
+        # adverb, so [leader, "to", pointer] heads a new clause —
+        # the pointer is the fronted dative and reads its verb.
+        # The probe measured all of these shared before the change
+        # (/tmp/probe_run53_dative.py).
+        for leader in (
+            "And",
+            "But",
+            "So",
+            "Then",
+            "Also",
+            "Yet",
+            "However,",
+            "Still,",
+            "Now",
+            "Well,",
+            "Even",
+            "Just",
+            "Only",
+        ):
+            self.assertEqual(
+                _fact_side(
+                    f"{leader} to the latter belongs the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "b",
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"{leader} to the former belongs the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "a",
+            )
+        # Two leading words stack the same way:
+        self.assertEqual(
+            _fact_side(
+                "And so to the latter belongs the prize.", "Gemini 4", "Claude Opus"
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side_detail(
+                "And to the latter belongs the prize.", "Gemini 4", "Claude Opus"
+            ),
+            ("b", "pronoun"),
+        )
+        self.assertEqual(
+            _fact_side_detail(
+                "But to the former belongs the prize.", "Gemini 4", "Claude Opus"
+            ),
+            ("a", "pronoun"),
+        )
+        # Ordinals, including ones whose only comparative marker is
+        # the verb itself — "belong" joins the markers this run, so
+        # the bare ordinal (shared before, for want of context
+        # alone) lands too:
+        self.assertEqual(
+            _fact_side(
+                "And to the second belongs the prize.", "Gemini 4", "Claude Opus"
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And to the first belongs the prize.", "Gemini 4", "Claude Opus"
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "To the second belongs the prize.", "Gemini 4", "Claude Opus"
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "To the first belongs the prize.", "Gemini 4", "Claude Opus"
+            ),
+            "a",
+        )
+        # The marker does not leak onto sequence language: "step"
+        # is no pointer follower, so "belongs" alone cannot
+        # attribute.
+        self.assertEqual(
+            _fact_side(
+                "The first step belongs to the setup.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The first belongs to the download.", "Gemini 4", "Claude Opus"
+            ),
+            "a",
+        )
+        # A two-clause fact now reads both its subjects, so it goes
+        # shared-"both" — the honest reading for two claims about
+        # two sides (was A, by misreading the latter as an object).
+        self.assertEqual(
+            _fact_side(
+                "The former wins, and to the latter belongs the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side_detail(
+                "The former wins, and to the latter belongs the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            ("shared", "both"),
+        )
+        # Two fronted datives are two subjects — shared as well,
+        # same outcome as before, now for the right reason:
+        self.assertEqual(
+            _fact_side(
+                "And to the latter belongs the prize, and to the former belongs the crown.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side_detail(
+                "And to the latter belongs the prize, and to the former belongs the crown.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            ("shared", "both"),
+        )
+        # An unattributed first clause does not stop the dative:
+        # the only subject pointer is the latter.
+        self.assertEqual(
+            _fact_side(
+                "It is cheap, and to the latter belongs the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        # The guard never fires on a genuine object — "to" there
+        # belongs to a verb phrase ("gives ... to", "belongs to"),
+        # and the word before it is no leader:
+        self.assertEqual(
+            _fact_side(
+                "The former gives the prize to the latter.", "Gemini 4", "Claude Opus"
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The latter belongs to the former.", "Gemini 4", "Claude Opus"
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And the latter belongs to the former.", "Gemini 4", "Claude Opus"
+            ),
+            "b",
+        )
+        # The Run 52 repairs still hold — the guard is scoped to
+        # "to", so a parenthetical "with" phrase is untouched:
+        self.assertEqual(
+            _fact_side(
+                "It is cheap, with the latter close behind.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former, with the latter, wins.", "Gemini 4", "Claude Opus"
+            ),
+            "a",
+        )
+        # Out of scope, pinned as still shared (safe direction): a
+        # fronted "with" phrase is not a dative, and a prepositional
+        # lead-in ("In the end, ...") is not a leading word.
+        self.assertEqual(
+            _fact_side(
+                "And with the latter comes the prize.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "In the end, to the latter belongs the prize.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        # A bare dative fragment with no verb still fails closed:
+        self.assertEqual(
+            _fact_side(
+                "And to the latter, the prize.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+
     def test_fact_side_pointer_unknown_verb_structural_object(self):
         # Run 41: Run 40 limitation (9) — a verb the list does not know
         # ("The latter outshines the other.") failed closed to shared.
@@ -2603,6 +2811,44 @@ class TestCompareHandlers(unittest.TestCase):
         # A fronted dative still reads its verb — the backward rule
         # needs two words before the pointer.
         self.assertEqual(kind("To the latter belongs the prize.", "latter"), "verb")
+        # Run 53: a fronted dative with a leading word — the word
+        # before "to" is a conjunction / discourse adverb, so the
+        # "to" heads a new clause and the pointer reads its verb.
+        # (Several leaders are in _POINTER_ADVERBS too — "also",
+        # "even", "however", "just", "still", "yet" — which is
+        # expected: they ARE adverbs. The leader check reads the
+        # slot before "to", never the follower slot, so the adverb
+        # skip can never interfere with it.)
+        for leader in (
+            "And",
+            "But",
+            "So",
+            "Then",
+            "Also",
+            "Yet",
+            "However,",
+            "Still,",
+            "Now",
+            "Well,",
+            "Even",
+            "Just",
+            "Only",
+        ):
+            self.assertEqual(kind(f"{leader} to the latter belongs the prize.", "latter"), "verb")
+            self.assertEqual(kind(f"{leader} to the former belongs the prize.", "former"), "verb")
+        self.assertEqual(kind("And so to the latter belongs the prize.", "latter"), "verb")
+        self.assertEqual(kind("And to the second belongs the prize.", "second"), "verb")
+        self.assertEqual(kind("To the second belongs the prize.", "second"), "verb")
+        # The guard never fires on a genuine object: the word
+        # before "to" is a verb or a noun, no leader.
+        self.assertEqual(kind("The former gives the prize to the latter.", "latter"), "preceded")
+        self.assertEqual(kind("The latter belongs to the former.", "former"), "preceded")
+        # Scoped to "to": a parenthetical "with" phrase still reads
+        # as the object, and so does a fronted "with" phrase and a
+        # prepositional lead-in before a dative.
+        self.assertEqual(kind("It is cheap, with the latter close behind.", "latter"), "preceded")
+        self.assertEqual(kind("And with the latter comes the prize.", "latter"), "preceded")
+        self.assertEqual(kind("In the end, to the latter belongs the prize.", "latter"), "preceded")
         # The noun use of "contrast" never reads as a verb.
         self.assertEqual(kind("The former contrast between the two is stark.", "former"), "")
         self.assertEqual(kind("The former contrast was stark.", "former"), "")
@@ -3982,6 +4228,34 @@ class TestCompareHandlers(unittest.TestCase):
         self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (2, 2, 1))
         self.assertEqual(out["sideAFacts"][1]["fact"], "The former contrasts with the latter wins.")
         self.assertEqual(out["sideBFacts"][1]["fact"], "The latter differs from the former wins.")
+        self.assertEqual(out["sharedFacts"][0]["fact"], "It does something.")
+        self.assertEqual(out["confidence"], 0.7)
+
+    def test_compare_items_fronted_dative_pointer_facts(self):
+        # Run 53, end to end: a fronted dative with a leading word
+        # lands on its side through level 2 — no embedder needed.
+        # Before Run 53 both dative facts stayed shared
+        # (probe-measured).
+        facts = {
+            "facts": [
+                {"fact": "Gemini 4 is fast and cheap.", "source": "Gemini 4 speed"},
+                {"fact": "Claude Opus writes careful code.", "source": "Claude Opus coding"},
+                {"fact": "And to the latter belongs the prize.", "source": "AI news roundup"},
+                {"fact": "But to the former belongs the prize.", "source": "AI news roundup"},
+                {"fact": "It does something.", "source": "AI news roundup"},
+            ],
+            "factCount": 5,
+        }
+        out = self.registry.default_handler(
+            "compare_items",
+            _threaded_input(
+                "Compare Gemini 4 with Claude Opus — sort the gathered facts by side",
+                {"extract_facts": facts},
+            ),
+        )
+        self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (2, 2, 1))
+        self.assertEqual(out["sideAFacts"][1]["fact"], "But to the former belongs the prize.")
+        self.assertEqual(out["sideBFacts"][1]["fact"], "And to the latter belongs the prize.")
         self.assertEqual(out["sharedFacts"][0]["fact"], "It does something.")
         self.assertEqual(out["confidence"], 0.7)
 

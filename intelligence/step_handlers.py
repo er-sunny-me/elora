@@ -332,9 +332,24 @@ _POINTER_PRECEDERS = frozenset({
 # datives ("To the latter belongs the prize."): that reading needs
 # the preposition to be the FIRST word before the pointer, and the
 # rule below requires two words before it, so the fronted dative
-# still reads its verb — "And to the latter belongs the prize." is
-# the one miss (shared, safe direction, pinned by test).
+# still reads its verb — and a fronted dative with a leading word
+# ("And to the latter belongs the prize.") is rescued by the
+# ``_FRONTED_DATIVE_LEADERS`` guard in the rule itself (Run 53).
 _POINTER_PREPOSITIONS = frozenset({"with", "from", "against", "to"})
+
+# Words that can head a clause before a fronted "to" dative (Run 53):
+# conjunctions and discourse adverbs — "And to the latter belongs
+# the prize.", "However, to the latter belongs the prize.", "Only
+# to the latter belongs the prize." A verb phrase cannot end in one
+# of these, so [leader, "to", pointer] can never be the object of
+# the clause before it — the "to" heads a new clause whose fronted
+# dative is the pointer. Only "to" is guarded: "with" keeps the
+# Run 52 repair ("It is cheap, with the latter close behind."
+# stays shared — a parenthetical "with" phrase is not a dative).
+_FRONTED_DATIVE_LEADERS = frozenset({
+    "and", "but", "so", "then", "also", "yet", "however", "still",
+    "now", "well", "even", "just", "only",
+})
 
 # Words that make up a comparative pointer phrase themselves — used to
 # skip a parenthetical contrast ("The latter, unlike the former, is
@@ -516,6 +531,14 @@ _COMPARATIVE_MARKERS = (
     r"\bvar(?:y|ies|ied)\b",
     r"\bdeviat\w*\b",
     r"\bdiverg\w*\b",
+    # Run 53: "belong" — the marker is the verb itself, same as the
+    # Run 52 verbs: an ordinal dative whose only marker is the verb
+    # ("To the second belongs the prize.", "And to the second
+    # belongs the prize.") consults its ordinals. The kind gate
+    # still does the attributing — a sequence fact ("The first step
+    # belongs to the setup.") stays shared because "step" is no
+    # pointer follower (pinned by test).
+    r"\bbelong\w*\b",
     # Run 46: the substitution phrases are comparative vocabulary
     # too ("in place of" / "in lieu of" — the same family as
     # "instead" / "rather"): without them an ordinal fact whose only
@@ -883,6 +906,37 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
     in it (they take two objects, not one pointer), and the
     fronted-dative guard holds (see ``_POINTER_PREPOSITIONS``).
 
+    Run 53: the fronted dative with a leading word (Run 52
+    limitation (9)) — "And to the latter belongs the prize." went
+    shared: the Run 52 backward rule read the latter as the object
+    of "to", so no subject was recovered. A verb phrase cannot end
+    in a conjunction or discourse adverb, so when the word before
+    "to" is one of ``_FRONTED_DATIVE_LEADERS`` ("and", "but", "so",
+    "then", "also", "yet", "however", "still", "now", "well",
+    "even", "just", "only") the "to" heads a new clause, not the
+    object of the clause before it — the pointer is the fronted
+    dative and reads its verb ("belongs" is a listed verb, so the
+    bare dative already worked). The guard is scoped to "to" on
+    purpose: a parenthetical "with" phrase is not a dative, so
+    "It is cheap, with the latter close behind." stays shared
+    (the Run 52 repair), and "And with the latter comes the prize."
+    stays shared too — a fronted "with" phrase, not a dative, and
+    out of scope for this run. The preceder and three-word checks
+    above already catch "compared to", "in contrast to" and "in
+    comparison to", so no genuine object is ever lost here — "The
+    former gives the prize to the latter." still reads the latter
+    as the object, because "prize" is no leader. "belong" also
+    joins ``_COMPARATIVE_MARKERS`` (the verb is the marker, the
+    Run 52 pattern), so an ordinal dative whose only marker is
+    the verb ("To the second belongs the prize.", "And to the
+    second belongs the prize.") consults its ordinals — the bare
+    ordinal was shared before this run for want of context alone
+    (probe-measured, /tmp/probe_run53_dative.py). A two-clause
+    fact now reads both its subjects, so "The former wins, and to
+    the latter belongs the prize." goes shared-"both" (was A by
+    misreading the latter as an object) — the honest reading for
+    two claims about two sides, pinned by test.
+
     A parenthetical contrast is skipped: in "The latter, unlike the
     former, is faster." the word after "the latter" is "unlike", but the
     pointer's real follower is the verb after the parenthetical closes
@@ -956,10 +1010,27 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
     # "the" right before the preposition cannot happen in a real
     # clause ("... the with the latter"), but the guard keeps the
     # rule from ever firing on a bare "the" follower.
+    # Run 53: one exception — a fronted dative with a leading word.
+    # "And to the latter belongs the prize." was the one miss: the
+    # rule read the latter as the object of "to", so no subject was
+    # recovered and the fact went shared. A verb phrase cannot end
+    # in a conjunction or discourse adverb, so when the word before
+    # "to" is one of ``_FRONTED_DATIVE_LEADERS`` the "to" heads a
+    # new clause, not the object of the clause before it — the
+    # pointer is the fronted dative and reads its verb ("belongs").
+    # Scoped to "to" on purpose: "with" keeps the Run 52 repair
+    # ("It is cheap, with the latter close behind." stays shared),
+    # and the preceder / three-word checks above already catch
+    # "compared to", "in contrast to" and "in comparison to"
+    # before this runs, so no genuine object is ever lost here.
     if (
         len(words_before) >= 2
         and words_before[-1] in _POINTER_PREPOSITIONS
         and words_before[-2] != "the"
+        and not (
+            words_before[-1] == "to"
+            and words_before[-2] in _FRONTED_DATIVE_LEADERS
+        )
     ):
         return "preceded"
     words_after = re.findall(r"[a-z0-9]+", text[match.end():])
