@@ -13,6 +13,15 @@ from memory_store import MemoryVectorStore
 
 
 class TestMacroRecorder(unittest.TestCase):
+    def test_default_macros_dir_uses_workspace_files_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with unittest.mock.patch.dict(os.environ, {"ROSE_WORKSPACE_ROOT": tmp}):
+                rec = MacroRecorder()
+                self.assertEqual(
+                    os.path.normpath(rec.macros_dir),
+                    os.path.normpath(os.path.join(tmp, "05_Tasks_And_Files", "Macros")),
+                )
+
     def test_coalesce_events_merges_typing_and_redacts_password_windows(self):
         raw = [
             {"kind": "click", "x": 100, "y": 200, "button": "left", "ts": 1.0, "windowTitle": "Notepad"},

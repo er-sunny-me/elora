@@ -175,7 +175,7 @@ class MacroRecorder:
         else:
             from workspace_manager import get_workspace_paths
 
-            self.macros_dir = os.path.join(get_workspace_paths()["tasks_files_dir"], "Macros")
+            self.macros_dir = os.path.join(get_workspace_paths()["files_dir"], "Macros")
         os.makedirs(self.macros_dir, exist_ok=True)
         self.controller = controller
         self.on_change = on_change
