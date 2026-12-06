@@ -2387,8 +2387,16 @@ class TestCompareHandlers(unittest.TestCase):
             ),
             "b",
         )
-        # A bare fragment with no verb after the pointer, and a
-        # participial with no leader, both fail closed:
+        # A bare fragment with no verb after the pointer fails
+        # closed — and so does a participial with no object after
+        # it. But a participial WITH an object now lands: the comma
+        # before "with" is a clause boundary (Run 55), so "It is
+        # fast, with the latter winning the race." reads like the
+        # leader case "And with the latter winning the race.", which
+        # was already side B before this run (a participle reads as
+        # a verb everywhere else in the gate — "The latter winning
+        # the race." is side B too). Deliberate semantic change,
+        # not a regression.
         self.assertEqual(
             _fact_side(
                 "And with the latter comes.", "Gemini 4", "Claude Opus"
@@ -2397,48 +2405,560 @@ class TestCompareHandlers(unittest.TestCase):
         )
         self.assertEqual(
             _fact_side(
-                "It is fast, with the latter winning the race.", "Gemini 4", "Claude Opus"
+                "It is fast, with the latter winning.", "Gemini 4", "Claude Opus"
             ),
             "shared",
         )
-        # Residual edges, pinned shared (safe direction): a bare
-        # noun object has no article for the follower check, an
-        # unknown verb cannot be read as one, and an ordinal whose
-        # inversion verb is not in the narrow marker stays shared.
+        self.assertEqual(
+            _fact_side(
+                "It is fast, with the latter winning the race.", "Gemini 4", "Claude Opus"
+            ),
+            "b",
+        )
+        # Run 55: the four residual edges above are now fixed in
+        # this run (deliberate semantic change — the pins below
+        # replace the Run 54 shared pins). A bare-noun object, an
+        # unknown verb, and an ordinal whose inversion verb is
+        # "follow" / "appear" all land on their true subject now.
         self.assertEqual(
             _fact_side(
                 "And with the latter comes victory.", "Gemini 4", "Claude Opus"
             ),
-            "shared",
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the former comes victory.", "Gemini 4", "Claude Opus"
+            ),
+            "a",
         )
         self.assertEqual(
             _fact_side(
                 "And with the latter outshines the prize.", "Gemini 4", "Claude Opus"
             ),
-            "shared",
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the former outshines the prize.", "Gemini 4", "Claude Opus"
+            ),
+            "a",
         )
         self.assertEqual(
             _fact_side(
                 "And with the second follows the prize.", "Gemini 4", "Claude Opus"
             ),
-            "shared",
+            "b",
         )
         self.assertEqual(
             _fact_side(
                 "And with the second appears the prize.", "Gemini 4", "Claude Opus"
             ),
-            "shared",
+            "b",
         )
         # The helper itself, directly: a verb + article object is
-        # an accompaniment, anything else is not.
+        # an accompaniment, and so is a verb + bare-noun object or
+        # an unknown verb + article object — anything else is not.
         self.assertTrue(_is_fronted_accompaniment(["comes", "the", "prize"]))
         self.assertTrue(_is_fronted_accompaniment(["comes", "a", "prize"]))
         self.assertTrue(_is_fronted_accompaniment(["comes", "quickly", "the", "prize"]))
         self.assertFalse(_is_fronted_accompaniment(["close", "behind"]))
         self.assertFalse(_is_fronted_accompaniment(["comes"]))
-        self.assertFalse(_is_fronted_accompaniment(["comes", "victory"]))
-        self.assertFalse(_is_fronted_accompaniment(["outshines", "the", "prize"]))
+        self.assertTrue(_is_fronted_accompaniment(["comes", "victory"]))
+        self.assertTrue(_is_fronted_accompaniment(["outshines", "the", "prize"]))
+        self.assertFalse(_is_fronted_accompaniment(["comes", "home"]))
+        self.assertFalse(_is_fronted_accompaniment(["comes", "today"]))
         self.assertFalse(_is_fronted_accompaniment([]))
+
+    def test_fact_side_fronted_with_bare_noun_and_unknown_verb(self):
+        # Run 55: the Run 54 residual edges — a bare-noun object
+        # ("comes victory") and an unknown verb ("outshines the
+        # prize") in a fronted "with" phrase. The probe measured
+        # all headline cases shared before the change
+        # (/tmp/probe_run55_residual.py).
+        for leader in (
+            "And",
+            "But",
+            "So",
+            "Then",
+            "Also",
+            "Yet",
+            "However,",
+            "Still,",
+            "Now",
+            "Well,",
+            "Even",
+            "Just",
+            "Only",
+        ):
+            self.assertEqual(
+                _fact_side(
+                    f"{leader} with the latter comes victory.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "b",
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"{leader} with the former comes victory.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "a",
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"{leader} with the latter outshines the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "b",
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"{leader} with the former outshines the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "a",
+            )
+        # More bare nouns, and the indefinite article on the
+        # unknown-verb side:
+        for noun in ("defeat", "success", "glory", "fame", "rain", "hope"):
+            self.assertEqual(
+                _fact_side(
+                    f"And with the latter comes {noun}.", "Gemini 4", "Claude Opus"
+                ),
+                "b",
+            )
+        self.assertEqual(
+            _fact_side(
+                "And with the latter outshines a prize.", "Gemini 4", "Claude Opus"
+            ),
+            "b",
+        )
+        # Other unknown verbs read the same way — the shape, not
+        # the list, proves the verb slot:
+        self.assertEqual(
+            _fact_side(
+                "And with the latter trounces the prize.", "Gemini 4", "Claude Opus"
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the latter eclipses the prize.", "Gemini 4", "Claude Opus"
+            ),
+            "b",
+        )
+        # Ordinals, including the unknown verb with a listed
+        # inversion verb's marker behind it — "outshines" has no
+        # marker, so the ordinal form stays shared (residual edge,
+        # safe direction: the marker cannot name an unknown verb).
+        self.assertEqual(
+            _fact_side(
+                "And with the second comes victory.", "Gemini 4", "Claude Opus"
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the first comes victory.", "Gemini 4", "Claude Opus"
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the second outshines the prize.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        # Adverb mixes and the parenthetical contrast read through:
+        self.assertEqual(
+            _fact_side(
+                "And with the latter clearly comes victory.", "Gemini 4", "Claude Opus"
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the latter clearly outshines the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the latter, unlike the former, comes victory.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the latter, unlike the former, outshines the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        # A two-clause fact reads both its subjects, the Run 53 way:
+        self.assertEqual(
+            _fact_side(
+                "The former wins, and with the latter comes victory.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side_detail(
+                "The former wins, and with the latter comes victory.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            ("shared", "both"),
+        )
+        # An unattributed first clause does not stop the
+        # accompaniment:
+        self.assertEqual(
+            _fact_side(
+                "It is cheap, and with the latter comes victory.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "It is cheap, and with the latter outshines the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        # The bare noun is a real noun, not an adverbial: every
+        # denylist word after the verb still fails closed, so the
+        # Run 52 repair holds with a bare object too.
+        for word in (
+            "home",
+            "today",
+            "tomorrow",
+            "back",
+            "here",
+            "there",
+            "ahead",
+            "behind",
+            "well",
+            "soon",
+            "late",
+            "together",
+            "first",
+            "last",
+        ):
+            self.assertEqual(
+                _fact_side(
+                    f"And with the latter comes {word}.", "Gemini 4", "Claude Opus"
+                ),
+                "shared",
+            )
+        # Verb/noun homographs fail closed on the bare-noun path —
+        # "change", "help", "praise" and "support" are listed verbs,
+        # so they cannot be read as bare objects — but the article
+        # disambiguates them, so the article form still lands:
+        for word in ("change", "help", "praise", "support"):
+            self.assertEqual(
+                _fact_side(
+                    f"And with the latter comes {word}.", "Gemini 4", "Claude Opus"
+                ),
+                "shared",
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"And with the latter comes the {word}.", "Gemini 4", "Claude Opus"
+                ),
+                "b",
+            )
+        # The unknown-verb shape still fails closed on a noun in
+        # the verb slot with no article after it — the article check
+        # is what saves those — and on a dislocated subject:
+        self.assertEqual(
+            _fact_side(
+                "And with the latter CEO wins the prize.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the latter step wins the prize.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the latter family wins the prize.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the latter daily wins the prize.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the latter model wins the prize.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the latter, CEO of the firm, wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        # The trade-off, pinned: a noun in the verb slot followed
+        # by an article object is ungrammatical English, so the
+        # shape reads it as a verb — the Run 41 philosophy, one
+        # clause further out.
+        self.assertEqual(
+            _fact_side(
+                "And with the latter CEO the prize wins.", "Gemini 4", "Claude Opus"
+            ),
+            "b",
+        )
+
+    def test_fact_side_fronted_with_ordinal_follow_appear(self):
+        # Run 55: "follow" / "appear" join the fronted-construction
+        # marker, so an ordinal fact in that shape consults its
+        # ordinals — the kind gate already read them (probe:
+        # kind "verb", context False before the change).
+        for verb in ("follows", "appears", "followed", "appeared"):
+            self.assertEqual(
+                _fact_side(
+                    f"And with the second {verb} the prize.", "Gemini 4", "Claude Opus"
+                ),
+                "b",
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"And with the first {verb} the prize.", "Gemini 4", "Claude Opus"
+                ),
+                "a",
+            )
+        self.assertEqual(
+            _fact_side_detail(
+                "And with the second follows the prize.", "Gemini 4", "Claude Opus"
+            ),
+            ("b", "pronoun"),
+        )
+        # Adverbs between ordinal and verb read through the marker
+        # now — "-ly" adverbs and "very", up to two:
+        self.assertEqual(
+            _fact_side(
+                "And with the second clearly comes the prize.", "Gemini 4", "Claude Opus"
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the second quickly follows the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the second very clearly comes the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        # A non-"-ly" adverb is not in the marker's adverb slot,
+        # so it stays shared (safe direction):
+        self.assertEqual(
+            _fact_side(
+                "And with the second quite follows the prize.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        # The marker still does not leak onto plain "follow" /
+        # "appear" sentences, or onto a relative clause — the
+        # backward rule reads the ordinal as the object of "with":
+        self.assertEqual(
+            _fact_side("The first follows the setup.", "Gemini 4", "Claude Opus"),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The first appears in the report.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The first step follows the setup.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The first appears with the second prize.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The guide ships with the first appears in the index.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The update comes with the first clearly appears in the report.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The first clearly comes home.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+
+    def test_fact_side_fronted_with_punctuation_lead_in(self):
+        # Run 55: the same clause-ending punctuation that rescues
+        # a fronted dative rescues a fronted "with" phrase too —
+        # "In the end, with the latter comes the prize." The probe
+        # measured both shared before the change
+        # (/tmp/probe_run55_residual.py).
+        for lead_in in (
+            "In the end,",
+            "At the end of the day,",
+            "After the break,",
+            "In the end;",
+            "Finally,",
+            "Note:",
+            "In the end:",
+            "One thing is clear:",
+        ):
+            self.assertEqual(
+                _fact_side(
+                    f"{lead_in} with the latter comes the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "b",
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"{lead_in} with the former comes the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "a",
+            )
+        self.assertEqual(
+            _fact_side_detail(
+                "In the end, with the latter comes the prize.", "Gemini 4", "Claude Opus"
+            ),
+            ("b", "pronoun"),
+        )
+        # Ordinals land too — "come" is already in the narrow
+        # marker, so the ordinal dative behind a lead-in lands:
+        self.assertEqual(
+            _fact_side(
+                "Note: with the second comes the prize.", "Gemini 4", "Claude Opus"
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "Note: with the first comes the prize.", "Gemini 4", "Claude Opus"
+            ),
+            "a",
+        )
+        # A two-clause fact reads both its subjects, the Run 53 way:
+        self.assertEqual(
+            _fact_side(
+                "The former wins, with the latter comes the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side_detail(
+                "The former wins, with the latter comes the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            ("shared", "both"),
+        )
+        # The Run 52 repair still holds behind punctuation — the
+        # accompaniment check is load-bearing, and a closing comma
+        # after the pointer means the phrase was parenthetical:
+        self.assertEqual(
+            _fact_side(
+                "It is cheap, with the latter close behind.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "It is cheap: with the latter close behind.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former, with the latter, wins the prize.", "Gemini 4", "Claude Opus"
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The latter, with the former, wins the prize.", "Gemini 4", "Claude Opus"
+            ),
+            "b",
+        )
+        # Residual edges, pinned shared (safe direction): a comma
+        # right after the pointer closes the phrase, so a lead-in
+        # plus a parenthetical — in either order — fails closed.
+        self.assertEqual(
+            _fact_side(
+                "In the end, with the latter, comes the prize.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "Note: with the latter, unlike the former, comes the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "In the end, with the latter, unlike the former, comes the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
 
     def test_fact_side_fronted_dative_comma_lead_in(self):
         # Run 54, second half: Run 53 limitation (9) — a fronted
@@ -2560,6 +3080,52 @@ class TestCompareHandlers(unittest.TestCase):
         self.assertEqual(
             _fact_side(
                 "In the end to the latter belongs the prize.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        # Run 55: a colon joins the comma/semicolon as a clause
+        # boundary before "to" — "Note: to the latter belongs the
+        # prize." The probe measured all of these shared before the
+        # change (/tmp/probe_run55_residual.py).
+        for lead_in in (
+            "Note:",
+            "In the end:",
+            "One thing is clear:",
+            "The winner:",
+        ):
+            self.assertEqual(
+                _fact_side(
+                    f"{lead_in} to the latter belongs the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "b",
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"{lead_in} to the former belongs the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "a",
+            )
+        self.assertEqual(
+            _fact_side(
+                "Note: to the second belongs the prize.", "Gemini 4", "Claude Opus"
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "Note: to the first belongs the prize.", "Gemini 4", "Claude Opus"
+            ),
+            "a",
+        )
+        # A time is not a clause boundary — the colon must sit
+        # immediately before "to", with only whitespace between.
+        self.assertEqual(
+            _fact_side(
+                "At 10:30 to the latter belongs the prize.", "Gemini 4", "Claude Opus"
             ),
             "shared",
         )
@@ -3352,11 +3918,13 @@ class TestCompareHandlers(unittest.TestCase):
             kind("It is cheap, and with the latter close behind.", "latter"), "preceded"
         )
         self.assertEqual(kind("The former, with the latter, wins.", "latter"), "preceded")
-        # No article after the verb, no rescue — and an unknown verb
-        # is no verb at all for the follower check.
-        self.assertEqual(kind("And with the latter comes victory.", "latter"), "preceded")
+        # No article after the verb, no rescue — but a bare noun
+        # object and an unknown verb both rescue now (Run 55 —
+        # deliberate semantic change, see the Run 55 kind pins
+        # below).
+        self.assertEqual(kind("And with the latter comes victory.", "latter"), "verb")
         self.assertEqual(kind("And with the latter comes.", "latter"), "preceded")
-        self.assertEqual(kind("And with the latter outshines the prize.", "latter"), "preceded")
+        self.assertEqual(kind("And with the latter outshines the prize.", "latter"), "verb")
         # Run 54: a fronted dative behind a prepositional lead-in —
         # a comma or semicolon right before "to" ends the previous
         # clause, so the pointer reads its verb.
@@ -3366,6 +3934,59 @@ class TestCompareHandlers(unittest.TestCase):
             kind("At the end of the day, to the latter belongs the prize.", "latter"), "verb"
         )
         self.assertEqual(kind("In the end, to the second belongs the prize.", "second"), "verb")
+        # Run 55: a colon joins the comma/semicolon as a clause
+        # boundary before "to" — and the same punctuation rescues
+        # a fronted "with" phrase, as long as the pointer is
+        # followed by its verb and not by a closing comma.
+        self.assertEqual(kind("Note: to the latter belongs the prize.", "latter"), "verb")
+        self.assertEqual(kind("Note: to the second belongs the prize.", "second"), "verb")
+        self.assertEqual(kind("At 10:30 to the latter belongs the prize.", "latter"), "preceded")
+        self.assertEqual(kind("In the end, with the latter comes the prize.", "latter"), "verb")
+        self.assertEqual(kind("Note: with the latter comes the prize.", "latter"), "verb")
+        self.assertEqual(kind("Note: with the second comes the prize.", "second"), "verb")
+        # A closing comma after the pointer means the phrase was
+        # parenthetical — the verb belongs to the earlier subject:
+        self.assertEqual(kind("The former, with the latter, wins the prize.", "latter"), "preceded")
+        self.assertEqual(kind("In the end, with the latter, comes the prize.", "latter"), "preceded")
+        self.assertEqual(
+            kind("Note: with the latter, unlike the former, comes the prize.", "latter"),
+            "preceded",
+        )
+        # Run 55: a bare-noun object and an unknown verb in a
+        # fronted "with" phrase — all thirteen leaders, both
+        # directions, plus the ordinal follow/appear cases.
+        for leader in (
+            "And",
+            "But",
+            "So",
+            "Then",
+            "Also",
+            "Yet",
+            "However,",
+            "Still,",
+            "Now",
+            "Well,",
+            "Even",
+            "Just",
+            "Only",
+        ):
+            self.assertEqual(kind(f"{leader} with the latter comes victory.", "latter"), "verb")
+            self.assertEqual(kind(f"{leader} with the former comes victory.", "former"), "verb")
+            self.assertEqual(kind(f"{leader} with the latter outshines the prize.", "latter"), "verb")
+            self.assertEqual(kind(f"{leader} with the former outshines the prize.", "former"), "verb")
+        self.assertEqual(kind("And with the second follows the prize.", "second"), "verb")
+        self.assertEqual(kind("And with the second appears the prize.", "second"), "verb")
+        self.assertEqual(kind("And with the second clearly comes the prize.", "second"), "verb")
+        # The bare noun is a real noun: denylist words and
+        # verb/noun homographs still fail closed.
+        self.assertEqual(kind("And with the latter comes home.", "latter"), "preceded")
+        self.assertEqual(kind("And with the latter comes today.", "latter"), "preceded")
+        self.assertEqual(kind("And with the latter comes change.", "latter"), "preceded")
+        self.assertEqual(kind("And with the latter comes the change.", "latter"), "verb")
+        # A noun in the unknown-verb slot with no article after it
+        # still fails closed — the article check is the guard.
+        self.assertEqual(kind("And with the latter CEO wins the prize.", "latter"), "preceded")
+        self.assertEqual(kind("And with the latter step wins the prize.", "latter"), "preceded")
         # The punctuation must sit immediately before "to": a comma
         # elsewhere never rescues a genuine object.
         self.assertEqual(
@@ -4811,6 +5432,35 @@ class TestCompareHandlers(unittest.TestCase):
         self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (2, 2, 1))
         self.assertEqual(out["sideAFacts"][1]["fact"], "But with the former comes the prize.")
         self.assertEqual(out["sideBFacts"][1]["fact"], "And with the latter comes the prize.")
+        self.assertEqual(out["sharedFacts"][0]["fact"], "It does something.")
+        self.assertEqual(out["confidence"], 0.7)
+
+    def test_compare_items_fronted_with_residual_pointer_facts(self):
+        # Run 55, end to end: the residual edges — a bare-noun
+        # object ("comes victory") and an unknown verb ("outshines
+        # the prize") in a fronted "with" phrase — land on their
+        # sides through level 2, no embedder needed. Before Run 55
+        # both facts stayed shared (probe-measured).
+        facts = {
+            "facts": [
+                {"fact": "Gemini 4 is fast and cheap.", "source": "Gemini 4 speed"},
+                {"fact": "Claude Opus writes careful code.", "source": "Claude Opus coding"},
+                {"fact": "And with the latter comes victory.", "source": "AI news roundup"},
+                {"fact": "But with the former outshines the prize.", "source": "AI news roundup"},
+                {"fact": "It does something.", "source": "AI news roundup"},
+            ],
+            "factCount": 5,
+        }
+        out = self.registry.default_handler(
+            "compare_items",
+            _threaded_input(
+                "Compare Gemini 4 with Claude Opus — sort the gathered facts by side",
+                {"extract_facts": facts},
+            ),
+        )
+        self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (2, 2, 1))
+        self.assertEqual(out["sideAFacts"][1]["fact"], "But with the former outshines the prize.")
+        self.assertEqual(out["sideBFacts"][1]["fact"], "And with the latter comes victory.")
         self.assertEqual(out["sharedFacts"][0]["fact"], "It does something.")
         self.assertEqual(out["confidence"], 0.7)
 

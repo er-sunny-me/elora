@@ -355,6 +355,45 @@ _FRONTED_DATIVE_LEADERS = frozenset({
     "now", "well", "even", "just", "only",
 })
 
+# Words that can follow a fronted-accompaniment verb as a single bare
+# word but are NOT its object (Run 55): time/place adverbials ("comes
+# home", "comes today", "goes well" — "well" is a leader, covered by
+# the leader check below, not listed here), direction particles
+# ("comes back", "comes out"), prepositions ("comes under fire" —
+# "under" is the preposition, not the object), negation ("comes not")
+# and pronouns ("comes this"). A bare noun object ("comes victory")
+# is none of these, so the follower check reads it as the object —
+# but without this set "behind" would read as one too, and the Run 52
+# repair ("It is cheap, and with the latter close behind.") would
+# break: "close" is a listed verb and "behind" would be its bare
+# object. Words already excluded by the other gate sets (leaders,
+# ``_POINTER_ADVERBS``, ``_LY_NON_ADVERBS``, pointer words,
+# prepositions in ``_POINTER_PREPOSITIONS``) are not repeated here.
+_FRONTED_ACCOMPANIMENT_NON_NOUNS = frozenset({
+    # time adverbials
+    "today", "tomorrow", "yesterday", "tonight", "soon", "late",
+    "last", "next",
+    # place / direction adverbials and particles
+    "home", "here", "there", "back", "ahead", "along", "forward",
+    "away", "around", "out", "in", "on", "up", "down", "over",
+    "forth", "off", "together", "alongside",
+    # manner adjectives that complete the verb ("comes true",
+    # "comes clean", "comes short", "comes alive")
+    "true", "alive", "apart", "loose", "clean", "short", "fast",
+    "slow", "hard", "easy",
+    # prepositions (not in ``_POINTER_PREPOSITIONS``)
+    "by", "for", "of", "at", "as", "like", "under", "into", "onto",
+    "upon", "through", "across", "between", "among", "without",
+    "within", "before", "after", "during", "since", "until",
+    "toward", "towards", "via", "per", "behind", "beyond", "above",
+    "below", "beneath", "beside", "besides",
+    # negation
+    "not", "no", "never",
+    # pronouns / demonstratives
+    "it", "he", "she", "they", "we", "you", "i", "this", "that",
+    "these", "those", "who", "what", "which",
+})
+
 # Words that make up a comparative pointer phrase themselves — used to
 # skip a parenthetical contrast ("The latter, unlike the former, is
 # faster."): the pointer's real follower is the verb after the
@@ -553,8 +592,22 @@ _COMPARATIVE_MARKERS = (
     # comes the prize.") consults its ordinals; the kind gate still
     # does the attributing — a sequence fact ("The first step comes
     # with the setup.") stays shared because "step" is no pointer
-    # follower (pinned by test).
-    r"\bwith\s+the\s+(?:first|second)\s+(?:come|came|arrive|go|went)\w*\b",
+    # follower (pinned by test). Run 55: "follow" / "appear" join
+    # the construction — "follow" and "appear" are already listed
+    # verbs, so the kind gate read them all along (probe-measured:
+    # kind "verb", context False — the marker was the only missing
+    # piece), and the same narrow shape keeps them from leaking:
+    # "The first appears with the second prize." has no "with the
+    # first/second" + verb, so it stays shared (pinned by test).
+    # Run 55: up to two "-ly" adverbs (or "very") may sit between
+    # the ordinal and the verb ("And with the second clearly comes
+    # the prize.") — the kind gate already skipped them for pronouns,
+    # the marker was the only gap for ordinals. The verb alternation
+    # is still the guard: a noun in that slot ("The guide ships
+    # with the first appears in the index." — a relative clause, the
+    # backward rule reads the ordinal as the object) never reaches
+    # the marker's verb, so it stays shared (probe-measured).
+    r"\bwith\s+the\s+(?:first|second)\s+(?:(?:very|[a-z]+ly)\s+){0,2}(?:come|came|arrive|go|went|follow|appear)\w*\b",
     # Run 46: the substitution phrases are comparative vocabulary
     # too ("in place of" / "in lieu of" — the same family as
     # "instead" / "rather"): without them an ordinal fact whose only
@@ -675,30 +728,112 @@ def _skip_pointer_adverbs(words: "list[str]") -> "list[str]":
     return words[n:]
 
 
+def _is_fronted_accompaniment_verb(word: str) -> bool:
+    """True when ``word`` can sit in the verb slot of a fronted
+    accompaniment ("comes the prize", "outshines the prize" — Run 55):
+    either a listed verb, or an unknown word that is none of the
+    things the gate already knows — the Run 41 philosophy, one clause
+    further out. The shape [leader, "with", pointer, ?, article,
+    noun] is tight enough that the only realistic filler for "?" is
+    a verb: a noun in the slot ("CEO", "step") is never followed by
+    an article object in real English, and the article check in
+    ``_is_fronted_accompaniment`` is what actually saves those —
+    "And with the latter CEO wins the prize." still fails closed
+    because "wins" is no article (pinned by test). Determiners are
+    excluded outright, so a dislocated subject ("And with the latter,
+    the former wins the prize.") can never read as a verb."""
+    stems = _word_stems(word)
+    if stems & _POINTER_VERBS:
+        return True
+    if stems & _POINTER_NOUNS:
+        return False
+    if word in _POINTER_ADVERBS or _is_unknown_pointer_adverb(word):
+        return False
+    if word in _POINTER_PRECEDERS:
+        return False
+    if word in _POINTER_WORDS:
+        return False
+    if word in ("other", "others"):
+        return False
+    if word in _POINTER_PREPOSITIONS:
+        return False
+    if word in ("the", "a", "an"):
+        return False
+    if word in _LY_NON_ADVERBS:
+        return False
+    if word in _FRONTED_DATIVE_LEADERS:
+        return False
+    return True
+
+
+def _is_bare_accompaniment_noun(word: str) -> bool:
+    """True when ``word`` can be a bare-noun object of a fronted
+    accompaniment ("comes victory", "arrives success" — Run 55): an
+    ordinary content noun, and none of the things the gate already
+    knows or the denylist names. A verb ("comes running"), a
+    side-naming noun ("comes model"), an adverb ("comes home" —
+    "home" is in ``_FRONTED_ACCOMPANIMENT_NON_NOUNS``), a pointer
+    word ("comes first") or a preposition ("comes under ...") is
+    never a bare object, so those fail closed the way the article
+    check already did for them."""
+    stems = _word_stems(word)
+    if stems & _POINTER_VERBS:
+        return False
+    if stems & _POINTER_NOUNS:
+        return False
+    if word in _POINTER_ADVERBS or _is_unknown_pointer_adverb(word):
+        return False
+    if word in _POINTER_PRECEDERS:
+        return False
+    if word in _POINTER_WORDS:
+        return False
+    if word in ("other", "others"):
+        return False
+    if word in _POINTER_PREPOSITIONS:
+        return False
+    if word in ("the", "a", "an"):
+        return False
+    if word in _LY_NON_ADVERBS:
+        return False
+    if word in _FRONTED_DATIVE_LEADERS:
+        return False
+    if word in _FRONTED_ACCOMPANIMENT_NON_NOUNS:
+        return False
+    return True
+
+
 def _is_fronted_accompaniment(words_after: "list[str]") -> bool:
     """True when the words after a pointer (adverbs already skipped,
     a parenthetical contrast already skipped — Run 54) read as a
-    fronted accompaniment: a listed verb followed, after up to two
-    more adverbs, by an article and its object ("comes the prize",
-    "arrives the package", "comes a prize"). That shape is a whole
-    clause about the pointer ("With the latter comes the prize." —
-    the prize comes with the latter), so the pointer is its subject.
-    Anything else fails closed: a verb with no article object
-    ("close behind" — the Run 52 parenthetical, "wins." at the end
-    of a fact), a bare noun object ("comes victory" — no article),
-    or an unknown verb ("outshines the prize" — the Run 41 shape
-    rule needs "the other" as the object, so the fall-through would
-    not read it as a verb either). Only consulted by the backward
-    preposition rule, where the "with" phrase starts a new clause
-    (a leader word before "with") — never for a mid-clause object
-    ("contrasts with the latter wins the prize." keeps the latter
-    as the object, Run 52)."""
+    fronted accompaniment: a verb followed, after up to two more
+    adverbs, by an article and its object ("comes the prize",
+    "arrives the package", "comes a prize") or by a bare-noun object
+    ("comes victory", "arrives success" — Run 55). That shape is a
+    whole clause about the pointer ("With the latter comes the prize."
+    — the prize comes with the latter), so the pointer is its subject.
+    The verb may be one the list does not know ("outshines the prize"
+    — Run 55, the Run 41 shape argument: the word is none of the
+    things the gate knows, and the article object after it is what
+    proves the verb slot). Anything else fails closed: a verb with no
+    object at all ("close behind" — the Run 52 parenthetical, "wins."
+    at the end of a fact), a bare word that is no noun ("comes home",
+    "comes today", "comes back" — the denylist), or a noun in the verb
+    slot with no article after it ("CEO wins the prize" — the article
+    check saves it). Only consulted by the backward preposition rule,
+    where the "with" phrase starts a new clause (a leader word before
+    "with", or punctuation ending the previous clause — Run 55) —
+    never for a mid-clause object ("contrasts with the latter wins
+    the prize." keeps the latter as the object, Run 52)."""
     if not words_after:
         return False
-    if not (_word_stems(words_after[0]) & _POINTER_VERBS):
+    if not _is_fronted_accompaniment_verb(words_after[0]):
         return False
     rest = _skip_pointer_adverbs(words_after[1:])
-    return len(rest) >= 2 and rest[0] in ("the", "a", "an")
+    if not rest:
+        return False
+    if rest[0] in ("the", "a", "an"):
+        return len(rest) >= 2
+    return _is_bare_accompaniment_noun(rest[0])
 
 
 def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
@@ -1013,6 +1148,31 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
     subjects, the Run 53 way ("The former wins, and with the latter
     comes the prize." goes shared-"both").
 
+    Run 55: the fronted "with" residual edges (Run 54 limitation
+    (9)). (a) A bare-noun object ("And with the latter comes
+    victory.") now reads through ``_is_fronted_accompaniment`` — a
+    bare noun after the verb is the object, unless it is one of the
+    adverbials / particles / prepositions in
+    ``_FRONTED_ACCOMPANIMENT_NON_NOUNS`` ("comes home", "comes
+    today", "close behind" — the Run 52 repair still holds). (b) An
+    unknown verb ("And with the latter outshines the prize.") now
+    reads too — the Run 41 shape argument, one clause further out:
+    the word is none of the things the gate knows, and the article
+    object after it proves the verb slot. (c) "follow" / "appear"
+    join the fronted-construction marker, so an ordinal fact in that
+    shape ("And with the second follows the prize.") consults its
+    ordinals — the kind gate already read them, the marker was the
+    only missing piece. (d) A colon joins the comma/semicolon as a
+    clause boundary before "to" ("Note: to the latter belongs the
+    prize."), and the same punctuation boundary rescues a fronted
+    "with" phrase ("In the end, with the latter comes the prize.")
+    — but only when the pointer is followed by its verb, not by a
+    closing comma: "The former, with the latter, wins the prize."
+    keeps the verb with the former (the Run 52 repair, probe-caught
+    while writing this run). An unknown verb in a fronted phrase
+    needs the "verb" return as well as the backward-rule exception,
+    because the follower checks below only know listed verbs.
+
     A parenthetical contrast is skipped: in "The latter, unlike the
     former, is faster." the word after "the latter" is "unlike", but the
     pointer's real follower is the verb after the parenthetical closes
@@ -1136,6 +1296,42 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
     # punctuation immediately before it — "The former, in the end,
     # gave the prize to the latter." still reads the latter as the
     # object, because the comma there is not before "to".
+    # Run 55: the residual edges. (a) The bare-noun object and the
+    # unknown verb now read through ``_is_fronted_accompaniment``
+    # ("comes victory", "outshines the prize" — see the helper) —
+    # and the unknown verb needs the "verb" return after this rule
+    # as well, because the follower checks below only know listed
+    # verbs and the "the other" shapes. (b) A colon joins the
+    # comma/semicolon as a clause boundary before "to" ("Note: to
+    # the latter belongs the prize.") — a colon immediately before
+    # "to" can only end the clause before it, and the ``\s*`` means
+    # a time ("10:30 to the latter ...") never matches. (c) The same
+    # punctuation boundary rescues a fronted "with" phrase too
+    # ("In the end, with the latter comes the prize.") — but only
+    # when the pointer is followed by its verb, not by a closing
+    # comma: "The former, with the latter, wins the prize." has a
+    # comma before "with" too, and the verb there belongs to the
+    # former, not the latter (probe-caught regression, fixed with
+    # the close guard below — the Run 52 repair). The leader half
+    # needs no such guard: "And with the latter, unlike the former,
+    # comes the prize." has a comma after the pointer too, and the
+    # parenthetical skip above already read through it.
+    # Whether this pointer heads a fronted "with" phrase that starts
+    # a new clause (Run 54 leader half + Run 55 punctuation half):
+    # shared by the backward rule below and the "verb" return after
+    # it, so the two can never disagree about what the phrase is.
+    _with_fronted = (
+        len(words_before) >= 2
+        and words_before[-1] == "with"
+        and words_before[-2] != "the"
+        and (
+            words_before[-2] in _FRONTED_DATIVE_LEADERS
+            or (
+                re.search(r"[,;:]\s*with\s*$", text[: match.start()])
+                and not re.match(r"\s*[,;]", text[match.end():])
+            )
+        )
+    )
     if (
         len(words_before) >= 2
         and words_before[-1] in _POINTER_PREPOSITIONS
@@ -1144,17 +1340,26 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
             words_before[-1] == "to"
             and words_before[-2] in _FRONTED_DATIVE_LEADERS
         )
-        and not (
-            words_before[-1] == "with"
-            and words_before[-2] in _FRONTED_DATIVE_LEADERS
-            and _is_fronted_accompaniment(words_after)
-        )
+        and not (_with_fronted and _is_fronted_accompaniment(words_after))
         and not (
             words_before[-1] == "to"
-            and re.search(r"[,;]\s*to\s*$", text[: match.start()])
+            and re.search(r"[,;:]\s*to\s*$", text[: match.start()])
         )
     ):
         return "preceded"
+    # Run 55: a fronted "with" phrase whose follower is a whole
+    # clause about the pointer is the subject of that clause even
+    # when the verb is one the list does not know ("And with the
+    # latter outshines the prize."). The backward rule above already
+    # let it through; without this the kind would fall to "" — the
+    # follower checks below only know listed verbs and the
+    # "the other" shapes — and the fact would stay shared. The
+    # accompaniment check is the whole proof here: a parenthetical
+    # ("close behind") or a bare fragment ("comes.") never reaches
+    # this line, and a listed verb reaches the same "verb" through
+    # the check below, so this changes nothing for those.
+    if _with_fronted and _is_fronted_accompaniment(words_after):
+        return "verb"
     # The "in X of" phrases are parenthetical contrasts too (Run 46):
     # in "The former in place of the latter wins." the first pointer's
     # real follower is the verb after the phrase closes ("wins"), so
