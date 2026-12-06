@@ -188,12 +188,22 @@ def _side_tokens(side: str) -> List[str]:
 
 # Comparative pronouns that name a side without naming it: in a two-side
 # comparison "the former" is always the first-named side and "the latter"
-# the second. "the former"/"the latter" are anaphors by nature — they only
-# make sense pointing at a previously mentioned pair — so they count
-# ungated. "the first"/"the second" are ordinals as well as anaphors:
-# "The first step is to install it." is a step in a sequence, not side A,
-# so they only count when the fact is actually comparing the two sides
-# (see ``_has_comparative_context`` below). The "the" is part of every
+# the second. But a pointer only points at a side when it is USED as one
+# — the word around it decides (Run 39). "The first step is to install
+# it." is a step in a sequence, not side A; "The former CEO praised the
+# tool." is a job title, not side A. So a pointer counts only when it is
+# followed by a verb ("The former is faster.", "The latter writes careful
+# code." — the pointer is the subject) or by a noun that names the side
+# itself ("The first one wins.", "The second model is safer."), or when
+# it is the object of a comparison ("faster than the latter"). Anything
+# else after the pointer — a step, a stage, a role — means the pointer
+# is not pointing at a side, and the fact falls through to the source
+# level and then to the semantic pass. Unknown followers fail closed
+# (shared): a wrong attribution is worse than a shared bucket (Run 36).
+# "the first"/"the second" additionally need comparative context (see
+# ``_has_comparative_context`` below) — without a marker they are steps
+# in a list even when followed by a verb ("The first writes careful
+# code." has no marker, so it stays shared). The "the" is part of every
 # pattern on purpose: a bare "former" ("former CEO") is not a comparison
 # anaphor. A bare "it" has no referent in the frame and is NOT here — it
 # stays shared (pinned by test).
@@ -208,6 +218,102 @@ _COMPARE_ORDINALS = (
     (r"\bthe\s+first\b", "a"),
     (r"\bthe\s+second\b", "b"),
 )
+
+# Verbs that may follow a comparative pointer when the pointer really is
+# the subject ("The former is faster.", "The latter writes careful
+# code."). Base forms — ``_word_stems`` derives the inflected ones
+# ("writes" -> "write", "tries" -> "try", "outperformed" ->
+# "outperform"), and the irregular pasts are listed as-is because no
+# rule derives them ("won", "built"). A verb this list does not know
+# fails closed: the pointer does not fire and the fact falls through to
+# the source/semantic levels, which may still rescue it on content.
+_POINTER_VERBS = frozenset({
+    # auxiliaries / copulas
+    "is", "was", "are", "were", "be", "been", "being", "has", "have",
+    "had", "does", "do", "did", "will", "would", "can", "could", "shall",
+    "should", "may", "might", "must",
+    # linking / state verbs
+    "seem", "appear", "remain", "become", "look", "feel", "sound",
+    "prove", "stand", "fall", "grow", "last", "turn", "get", "go",
+    "come", "make", "take", "give", "see", "know", "think", "say",
+    # action verbs common in tool/agent comparisons
+    "write", "support", "handle", "cost", "run", "offer", "provide",
+    "use", "work", "beat", "win", "outperform", "prefer", "deliver",
+    "include", "show", "help", "let", "allow", "require", "need", "want",
+    "set", "put", "keep", "leave", "start", "end", "open", "close",
+    "load", "save", "send", "receive", "build", "create", "generate",
+    "produce", "store", "read", "speak", "answer", "respond",
+    "understand", "learn", "remember", "move", "change", "improve",
+    "reduce", "increase", "add", "remove", "fix", "break", "fail",
+    "succeed", "try", "choose", "pick", "select", "compare", "match",
+    "rely", "depend", "focus", "excel", "shine", "lag", "trail", "lead",
+    "dominate", "charge", "ship", "launch", "update", "integrate",
+    "connect", "process", "compute", "calculate", "search", "find",
+    "return", "output", "accept", "reject", "enable", "disable",
+    "switch", "follow", "precede", "replace", "review", "praise",
+    "criticize", "recommend", "suggest", "claim", "report", "note",
+    "mention", "describe", "explain", "cover", "test", "measure",
+    "benchmark", "score", "rank", "perform", "execute", "deploy",
+    "install", "configure", "manage", "organize", "automate",
+    "summarize", "translate", "code", "debug", "refactor", "compile",
+    "render", "stream", "play", "record", "edit", "publish", "share",
+    "sync", "backup", "restore", "encrypt", "authenticate", "authorize",
+    "log", "monitor", "alert", "notify", "schedule", "plan", "track",
+    "analyze", "predict", "classify", "detect", "recognize",
+    "transcribe", "synthesize", "input", "call", "ask", "tell", "hold",
+    "carry", "bring", "reach", "serve", "drive", "power", "release",
+    "announce", "introduce", "stop", "pause", "resume", "continue",
+    "finish", "complete", "begin", "arrive", "enter", "exit", "join",
+    "exist", "belong", "contain", "consist", "comprise", "involve",
+    "feature", "boast", "lack", "miss", "gain", "earn", "spend", "pay",
+    "sell", "buy",
+    # irregular pasts (no stemming rule derives these)
+    "won", "took", "made", "gave", "saw", "knew", "chose", "built",
+    "wrote", "spoke", "ran", "came", "went", "got", "left", "kept",
+    "brought", "began", "found", "held", "meant", "showed", "paid",
+    "spent", "sold", "told", "thought", "became", "grew", "fell",
+    "stood", "lost", "sent", "drove", "broke", "rose", "shook", "sang",
+    "sank", "sat", "shut", "stole", "stuck", "struck", "swept", "swam",
+    "swung", "taught", "tore", "threw", "understood", "woke", "wore",
+})
+
+# Nouns that may follow a comparative pointer when the noun names the
+# side itself: "The first one wins.", "The second model is safer."
+# Deliberately whole-thing nouns only — a part ("feature", "function")
+# or a role ("CEO", "founder", "team") after the pointer is the
+# adjective use ("the former CEO"), not a side. Plurals are covered by
+# ``_word_stems`` ("models" -> "model"). A noun follower is weaker
+# evidence than a verb one, so for "the former"/"the latter" it only
+# counts with comparative context (see ``_pointer_role``); ordinals
+# are context-gated anyway.
+_POINTER_NOUNS = frozenset({
+    "one", "model", "tool", "version", "system", "approach", "option",
+    "choice", "product", "service", "framework", "library", "app",
+    "release", "build", "edition", "variant", "implementation",
+    "solution", "platform", "engine", "agent", "assistant", "bot",
+    "program", "software", "api", "interface", "editor", "browser",
+    "plugin", "extension", "package", "algorithm", "network", "database",
+    "server", "client", "device", "phone", "laptop", "computer",
+    "machine", "provider", "chatbot", "ide",
+})
+
+# Words before a pointer that make it the object of a comparison:
+# "faster than the latter", "unlike the former", "compared with the
+# latter". Checked against the last two words before the match, so
+# "compared with" and "in contrast to" are caught too. An object
+# pointer never attributes a fact on its own — it only says the other
+# side is involved as well (see ``_fact_side_detail``): "It is cheap,
+# unlike the latter." is about "it", not about side B.
+_POINTER_PRECEDERS = frozenset({
+    "than", "versus", "vs", "unlike", "against", "beside", "compared",
+    "contrast", "opposed",
+})
+
+# Words that make up a comparative pointer phrase themselves — used to
+# skip a parenthetical contrast ("The latter, unlike the former, is
+# faster."): the pointer's real follower is the verb after the
+# parenthetical closes.
+_POINTER_WORDS = frozenset({"former", "latter", "first", "second"})
 
 # Words that show a fact is comparing the two sides rather than listing
 # steps: the canonical "than" construction, more/less and the comparative
@@ -285,6 +391,89 @@ def _has_comparative_context(text: str) -> bool:
     return any(re.search(pattern, text) for pattern in _COMPARATIVE_MARKERS)
 
 
+def _word_stems(word: str) -> set:
+    """Candidate base forms of a word: the word itself plus its
+    un-inflected forms ("writes" -> "write", "tries" -> "try",
+    "services" -> "service", "outperformed" -> "outperform",
+    "released" -> "release", "models" -> "model"). Several candidates
+    are kept because English spelling is ambiguous ("services" could
+    stem to "servy" or "service") — the caller checks membership in a
+    word set, so only a real base form ever matches."""
+    stems = {word}
+    if len(word) > 3 and word.endswith("ies"):
+        stems.add(word[:-3] + "y")
+        stems.add(word[:-1])
+    elif len(word) > 2 and word.endswith(("ches", "shes", "sses", "xes", "zes", "oes")):
+        stems.add(word[:-2])
+    elif len(word) > 1 and word.endswith("s") and not word.endswith("ss"):
+        stems.add(word[:-1])
+    if len(word) > 3 and word.endswith("ed"):
+        stems.add(word[:-2])
+        stems.add(word[:-1])
+        base = word[:-2]
+        if len(base) > 1 and base[-1] == base[-2]:
+            stems.add(base[:-1])
+    if len(word) > 4 and word.endswith("ing"):
+        stems.add(word[:-3])
+        stems.add(word[:-3] + "e")
+        base = word[:-3]
+        if len(base) > 1 and base[-1] == base[-2]:
+            stems.add(base[:-1])
+    return stems
+
+
+def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
+    """How a comparative pointer ("the former"/"the latter"/"the first"/
+    "the second") is used in a (lowercased) fact: "verb" (followed by a
+    verb — the pointer is the subject: "The former is faster."),
+    "noun" (followed by a noun naming the side itself: "The second
+    model is safer."), "preceded" (the object of a comparison, with no
+    follower of its own: "faster than the latter"), or "" (not a pointer
+    at a side at all: a step in a sequence — "The first step ...", a
+    role — "The former CEO ...").
+
+    A parenthetical contrast is skipped: in "The latter, unlike the
+    former, is faster." the word after "the latter" is "unlike", but the
+    pointer's real follower is the verb after the parenthetical closes
+    ("is"), so the kind is "verb" — without the skip the latter would
+    never fire and the fact would land on the wrong side (A)."""
+    words_after = re.findall(r"[a-z0-9]+", text[match.end():])
+    if (
+        len(words_after) >= 4
+        and words_after[0] in _POINTER_PRECEDERS
+        and words_after[1] == "the"
+        and words_after[2] in _POINTER_WORDS
+    ):
+        words_after = words_after[3:]
+    if words_after:
+        stems = _word_stems(words_after[0])
+        if stems & _POINTER_VERBS:
+            return "verb"
+        if stems & _POINTER_NOUNS:
+            return "noun"
+    words_before = re.findall(r"[a-z0-9]+", text[: match.start()])
+    if any(w in _POINTER_PRECEDERS for w in words_before[-2:]):
+        return "preceded"
+    return ""
+
+
+def _pointer_role(text: str, match: "re.Match[str]", context_ok: bool) -> str:
+    """What a pointer match contributes: "subject" (it names its side),
+    "object" (it names the other side as the thing compared against —
+    it can only ever make a fact shared, never attribute it alone), or
+    "" (not a pointer at a side). A noun follower is weaker evidence
+    than a verb one, so it needs comparative context to count —
+    "The former model was released." has none, so it stays shared;
+    ordinals are context-gated by their caller anyway, so ``context_ok``
+    is always True for them."""
+    kind = _pointer_use_kind(text, match)
+    if kind in ("verb", "preceded"):
+        return "subject" if kind == "verb" else "object"
+    if kind == "noun" and context_ok:
+        return "subject"
+    return ""
+
+
 def _fact_side_detail(fact: str, a: str, b: str, source: str = "") -> "tuple[str, str]":
     """Which side a fact belongs to, and *why*: ("a"/"b"/"shared", reason).
 
@@ -301,13 +490,19 @@ def _fact_side_detail(fact: str, a: str, b: str, source: str = "") -> "tuple[str
        side ("A") never matches the "a" inside "quantum").
     2. Comparative pronouns — "the former" names side A, "the latter"
        side B, and so do "the first"/"the second" — but only when the
-       fact carries a comparative marker ("than", "faster", "wins", ...):
-       without one, "The first step is to install it." is a step in a
-       sequence, not side A (Run 38). A gated-out ordinal falls through
-       to the source level, and then to "unattributed" so the semantic
-       pass may still rescue it. Only consulted when the fact names
-       neither side; both pronouns in one fact mean the fact is about
-       both sides, so it stays shared.
+       pointer is USED as one (Run 39): followed by a verb ("The former
+       is faster.") or a noun naming the side itself ("The second model
+       is safer."), or the object of a comparison ("faster than the
+       latter"). A step in a sequence ("The first step is to install
+       it.") or a role ("The former CEO praised the tool.") is not a
+       pointer at a side, and neither is a bare object pointer on its
+       own ("It is cheap, unlike the latter." is about "it"). "the
+       first"/"the second" additionally need a comparative marker
+       ("than", "faster", "wins", ... — Run 38). A gated-out pointer
+       falls through to the source level, and then to "unattributed" so
+       the semantic pass may still rescue it. Only consulted when the
+       fact names neither side; both pronouns in one fact mean the fact
+       is about both sides, so it stays shared.
     3. The fact's source — the title/URL it was extracted from (Run 35):
        a source that names one side only attributes the fact to that
        side, so "It is fast and cheap." from "Gemini 4 speed" lands on
@@ -340,12 +535,38 @@ def _fact_side_detail(fact: str, a: str, b: str, source: str = "") -> "tuple[str
     if named == "both":
         return "shared", "both"
 
-    pronoun_sides = {side for pattern, side in _COMPARE_PRONOUNS if re.search(pattern, text)}
-    if _has_comparative_context(text):
+    # A pointer only counts when it is used as one (Run 39): followed
+    # by a verb or a side-naming noun, or the object of a comparison.
+    # Subject pointers name their side; an object pointer only says the
+    # other side is involved too — it can make a fact shared, never
+    # attribute it alone ("It is cheap, unlike the latter." is about
+    # "it", not about side B).
+    subject_sides = set()
+    object_sides = set()
+    context = _has_comparative_context(text)
+    for pattern, side in _COMPARE_PRONOUNS:
+        m = re.search(pattern, text)
+        if not m:
+            continue
+        role = _pointer_role(text, m, context)
+        if role == "subject":
+            subject_sides.add(side)
+        elif role == "object":
+            object_sides.add(side)
+    if context:
         # Ordinals only count inside a comparison — "The first step is
         # to install it." has no marker, so "the first" there is a step
         # in a sequence and must not claim side A (Run 38).
-        pronoun_sides |= {side for pattern, side in _COMPARE_ORDINALS if re.search(pattern, text)}
+        for pattern, side in _COMPARE_ORDINALS:
+            m = re.search(pattern, text)
+            if not m:
+                continue
+            role = _pointer_role(text, m, True)
+            if role == "subject":
+                subject_sides.add(side)
+            elif role == "object":
+                object_sides.add(side)
+    pronoun_sides = subject_sides | (object_sides if subject_sides else set())
     if len(pronoun_sides) == 1:
         return pronoun_sides.pop(), "pronoun"
     if len(pronoun_sides) > 1:
@@ -463,6 +684,37 @@ def _mean_vector(vecs: List[List[float]]) -> Optional[List[float]]:
     return [x / norm for x in mean]
 
 
+# A side profile needs at least this many distinctive content words
+# (len >= 4, frame words excluded — the ``_profile_tokens`` cut) to
+# count as evidence (Run 39, measured): a one-word profile is noise,
+# not signal, on the API path — "The first step needs more time."
+# lands on side A (margin 0.052) and "It is inexpensive." on side B
+# (margin 0.131), both past the 0.04 bar. Bare-predicate facts are
+# filtered out separately by ``_has_subject`` before this count is
+# taken. With no profile the side scores 0.0 and its facts honestly
+# stay shared; on the API path the caller falls back to the local
+# vectors, which fail closed the same way.
+_MIN_PROFILE_TOKENS = 2
+
+
+def _has_subject(text: str) -> bool:
+    """True when a (scrubbed) fact text still has a subject: its first
+    word is not a verb. A scrubbed pronoun fact ("The first is faster."
+    -> "is faster.", "The latter writes careful code." -> "writes
+    careful code.") lost its subject to the scrub — it is a bare
+    predicate, frame rather than content, and cannot anchor a profile
+    on its own (Run 39, measured on the real API: single-pronoun-fact
+    profiles misattribute — leak facts land on side A with margins
+    0.041–0.050, and true wins like "It is inexpensive." fail to place
+    at all — while profiles anchored on a subject-carrying fact
+    behave). A bare predicate may still JOIN a profile anchored
+    elsewhere; it just cannot be the whole evidence."""
+    words = re.findall(r"[a-z0-9]+", (text or "").lower())
+    if not words:
+        return False
+    return not (_word_stems(words[0]) & _POINTER_VERBS)
+
+
 def _side_profile(
     fact_texts: List[str], embed_fn: Optional[Callable[[str], Optional[List[float]]]] = None
 ) -> Optional[List[float]]:
@@ -470,13 +722,23 @@ def _side_profile(
     when the side has no attributed facts yet (no evidence, so the
     semantic pass must not attribute anything to it) — or, on the API
     path, when any fact fails to embed, so the caller can fall back to
-    the local vectors instead of scoring one side 0.0. Frame words are
-    scrubbed first (see ``_scrub_frame_words``): the pointer "the
-    first" is not content, and leaving it in would let a gated-out
-    ordinal fact match the profile on that word alone."""
+    the local vectors instead of scoring one side 0.0. Also None when
+    the scrubbed facts carry fewer than ``_MIN_PROFILE_TOKENS``
+    distinctive words, or when no fact still has a subject after
+    scrubbing (every fact is a bare predicate left over from scrubbing
+    a pronoun — see ``_has_subject``): one word of evidence, or a
+    subject-less predicate, is not a profile (Run 39). A bare predicate
+    may still join a profile anchored elsewhere — it just cannot anchor
+    one. Frame words are scrubbed first (see ``_scrub_frame_words``):
+    the pointer "the first" is not content, and leaving it in would let
+    a gated-out ordinal fact match the profile on that word alone."""
     texts = [_scrub_frame_words(t) for t in fact_texts]
     texts = [t for t in texts if (t or "").strip()]
     if not texts:
+        return None
+    if not any(_has_subject(t) for t in texts):
+        return None
+    if len(_profile_tokens(texts)) < _MIN_PROFILE_TOKENS:
         return None
     if embed_fn is not None:
         vecs = []

@@ -30,6 +30,12 @@ Covered here, all offline (stub search/fetch, temp workspace):
   be in the fact, or "The first step is to install it." is a step in a
   sequence, not side A. The semantic profiles scrub the same frame words,
   so the gate cannot leak back through a profile built from a pronoun fact.
+  Run 39: the pointer itself is gated on syntax — it only counts when
+  followed by a verb or a side-naming noun, or as the object of a
+  comparison ("The first step needs more time." and "The former CEO
+  praised the tool." stay shared), and a profile needs at least two
+  content words to be evidence (a one-word profile misattributes on the
+  API path, measured against the real embeddings).
 - Unknown steps fail honestly, naming the step, with earlier results kept.
 - Write shape: a real file lands under the workspace notes folder, and
   the draft is flagged low-confidence (skeleton, escalates to LLM).
@@ -44,6 +50,7 @@ Covered here, all offline (stub search/fetch, temp workspace):
 """
 import json
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -58,14 +65,18 @@ from intelligence.step_handlers import (
     StepHandlerRegistry,
     _API_SEMANTIC_MARGIN,
     _API_SEMANTIC_MIN_SIM,
+    _MIN_PROFILE_TOKENS,
     _fact_side,
     _fact_side_detail,
+    _has_subject,
+    _pointer_use_kind,
     _prior_results,
     _profile_tokens,
     _scrub_frame_words,
     _semantic_side,
     _side_profile,
     _topic_of,
+    _word_stems,
 )
 from memory_store import MemoryVectorStore
 
@@ -529,10 +540,145 @@ class TestCompareHandlers(unittest.TestCase):
             ),
             "b",
         )
-        # "the former"/"the latter" stay ungated — they are anaphors by
-        # nature, and Run 35's behaviour for them is unchanged.
+        # Run 39: "the former"/"the latter" are gated on syntax now, not
+        # ungated — a verb after them is still a pointer ("The latter
+        # writes careful code." -> B, "The former is free." -> A), but
+        # a role noun is the adjective use, not a side.
         self.assertEqual(_fact_side("The latter writes careful code.", "Gemini 4", "Claude Opus"), "b")
         self.assertEqual(_fact_side("The former is free.", "Gemini 4", "Claude Opus"), "a")
+
+    def test_fact_side_pointer_needs_syntactic_use(self):
+        # Run 39: Run 38 limitation (9) — the gate was marker-based, not
+        # syntactic. "The first step needs more time." landed on A via
+        # the "more" marker, and "The former CEO praised the tool." on
+        # A because "the former" was ungated. Now a pointer only counts
+        # when it is USED as one: followed by a verb or a noun naming
+        # the side itself, or as the object of a comparison.
+        # The two headline cases from the limitation:
+        self.assertEqual(
+            _fact_side("The first step needs more time.", "Gemini 4", "Claude Opus"), "shared"
+        )
+        self.assertEqual(
+            _fact_side("The former CEO praised the tool.", "Gemini 4", "Claude Opus"), "shared"
+        )
+        # Both stay "unattributed" (not "both"), so the semantic pass
+        # may still rescue them on content — the gate locks nothing out.
+        self.assertEqual(
+            _fact_side_detail("The first step needs more time.", "Gemini 4", "Claude Opus"),
+            ("shared", "unattributed"),
+        )
+        self.assertEqual(
+            _fact_side_detail("The former CEO praised the tool.", "Gemini 4", "Claude Opus"),
+            ("shared", "unattributed"),
+        )
+        # More sequence/role nouns after the pointer: none of these is
+        # a side, whatever marker the sentence carries.
+        self.assertEqual(
+            _fact_side("The first stage is to open the app.", "Gemini 4", "Claude Opus"), "shared"
+        )
+        self.assertEqual(
+            _fact_side("The second phase takes more time.", "Gemini 4", "Claude Opus"), "shared"
+        )
+        self.assertEqual(
+            _fact_side("The former founder built the tool.", "Gemini 4", "Claude Opus"), "shared"
+        )
+        self.assertEqual(
+            _fact_side("The former team shipped the update.", "Gemini 4", "Claude Opus"), "shared"
+        )
+        # A noun that names the side itself still counts — with a
+        # comparative marker, for both pronoun kinds.
+        self.assertEqual(_fact_side("The former model is faster.", "Gemini 4", "Claude Opus"), "a")
+        self.assertEqual(_fact_side("The latter model costs less.", "Gemini 4", "Claude Opus"), "b")
+        self.assertEqual(_fact_side("The first option is cheaper.", "Gemini 4", "Claude Opus"), "a")
+        self.assertEqual(_fact_side("The second tool wins on speed.", "Gemini 4", "Claude Opus"), "b")
+        # ...but a side-noun without a comparative marker is the
+        # adjective use ("the former model" = the previous model), so
+        # for "the former"/"the latter" it needs the marker too.
+        self.assertEqual(
+            _fact_side("The former model was released.", "Gemini 4", "Claude Opus"), "shared"
+        )
+        # Real comparatives are untouched: a verb follower plus a marker
+        # still attributes, including the periphrastic ("more accurate")
+        # and elliptical ("costs more") forms.
+        self.assertEqual(_fact_side("The first is more accurate.", "Gemini 4", "Claude Opus"), "a")
+        self.assertEqual(_fact_side("The second costs more.", "Gemini 4", "Claude Opus"), "b")
+        # An object pointer alone never attributes: "It is cheap,
+        # unlike the latter." is about "it", not about side B.
+        self.assertEqual(
+            _fact_side("It is cheap, unlike the latter.", "Gemini 4", "Claude Opus"), "shared"
+        )
+        self.assertEqual(
+            _fact_side_detail("It is cheap, unlike the latter.", "Gemini 4", "Claude Opus"),
+            ("shared", "unattributed"),
+        )
+        # Both pointers in one fact still means about both — whichever
+        # way round, and whether the second one is the object of "than".
+        self.assertEqual(
+            _fact_side("The latter is cheaper than the former.", "Gemini 4", "Claude Opus"),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side_detail("The latter is cheaper than the former.", "Gemini 4", "Claude Opus"),
+            ("shared", "both"),
+        )
+        # A parenthetical contrast does not flip the side: "The latter,
+        # unlike the former, is faster." is about the latter being
+        # faster — the old code would have landed it on A (only the
+        # former fired); now both fire and it honestly stays shared.
+        self.assertEqual(
+            _fact_side("The latter, unlike the former, is faster.", "Gemini 4", "Claude Opus"),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side("The former, unlike the latter, is faster.", "Gemini 4", "Claude Opus"),
+            "shared",
+        )
+
+    def test_pointer_use_kind_units(self):
+        # The kind is what level 2 decides on: "verb" (the pointer is
+        # the subject), "noun" (a side-naming noun follows), "preceded"
+        # (the object of a comparison), "" (not a pointer at a side).
+        def kind(fact, word):
+            m = re.search(r"\bthe\s+" + word + r"\b", fact.lower())
+            self.assertIsNotNone(m, fact)
+            return _pointer_use_kind(fact.lower(), m)
+
+        self.assertEqual(kind("The former is faster.", "former"), "verb")
+        self.assertEqual(kind("The latter writes careful code.", "latter"), "verb")
+        self.assertEqual(kind("The second costs less.", "second"), "verb")
+        self.assertEqual(kind("The latter outperformed the first.", "latter"), "verb")
+        self.assertEqual(kind("The former won the benchmark.", "former"), "verb")
+        self.assertEqual(kind("The second model is safer.", "second"), "noun")
+        self.assertEqual(kind("The latter models are faster.", "latter"), "noun")
+        self.assertEqual(kind("The first one wins on speed.", "first"), "noun")
+        self.assertEqual(kind("The first is faster than the second.", "second"), "preceded")
+        self.assertEqual(kind("The former is faster than the latter.", "latter"), "preceded")
+        self.assertEqual(kind("It is cheap, unlike the latter.", "latter"), "preceded")
+        self.assertEqual(kind("It is faster compared with the latter.", "latter"), "preceded")
+        self.assertEqual(kind("The first step is to install it.", "first"), "")
+        self.assertEqual(kind("The first step needs more time.", "first"), "")
+        self.assertEqual(kind("The former CEO praised the tool.", "former"), "")
+        self.assertEqual(kind("The former founder built the tool.", "former"), "")
+        self.assertEqual(kind("The first time I tried it.", "first"), "")
+        # Parenthetical contrast: the real follower is the verb after it.
+        self.assertEqual(kind("The latter, unlike the former, is faster.", "latter"), "verb")
+        self.assertEqual(kind("The former, unlike the latter, is faster.", "former"), "verb")
+        # No follower at all (pointer ends the fact) is not a pointer.
+        self.assertEqual(kind("Compare the former.", "former"), "")
+
+    def test_word_stems_units(self):
+        self.assertIn("write", _word_stems("writes"))
+        self.assertIn("try", _word_stems("tries"))
+        self.assertIn("service", _word_stems("services"))
+        self.assertIn("model", _word_stems("models"))
+        self.assertIn("watch", _word_stems("watches"))
+        self.assertIn("go", _word_stems("goes"))
+        self.assertIn("outperform", _word_stems("outperformed"))
+        self.assertIn("release", _word_stems("released"))
+        self.assertIn("stop", _word_stems("stopped"))
+        self.assertIn("win", _word_stems("winning"))
+        self.assertIn("step", _word_stems("steps"))
+        self.assertEqual(_word_stems("ceo"), {"ceo"})
 
     def test_fact_side_source_attribution(self):
         # A fact that names nothing is attributed to the side its source
@@ -626,6 +772,50 @@ class TestCompareHandlers(unittest.TestCase):
         self.assertEqual(out["sharedFacts"][0]["fact"], "The first step is to install it.")
         self.assertEqual(out["sharedFacts"][1]["fact"], "Both support long context.")
         self.assertEqual(out["confidence"], 0.7)
+
+    def test_compare_items_pointer_facts_stay_shared(self):
+        # Run 39, end to end: the two limitation-(9) facts stay shared
+        # through the whole sort — level 2 does not fire on them, and
+        # the semantic pass must not rescue them on either path (local
+        # vectors: near-zero sims; API: symmetric thin profiles score
+        # them equally, zero margin — measured on the real embeddings).
+        facts = {
+            "facts": [
+                {"fact": "Gemini 4 is fast and cheap.", "source": "Gemini 4 speed"},
+                {"fact": "Claude Opus writes careful code.", "source": "Claude Opus coding"},
+                {"fact": "The first is faster.", "source": "AI news roundup"},
+                {"fact": "The second costs less.", "source": "AI news roundup"},
+                {"fact": "The first step is to install it.", "source": "AI news roundup"},
+                {"fact": "The first step needs more time.", "source": "AI news roundup"},
+                {"fact": "The former CEO praised the tool.", "source": "AI news roundup"},
+                {"fact": "Both support long context.", "source": "Both compared"},
+            ],
+            "factCount": 8,
+        }
+        for registry in (
+            self.registry,
+            _make_registry(
+                self.tmp.name, search_fn=_canned_search(_CANNED_COMPARE), embed_fn=_fake_embed
+            ),
+        ):
+            out = registry.default_handler(
+                "compare_items",
+                _threaded_input(
+                    "Compare Gemini 4 with Claude Opus — sort the gathered facts by side",
+                    {"extract_facts": facts},
+                ),
+            )
+            self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (2, 2, 4))
+            self.assertEqual(
+                [f["fact"] for f in out["sharedFacts"]],
+                [
+                    "The first step is to install it.",
+                    "The first step needs more time.",
+                    "The former CEO praised the tool.",
+                    "Both support long context.",
+                ],
+            )
+            self.assertEqual(out["confidence"], 0.7)
 
     def test_compare_goal_pronoun_facts_end_to_end(self):
         pronoun_registry = _make_registry(
@@ -757,9 +947,21 @@ class TestCompareHandlers(unittest.TestCase):
         self.assertIn("faster", _profile_tokens(["The first is faster."]))
         self.assertNotIn("second", _profile_tokens(["The second costs less."]))
         self.assertNotIn("former", _profile_tokens(["The former is fast."]))
-        # A profile built from a pronoun fact still exists — its content
-        # ("is faster.") is real evidence; a frame-only fact is not.
-        self.assertIsNotNone(_side_profile(["The first is faster."]))
+        # Run 39: a profile built from a single pronoun fact does NOT
+        # exist any more — its content ("is faster.") is one word, and
+        # on the API path a one-word profile misattributes (measured:
+        # "The first step needs more time." lands on A, margin 0.052,
+        # and "It is inexpensive." on B, margin 0.131). Two content
+        # words are the minimum — and a pronoun fact is a bare predicate
+        # after scrubbing ("is faster and cheaper." has two words but
+        # no subject), so it cannot anchor a profile at all. A pronoun
+        # fact may still JOIN a profile anchored on a subject-carrying
+        # fact; a frame-only fact is not.
+        self.assertIsNone(_side_profile(["The first is faster."]))
+        self.assertIsNone(_side_profile(["The first is faster and cheaper."]))
+        self.assertIsNotNone(
+            _side_profile(["Gemini 4 is fast and cheap.", "The first is faster."])
+        )
         self.assertIsNone(_side_profile(["The first."]))
         self.assertIsNone(_side_profile(["The latter."]))
 
@@ -787,6 +989,66 @@ class TestCompareHandlers(unittest.TestCase):
             _semantic_side("The first writes careful code.", prof_a2, prof_b2, tok_a2, tok_b2),
             "b",
         )
+
+    def test_semantic_side_thin_profile_is_no_evidence(self):
+        # Run 39, measured against the real API: a side whose only
+        # attributed fact is a pronoun fact has a one-word profile
+        # ("The first is faster." -> "is faster." -> {"faster"}), and
+        # dense vectors with a one-word profile are noise, not signal —
+        # "The first step needs more time." lands on side A (margin
+        # 0.052) and "It is inexpensive." on side B (margin 0.131),
+        # both past the 0.04 bar. Worse, a two-word pronoun profile is
+        # no better: "is faster and cheaper." vs "costs less." still
+        # lands the CEO fact on A (margin 0.041) and fails to place
+        # "It is inexpensive." at all (margin 0.008). So a profile
+        # needs a subject-carrying fact (``_has_subject``) AND at least
+        # _MIN_PROFILE_TOKENS distinctive words — either rule alone
+        # leaves a leak. With no profile the side scores 0.0 and its
+        # facts honestly stay shared (on the API path the caller falls
+        # back to local, which fails closed the same way).
+        self.assertEqual(_MIN_PROFILE_TOKENS, 2)
+        # Bare predicates (scrubbed pronoun facts) have no subject.
+        self.assertFalse(_has_subject("is faster."))
+        self.assertFalse(_has_subject("writes careful code."))
+        self.assertFalse(_has_subject("costs less."))
+        self.assertFalse(_has_subject("is faster and cheaper."))
+        self.assertFalse(_has_subject(""))
+        # Subject-carrying facts keep theirs, pronoun or not.
+        self.assertTrue(_has_subject("Gemini 4 is fast and cheap."))
+        self.assertTrue(_has_subject("It is fast and cheap."))
+        self.assertTrue(_has_subject("The tool is fast."))
+        self.assertIsNone(_side_profile(["The first is faster."]))
+        self.assertIsNone(_side_profile(["The first is faster."], _fake_embed))
+        self.assertIsNone(_side_profile(["The second costs less."]))
+        self.assertIsNone(_side_profile(["The first is faster and cheaper."]))
+        self.assertIsNotNone(_side_profile(["Gemini 4 is fast and cheap."]))
+        self.assertIsNotNone(_side_profile(["Gemini 4 is fast and cheap."], _fake_embed))
+        self.assertIsNotNone(
+            _side_profile(["Gemini 4 is fast and cheap.", "The first is faster."])
+        )
+        # With thin profiles on both sides there is no evidence to
+        # match against: the leak facts stay shared instead of landing
+        # on A, local path and API path alike.
+        prof_a = _side_profile(["The first is faster."])
+        prof_b = _side_profile(["The second costs less."])
+        tok_a = _profile_tokens(["The first is faster."])
+        tok_b = _profile_tokens(["The second costs less."])
+        for kwargs in (
+            {},
+            dict(
+                embed_fn=_fake_embed,
+                min_sim=_API_SEMANTIC_MIN_SIM,
+                margin=_API_SEMANTIC_MARGIN,
+            ),
+        ):
+            self.assertEqual(
+                _semantic_side("The first step needs more time.", prof_a, prof_b, tok_a, tok_b, **kwargs),
+                "shared",
+            )
+            self.assertEqual(
+                _semantic_side("The former CEO praised the tool.", prof_a, prof_b, tok_a, tok_b, **kwargs),
+                "shared",
+            )
 
     def test_compare_items_sorts_semantic_facts(self):
         facts = {
