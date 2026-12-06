@@ -623,6 +623,20 @@ export function useAgentSocket() {
               void refreshGoalPlans();
               void refreshIntelligence();
               break;
+            case "goal_plan_progress": {
+              // Run 31: a running plan's step flipped — patch that plan's
+              // progress in place instead of re-listing. A plan the list
+              // has not loaded yet is ignored; the next refresh picks it
+              // up with its progress attached.
+              const planId = msg.planId as string;
+              const progress = msg.progress as import("../types").GoalPlanProgress;
+              if (typeof planId === "string" && progress && typeof progress === "object") {
+                setGoalPlans((prev) =>
+                  prev.map((p) => (p.id === planId ? { ...p, progress } : p))
+                );
+              }
+              break;
+            }
             case "vault_changed":
               void refreshVault();
               break;

@@ -108,6 +108,20 @@ const PLAN_RESULT_LABEL: Record<string, string> = {
   download: "Download",
 };
 
+// Run 31: live step-progress marks for a running plan. The mark is text,
+// not an icon component — the panel renders the step name next to it.
+// Colours match the report viewer's error/amber usage; running uses the
+// cyan accent the panel already uses for actions.
+const PLAN_PROGRESS_MARK: Record<string, { mark: string; color: string }> = {
+  pending: { mark: "○", color: "var(--text-muted)" },
+  running: { mark: "●", color: "#22d3ee" },
+  ok: { mark: "✓", color: "#4ade80" },
+  substituted: { mark: "⇄", color: "#4ade80" },
+  skipped: { mark: "↷", color: "#fbbf24" },
+  failed: { mark: "✗", color: "#f87171" },
+  not_run: { mark: "–", color: "var(--text-muted)" },
+};
+
 type SubView = "graph" | "temporal" | "goals" | "model" | "recs" | "quality";
 
 export function IntelligencePanel({
@@ -642,14 +656,16 @@ export function IntelligencePanel({
           </div>
 
           {/* Goal Plans (Run 26 start, Run 27 approval gate, Run 28 panel,
-              Run 29 result summary, Run 30 full-report viewer) — multi-step
-              plans. An organise plan stops at awaiting_approval with its
-              file moves listed here; Approve applies them through the
-              registry (never overwrites), Decline moves nothing. Finished
-              research/write/download plans show their result summary
-              instead of just a status, and "View full report" opens the
-              whole planner report (steps, replans, confidences, full step
-              results) for any finished plan. */}
+              Run 29 result summary, Run 30 full-report viewer, Run 31 live
+              step progress) — multi-step plans. An organise plan stops at
+              awaiting_approval with its file moves listed here; Approve
+              applies them through the registry (never overwrites), Decline
+              moves nothing. Finished research/write/download plans show
+              their result summary instead of just a status, and "View full
+              report" opens the whole planner report (steps, replans,
+              confidences, full step results) for any finished plan. A
+              running plan shows each step live as it flips
+              pending → running → ok/failed. */}
           <div style={{ marginTop: 18, paddingTop: 14, borderTop: "1px solid var(--border-subtle)" }}>
             <div className="panel-header" style={{ marginBottom: 10 }}>
               <div className="panel-title">
@@ -699,6 +715,9 @@ export function IntelligencePanel({
                   const applied = plan.appliedMoves || [];
                   const skipped = plan.skippedMoves || [];
                   const deciding = decidingPlanId === plan.id;
+                  // Run 31: live step progress, guarded — a malformed
+                  // progress payload must never crash the panel render.
+                  const progressSteps = plan.progress?.steps || [];
                   // Run 30: the full report for this plan, when open.
                   // `undefined` = not fetched yet (button only shows for
                   // finished plans, so a fetch happens on first open);
@@ -719,6 +738,73 @@ export function IntelligencePanel({
                         </div>
                         {plan.error && (
                           <div style={{ fontSize: 12, color: "#f87171", marginTop: 4 }}>{plan.error}</div>
+                        )}
+                        {/* Run 31: live step progress for a running plan —
+                            each step flips pending → running → ok/failed as
+                            the planner reports it (WS `goal_plan_progress`,
+                            no polling). Before the first event the planner
+                            is still decomposing, so the panel says so. A
+                            finished plan hides this — the full report below
+                            carries the same steps with their results. */}
+                        {plan.status === "running" && (
+                          <div style={{ marginTop: 8 }}>
+                            {!plan.progress || plan.progress.total === 0 ? (
+                              <div style={{ fontSize: 12, color: "var(--text-muted)" }}>Starting plan…</div>
+                            ) : (
+                              <>
+                                <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                                  Step{" "}
+                                  {progressSteps.filter((s) => s.status !== "pending" && s.status !== "running")
+                                    .length + (plan.progress.currentStep ? 1 : 0)}{" "}
+                                  of {plan.progress.total}
+                                  {plan.progress.currentStep ? ` — running: ${plan.progress.currentStep}` : ""}
+                                </div>
+                                <div
+                                  style={{
+                                    height: 4,
+                                    borderRadius: 2,
+                                    background: "var(--border-subtle)",
+                                    marginTop: 5,
+                                    overflow: "hidden",
+                                  }}
+                                >
+                                  <div
+                                    style={{
+                                      height: "100%",
+                                      width: `${Math.round(
+                                        (progressSteps.filter(
+                                          (s) => s.status === "ok" || s.status === "substituted" || s.status === "skipped" || s.status === "failed" || s.status === "not_run"
+                                        ).length /
+                                          Math.max(plan.progress.total, 1)) *
+                                          100
+                                      )}%`,
+                                      background: "#22d3ee",
+                                      transition: "width 0.3s",
+                                    }}
+                                  />
+                                </div>
+                                {progressSteps.map((step) => {
+                                  const mark = PLAN_PROGRESS_MARK[step.status] || PLAN_PROGRESS_MARK.pending;
+                                  return (
+                                    <div
+                                      key={step.name}
+                                      style={{ display: "flex", gap: 6, alignItems: "center", marginTop: 4, fontSize: 12 }}
+                                    >
+                                      <span style={{ color: mark.color, fontFamily: "var(--font-mono)" }}>{mark.mark}</span>
+                                      <span style={{ fontFamily: "var(--font-mono)", color: "var(--text-secondary)" }}>
+                                        {step.name}
+                                      </span>
+                                      <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                        {step.confidence != null && `conf ${formatConfidence(step.confidence)}`}
+                                        {step.attempts != null && step.attempts > 1 && ` · ${step.attempts} attempts`}
+                                        {step.usedAlternative && ` · via ${step.usedAlternative}`}
+                                      </span>
+                                    </div>
+                                  );
+                                })}
+                              </>
+                            )}
+                          </div>
                         )}
                         {/* Run 29: what a finished non-organise plan produced —
                             research/summarise text, or the file/download it

@@ -24,6 +24,12 @@ Covered here, all offline (temp workspace, stub search):
 - Run 29: `resultSummary` — finished research/summarise/write/download
   plans carry a compact result summary (text + detail) in the record
   and the list; organise and failed plans carry none.
+- Run 30: `get_goal_plan` — the full-report viewer's source: the
+  single-plan GET carries the whole planner report, while the list
+  strips it.
+- Run 31: live step progress — the record carries a compact `progress`
+  (total / current step / per-step status) that the list keeps, and
+  every step transition is broadcast as `goal_plan_progress`.
 """
 import json
 import os
@@ -605,6 +611,106 @@ class TestGetGoalPlanFullReport(_GoalPlanBackendHarness):
         res = self.backend.get_goal_plan("gp_nope")
         self.assertFalse(res["ok"])
         self.assertIn("unknown goal plan id", res["error"])
+
+
+class TestGoalPlanLiveProgress(_GoalPlanBackendHarness):
+    """Run 31: a running plan's live step progress — the record carries a
+    compact ``progress`` (total / current step / per-step status) that the
+    list endpoint keeps (it strips only the full report), and every step
+    transition is also broadcast as ``goal_plan_progress`` so the panel
+    updates without polling."""
+
+    def _run_plan(self, goal):
+        started = self.backend.start_goal_plan(goal)
+        self.assertTrue(started["ok"], started)
+        return started["planId"], self._wait_for(started["planId"])
+
+    def test_research_plan_progress_final_state_in_record_and_list(self):
+        plan_id, record = self._run_plan("research quantum computing")
+        self.assertEqual(record["status"], "completed")
+        progress = record.get("progress")
+        self.assertIsInstance(progress, dict)
+        self.assertEqual(progress["total"], 3)
+        self.assertIsNone(progress["currentStep"])
+        self.assertEqual(
+            [s["name"] for s in progress["steps"]],
+            ["gather_sources", "extract_facts", "write_summary"],
+        )
+        for step in progress["steps"]:
+            self.assertEqual(step["status"], "ok")
+            self.assertEqual(step["attempts"], 1)
+            self.assertIsInstance(step["confidence"], float)
+        # The list carries the same progress — and still no full report.
+        listed = self.backend.list_goal_plans()["plans"]
+        self.assertEqual(len(listed), 1)
+        self.assertNotIn("report", listed[0])
+        self.assertEqual(listed[0].get("progress"), progress)
+        # And the step transitions were broadcast live.
+        progress_msgs = [b for b in self.broadcasts if b.get("type") == "goal_plan_progress"]
+        self.assertTrue(progress_msgs, "no goal_plan_progress broadcast")
+        self.assertTrue(all(b.get("planId") == plan_id for b in progress_msgs))
+        self.assertEqual(progress_msgs[-1]["progress"], progress)
+        self.assertTrue(any(b["type"] == "goal_plan_finished" for b in self.broadcasts))
+
+    def test_progress_visible_mid_run(self):
+        # Slow the first step down so the plan is observably mid-flight.
+        orig_search = self.engine.step_handlers.search_fn
+
+        def slow_search(topic):
+            time.sleep(0.8)
+            return orig_search(topic)
+
+        self.engine.step_handlers.search_fn = slow_search
+        started = self.backend.start_goal_plan("research quantum computing")
+        self.assertTrue(started["ok"], started)
+        plan_id = started["planId"]
+        # Poll until the first step shows running (or the plan finishes,
+        # which would mean the window was missed — fail, don't pass).
+        deadline = time.time() + 3.0
+        seen_running = None
+        while time.time() < deadline:
+            record = self.backend.get_goal_plan(plan_id)
+            progress = record.get("progress") or {}
+            if progress.get("currentStep") == "gather_sources":
+                seen_running = progress
+                break
+            if record.get("status") != "running":
+                break
+            time.sleep(0.02)
+        self.assertIsNotNone(seen_running, "never observed gather_sources running")
+        self.assertEqual(seen_running["total"], 3)
+        self.assertEqual(seen_running["steps"][0]["status"], "running")
+        self.assertEqual(seen_running["steps"][1]["status"], "pending")
+        self.assertEqual(seen_running["steps"][2]["status"], "pending")
+        self.assertTrue(
+            any(b.get("type") == "goal_plan_progress" for b in self.broadcasts),
+            "no live progress broadcast mid-run",
+        )
+        record = self._wait_for(plan_id)
+        self.assertEqual(record["status"], "completed")
+        self.assertTrue(all(s["status"] == "ok" for s in record["progress"]["steps"]))
+
+    def test_first_step_failure_marks_rest_not_run(self):
+        def failing_search(topic):
+            raise RuntimeError("search is down")
+
+        self.engine.step_handlers.search_fn = failing_search
+        plan_id, record = self._run_plan("research quantum computing")
+        self.assertEqual(record["status"], "failed")
+        progress = record.get("progress")
+        self.assertEqual(progress["total"], 3)
+        self.assertEqual(progress["steps"][0]["status"], "failed")
+        # Default retries=1 -> two attempts on the failing step.
+        self.assertEqual(progress["steps"][0]["attempts"], 2)
+        self.assertEqual(progress["steps"][1]["status"], "not_run")
+        self.assertEqual(progress["steps"][2]["status"], "not_run")
+        self.assertIsNone(progress["currentStep"])
+
+    def test_undecomposable_goal_has_no_progress(self):
+        plan_id, record = self._run_plan("flibberty gibbet zzz")
+        self.assertEqual(record["status"], "failed")
+        self.assertIsNone(record.get("progress"))
+        self.assertFalse(any(b.get("type") == "goal_plan_progress" for b in self.broadcasts))
 
 
 if __name__ == "__main__":

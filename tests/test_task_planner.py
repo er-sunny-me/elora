@@ -358,5 +358,197 @@ class TestPlannerEngineWiring(unittest.TestCase):
             self.assertEqual(report["planner"]["completed"], 1)
 
 
+class TestPlannerProgress(unittest.TestCase):
+    """Run 31: live step-progress events — the dashboard's side channel.
+
+    The report is unchanged; the callback only observes. Events are
+    JSON-safe dicts: ``plan_started`` once, then ``step_started`` /
+    ``step_finished`` per step (an alternative attempt gets its own
+    ``step_started`` with an ``alternative`` key), and ``step_finished``
+    with status ``"not_run"`` for steps an abort never reached. A
+    callback that raises must never break the plan.
+    """
+
+    def setUp(self):
+        self.planner = TaskPlanner(IntelligenceModelOrchestrator())
+        self.planner.sleep_fn = lambda s: None
+        self.events = []
+        self.cb = self.events.append
+
+    def _kinds(self):
+        return [(e["event"], e.get("step"), e.get("status")) for e in self.events]
+
+    def test_happy_path_emits_ordered_events(self):
+        out = self.planner.run_plan(
+            "progress check",
+            [
+                _step("first", _local("a", confidence=0.9)),
+                _step("second", _local("b", confidence=0.7)),
+            ],
+            on_step_progress=self.cb,
+        )
+        self.assertTrue(out["ok"], out)
+        started = self.events[0]
+        self.assertEqual(started["event"], "plan_started")
+        self.assertEqual(started["steps"], ["first", "second"])
+        self.assertEqual(started["total"], 2)
+        self.assertEqual(
+            self._kinds(),
+            [
+                ("plan_started", None, None),
+                ("step_started", "first", None),
+                ("step_finished", "first", "ok"),
+                ("step_started", "second", None),
+                ("step_finished", "second", "ok"),
+            ],
+        )
+        finished = [e for e in self.events if e["event"] == "step_finished"]
+        self.assertEqual([e["attempts"] for e in finished], [1, 1])
+        self.assertEqual([e["confidence"] for e in finished], [0.9, 0.7])
+        self.assertEqual([e["index"] for e in finished], [0, 1])
+        self.assertTrue(all(e["total"] == 2 for e in finished))
+
+    def test_abort_marks_unrun_steps_not_run(self):
+        out = self.planner.run_plan(
+            "abort check",
+            [
+                _step("boom", _local("a", fail_times=99), retries=0),
+                _step("never", _local("b")),
+            ],
+            on_step_progress=self.cb,
+        )
+        self.assertEqual(out["status"], "failed")
+        self.assertEqual(
+            self._kinds(),
+            [
+                ("plan_started", None, None),
+                ("step_started", "boom", None),
+                ("step_finished", "boom", "failed"),
+                ("step_finished", "never", "not_run"),
+            ],
+        )
+        self.assertEqual(self.events[-1]["attempts"], 0)
+        self.assertIsNotNone(self.events[2]["error"])
+
+    def test_substitute_emits_alternative_start_and_substituted_finish(self):
+        out = self.planner.run_plan(
+            "substitute check",
+            [
+                _step(
+                    "flaky",
+                    _local("a", fail_times=99),
+                    retries=0,
+                    alternatives=[_step("steady", _local("b", confidence=0.8))],
+                ),
+            ],
+            on_step_progress=self.cb,
+        )
+        self.assertEqual(out["status"], "partial")
+        self.assertEqual(
+            self._kinds(),
+            [
+                ("plan_started", None, None),
+                ("step_started", "flaky", None),
+                ("step_started", "flaky", None),
+                ("step_finished", "flaky", "substituted"),
+            ],
+        )
+        alt_start = self.events[2]
+        self.assertEqual(alt_start.get("alternative"), "steady")
+        finished = self.events[-1]
+        self.assertEqual(finished["usedAlternative"], "steady")
+        self.assertEqual(finished["confidence"], 0.8)
+
+    def test_optional_skip_event(self):
+        out = self.planner.run_plan(
+            "skip check",
+            [
+                _step("optional", _local("a", fail_times=99), retries=0, required=False),
+                _step("after", _local("b")),
+            ],
+            on_step_progress=self.cb,
+        )
+        self.assertEqual(out["status"], "partial")
+        self.assertEqual(
+            self._kinds(),
+            [
+                ("plan_started", None, None),
+                ("step_started", "optional", None),
+                ("step_finished", "optional", "skipped"),
+                ("step_started", "after", None),
+                ("step_finished", "after", "ok"),
+            ],
+        )
+
+    def test_raising_callback_cannot_break_plan(self):
+        def boom(event):
+            raise RuntimeError("callback exploded")
+
+        out = self.planner.run_plan(
+            "callback check",
+            [_step("only", _local("a", confidence=0.9))],
+            on_step_progress=boom,
+        )
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(out["status"], "completed")
+
+    def test_no_callback_changes_nothing(self):
+        out = self.planner.run_plan("no callback", [_step("only", _local("a"))])
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(self.events, [])
+
+    def test_plan_goal_passes_callback_through(self):
+        class _StubDecomposer:
+            def decompose(self, goal):
+                return {
+                    "ok": True,
+                    "goal": goal,
+                    "steps": [
+                        {"name": "alpha", "input": "do alpha"},
+                        {"name": "beta", "input": "do beta"},
+                    ],
+                    "source": "stub",
+                    "confidence": 0.9,
+                    "error": None,
+                }
+
+        planner = TaskPlanner(IntelligenceModelOrchestrator(), decomposer=_StubDecomposer())
+        planner.sleep_fn = lambda s: None
+        out = planner.plan_goal(
+            "stub goal",
+            handlers={"alpha": _local("a"), "beta": _local("b")},
+            on_step_progress=self.cb,
+        )
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(out["decomposition"]["source"], "stub")
+        self.assertEqual(
+            self._kinds(),
+            [
+                ("plan_started", None, None),
+                ("step_started", "alpha", None),
+                ("step_finished", "alpha", "ok"),
+                ("step_started", "beta", None),
+                ("step_finished", "beta", "ok"),
+            ],
+        )
+
+    def test_failed_decomposition_emits_no_events(self):
+        class _FailingDecomposer:
+            def decompose(self, goal):
+                return {
+                    "ok": False,
+                    "goal": goal,
+                    "steps": [],
+                    "source": None,
+                    "confidence": None,
+                    "error": "cannot decompose",
+                }
+
+        planner = TaskPlanner(IntelligenceModelOrchestrator(), decomposer=_FailingDecomposer())
+        out = planner.plan_goal("undecomposable", on_step_progress=self.cb)
+        self.assertEqual(out["status"], "failed")
+        self.assertEqual(self.events, [])
+
+
 if __name__ == "__main__":
     unittest.main()

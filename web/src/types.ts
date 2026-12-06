@@ -259,6 +259,26 @@ export interface GoalPlanReport {
   decomposition?: { source?: string; confidence?: number | null };
 }
 
+// Run 31: live step progress for a running goal plan — the list
+// endpoint carries it (small, unlike the full report), so the panel can
+// show each step flipping pending → running → ok/failed without polling.
+// `progress` is null until the planner's first event (a goal that fails
+// decomposition has no steps to show).
+export interface GoalPlanProgressStep {
+  name: string;
+  status: string;
+  attempts?: number;
+  confidence?: number | null;
+  usedAlternative?: string;
+}
+
+export interface GoalPlanProgress {
+  total: number;
+  currentIndex?: number | null;
+  currentStep?: string | null;
+  steps: GoalPlanProgressStep[];
+}
+
 export interface GoalPlan {
   id: string;
   goal: string;
@@ -266,6 +286,7 @@ export interface GoalPlan {
   decision?: string;
   error?: string | null;
   startedAt: number;
+  progress?: GoalPlanProgress | null;
   resultSummary?: GoalPlanResultSummary;
   pendingMoves?: GoalPlanMove[];
   pendingTarget?: string;

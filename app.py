@@ -327,6 +327,9 @@ class RosePcBackend:
             "status": "running",
             "report": None,
             "error": None,
+            # Run 31: live step progress (None until the planner's first
+            # event — a goal that fails decomposition has no steps to show).
+            "progress": None,
             "startedAt": int(time.time() * 1000),
         }
         with self._goal_plans_lock:
@@ -338,9 +341,72 @@ class RosePcBackend:
                 for stale in oldest:
                     self._goal_plans.pop(stale["id"], None)
 
+        # Live step progress (Run 31): the planner calls this once per
+        # step transition. The plan thread owns the `progress` dict; every
+        # update is written to the record under `_goal_plans_lock` and
+        # broadcast as `goal_plan_progress`, so the panel shows each step
+        # flipping pending -> running -> ok/failed without polling. The
+        # callback never raises into the plan thread — a malformed event
+        # or a broadcast failure is swallowed, and the plan runs on.
+        progress: Dict[str, Any] = {"total": 0, "currentIndex": None, "currentStep": None, "steps": []}
+
+        def _on_progress(event: Any) -> None:
+            try:
+                if not isinstance(event, dict):
+                    return
+                kind = event.get("event")
+                snapshot: Optional[Dict[str, Any]] = None
+                with self._goal_plans_lock:
+                    if kind == "plan_started":
+                        names = event.get("steps")
+                        if not isinstance(names, list):
+                            names = []
+                        progress["total"] = len(names)
+                        progress["currentIndex"] = None
+                        progress["currentStep"] = None
+                        progress["steps"] = [
+                            {"name": str(n), "status": "pending", "attempts": 0, "confidence": None}
+                            for n in names
+                        ]
+                    elif kind == "step_started":
+                        idx = event.get("index")
+                        if isinstance(idx, int) and 0 <= idx < len(progress["steps"]):
+                            progress["steps"][idx]["status"] = "running"
+                            progress["currentIndex"] = idx
+                            progress["currentStep"] = progress["steps"][idx]["name"]
+                    elif kind == "step_finished":
+                        idx = event.get("index")
+                        if isinstance(idx, int) and 0 <= idx < len(progress["steps"]):
+                            step = progress["steps"][idx]
+                            step["status"] = str(event.get("status") or "failed")
+                            attempts = event.get("attempts")
+                            step["attempts"] = attempts if isinstance(attempts, int) else step.get("attempts", 0)
+                            conf = event.get("confidence")
+                            step["confidence"] = conf if isinstance(conf, (int, float)) else None
+                            if event.get("usedAlternative"):
+                                step["usedAlternative"] = str(event["usedAlternative"])
+                            if progress.get("currentIndex") == idx:
+                                progress["currentIndex"] = None
+                                progress["currentStep"] = None
+                    else:
+                        return
+                    record["progress"] = {
+                        "total": progress["total"],
+                        "currentIndex": progress["currentIndex"],
+                        "currentStep": progress["currentStep"],
+                        "steps": [dict(s) for s in progress["steps"]],
+                    }
+                    snapshot = record["progress"]
+                try:
+                    self._broadcast({"type": "goal_plan_progress", "planId": plan_id, "progress": snapshot})
+                except Exception:
+                    pass
+            except Exception:
+                pass
+
         def _run() -> None:
             try:
-                report = self.intelligence.execute_goal(clean)
+                report = self.intelligence.execute_goal(clean, on_step_progress=_on_progress)
                 pending = self._pending_organise_moves(report)
                 if pending:
                     # Run 27: the plan produced file moves. Production never
@@ -426,8 +492,9 @@ class RosePcBackend:
         move lists only. Each finished non-organise plan also carries a
         compact ``resultSummary`` (Run 29) derived from its report, so
         the panel can show what the plan produced without the full text.
-        The full record (with report) is still available per plan via
-        :meth:`get_goal_plan`.
+        The live step ``progress`` (Run 31) IS carried — it is small, and
+        the panel needs it to show a running plan's steps. The full record
+        (with report) is still available per plan via :meth:`get_goal_plan`.
         """
         with self._goal_plans_lock:
             records = sorted(self._goal_plans.values(), key=lambda r: r["startedAt"], reverse=True)

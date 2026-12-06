@@ -492,13 +492,22 @@ class UserIntelligenceEngine:
         one-call form of run_plan for plain goal strings."""
         return self.planner.plan_goal(goal, handlers=handlers, default_handler=default_handler)
 
-    def execute_goal(self, goal: str) -> Dict[str, Any]:
+    def execute_goal(
+        self, goal: str, on_step_progress: Optional[Callable[[Dict[str, Any]], None]] = None
+    ) -> Dict[str, Any]:
         """Run a plain goal string end to end with the production step
         handlers (research, summarise, write, download, organise): no
         caller-supplied handlers needed. This is the production entry
         point the dashboard calls — see `intelligence/step_handlers.py`
-        for what each step does and what it is allowed to touch."""
-        return self.planner.plan_goal(goal, default_handler=self.step_handlers.default_handler)
+        for what each step does and what it is allowed to touch.
+
+        ``on_step_progress`` (Run 31) is passed through to the planner —
+        one live event per step transition, for the dashboard's live
+        progress view.
+        """
+        return self.planner.plan_goal(
+            goal, default_handler=self.step_handlers.default_handler, on_step_progress=on_step_progress
+        )
 
     def apply_organise_moves(self, moves: Any, target: str) -> Dict[str, Any]:
         """Apply a planned organise move list (Run 27 — the approved path).

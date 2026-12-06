@@ -137,6 +137,40 @@ class TaskPlanner:
     # ---- execution ----
 
     @staticmethod
+    def _emit_progress(
+        callback: Optional[Callable[[Dict[str, Any]], None]], event: Dict[str, Any]
+    ) -> None:
+        """One live-progress event to the callback, or nothing.
+
+        (Run 31.) The callback is a side channel for the dashboard — a
+        raising or slow callback must never break the plan, so any
+        exception is logged and swallowed here.
+        """
+        if callback is None:
+            return
+        try:
+            callback(event)
+        except Exception as e:
+            logger.warning("planner: progress callback failed: %s", e)
+
+    @staticmethod
+    def _step_event(
+        kind: str, record: Dict[str, Any], index: int, total: int
+    ) -> Dict[str, Any]:
+        """The ``step_finished`` event for a resolved step record."""
+        return {
+            "event": kind,
+            "step": record["name"],
+            "index": index,
+            "total": total,
+            "status": record["status"],
+            "attempts": record.get("attempts", 0),
+            "confidence": record.get("confidence"),
+            "error": record.get("error"),
+            "usedAlternative": record.get("usedAlternative"),
+        }
+
+    @staticmethod
     def _step_confidence(sub_result: Dict[str, Any]) -> Optional[float]:
         conf = sub_result.get("localConfidence")
         if not isinstance(conf, (int, float)):
@@ -284,6 +318,7 @@ class TaskPlanner:
         goal: str,
         handlers: Optional[Dict[str, Callable[[str], Dict[str, Any]]]] = None,
         default_handler: Optional[Callable[[str, str], Dict[str, Any]]] = None,
+        on_step_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> Dict[str, Any]:
         """Decompose a goal string into steps, bind handlers, run the plan.
 
@@ -292,6 +327,11 @@ class TaskPlanner:
         named handler. A step with neither fails honestly at run time: its
         local fn raises naming the step, so the planner's normal re-planning
         (retry / substitute / skip / abort) applies instead of a silent pass.
+
+        ``on_step_progress`` (Run 31) is passed through to :meth:`run_plan`
+        — one live event per step transition, for the dashboard. A
+        decomposition failure emits no progress events: there are no steps
+        to show yet.
 
         Returns the usual ``run_plan`` report plus a ``"decomposition"``
         key (``source``/``confidence``). A goal that cannot be decomposed
@@ -348,7 +388,7 @@ class TaskPlanner:
             spec["input"] = self._input_with_context(desc.get("input", ""))
             specs.append(spec)
 
-        report = self.run_plan(decomposition["goal"], specs)
+        report = self.run_plan(decomposition["goal"], specs, on_step_progress=on_step_progress)
         report["decomposition"] = {
             "source": decomposition.get("source"),
             "confidence": decomposition.get("confidence"),
@@ -397,13 +437,31 @@ class TaskPlanner:
 
         return fn
 
-    def run_plan(self, goal: str, steps: List[Dict[str, Any]]) -> Dict[str, Any]:
+    def run_plan(
+        self,
+        goal: str,
+        steps: List[Dict[str, Any]],
+        on_step_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> Dict[str, Any]:
         """Run a multi-step plan. Returns a full plan report (never raises
         for step failures — those are plan outcomes; only a malformed plan
-        raises ValueError, before anything runs)."""
+        raises ValueError, before anything runs).
+
+        ``on_step_progress`` (Run 31) is an optional side-channel callback
+        for live progress: it receives one small JSON-safe dict per event
+        (``plan_started`` once, then ``step_started`` / ``step_finished``
+        per step, and ``step_finished`` with status ``"not_run"`` for the
+        steps an abort never reached). The report itself is unchanged —
+        progress is a live view, not a second result. A callback that
+        raises is logged and ignored; it can never break the plan.
+        """
         steps = self._validate_plan(goal, steps)
         t0 = time.perf_counter()
         self.stats["plans"] += 1
+        self._emit_progress(
+            on_step_progress,
+            {"event": "plan_started", "goal": goal, "steps": [s["name"] for s in steps], "total": len(steps)},
+        )
 
         context: Dict[str, Any] = {}
         results: Dict[str, Any] = {}
@@ -412,9 +470,12 @@ class TaskPlanner:
         status = "completed"
         error: Optional[str] = None
 
-        for spec in steps:
+        for i, spec in enumerate(steps):
             name = spec["name"]
             self.stats["stepsRun"] += 1
+            self._emit_progress(
+                on_step_progress, {"event": "step_started", "step": name, "index": i, "total": len(steps)}
+            )
             record = self._attempt_step(spec, context, name, replans)
 
             if record["status"] == "ok":
@@ -422,11 +483,22 @@ class TaskPlanner:
                 step_records.append(record)
                 results[name] = record["result"]
                 context[name] = record["result"]
+                self._emit_progress(on_step_progress, self._step_event("step_finished", record, i, len(steps)))
                 continue
 
             # Step failed after its retries: re-plan.
             substituted = False
             for alt in spec.get("alternatives", []):
+                self._emit_progress(
+                    on_step_progress,
+                    {
+                        "event": "step_started",
+                        "step": name,
+                        "index": i,
+                        "total": len(steps),
+                        "alternative": alt["name"],
+                    },
+                )
                 alt_record = self._attempt_step(alt, context, name, replans)
                 if alt_record["status"] == "ok":
                     replans.append(
@@ -461,6 +533,7 @@ class TaskPlanner:
                 )
                 self.stats["replans"] += 1
             if substituted:
+                self._emit_progress(on_step_progress, self._step_event("step_finished", record, i, len(steps)))
                 continue
 
             if not spec.get("required", True):
@@ -478,6 +551,7 @@ class TaskPlanner:
                 step_records.append(record)
                 results[name] = None
                 status = "partial"
+                self._emit_progress(on_step_progress, self._step_event("step_finished", record, i, len(steps)))
                 continue
 
             # Required step, no working alternative: abort the rest of the plan.
@@ -495,12 +569,13 @@ class TaskPlanner:
             step_records.append(record)
             results[name] = None
             status = "failed"
+            self._emit_progress(on_step_progress, self._step_event("step_finished", record, i, len(steps)))
             break
 
         # Steps after an abort never ran — record them so the report is complete.
         if status == "failed":
             ran_names = {r["name"] for r in step_records}
-            for spec in steps:
+            for j, spec in enumerate(steps):
                 if spec["name"] not in ran_names:
                     step_records.append(
                         {
@@ -517,6 +592,22 @@ class TaskPlanner:
                         }
                     )
                     results[spec["name"]] = None
+                    # Live progress: the step never started, but the panel
+                    # should show it as not run, not stuck "pending".
+                    self._emit_progress(
+                        on_step_progress,
+                        {
+                            "event": "step_finished",
+                            "step": spec["name"],
+                            "index": j,
+                            "total": len(steps),
+                            "status": "not_run",
+                            "attempts": 0,
+                            "confidence": None,
+                            "error": None,
+                            "usedAlternative": None,
+                        },
+                    )
 
         confidences = [r["confidence"] for r in step_records if r["confidence"] is not None]
         # Low = below that step's own escalation bar (None bar = no escalation,
