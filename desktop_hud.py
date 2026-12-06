@@ -1,19 +1,24 @@
 """Always-on-Top Native Transparent 2D Elora Avatar HUD using Elora.inp + PIL + Tkinter.
 
+Runs the Tkinter widget on MainThread of a lightweight isolated child process
+(`python desktop_hud.py --widget --http-port 8765 --ws-port 8766`) so Windows
+Tcl/Tk stays 100% thread-safe with zero GIL contention on audio/voice loops.
+
 Interaction model:
 - Transparent background (#010203 Win32 colorkey) so only the 2D Elora puppet floats on screen.
 - Left-click on Elora toggles the floating control dock neatly below her.
 - Right-click hold & drag moves Elora anywhere on the screen.
 """
-import ctypes
+import argparse
 import io
 import json
 import logging
 import math
 import os
-import queue
 import shutil
 import struct
+import subprocess
+import sys
 import threading
 import time
 import webbrowser
@@ -360,7 +365,7 @@ def build_desktop_hud_html(http_port: int, ws_port: int) -> str:
       <div class="dock-row">
         <span class="status-pill"><span class="dot"></span><span id="stateText">Elora · idle</span></span>
         <div>
-          <button type="button" id="liveBtn" class="pill primary" onclick="toggleLive()">Live</button>
+          <button type="button" id="liveBtn" class="pill primary" onclick="toggleLive()">Voice ON</button>
           <button type="button" id="muteBtn" class="pill" onclick="toggleMute()">Mute</button>
         </div>
       </div>
@@ -371,11 +376,11 @@ def build_desktop_hud_html(http_port: int, ws_port: int) -> str:
     </div>
   </div>
 <script>
-  let agentState = "idle", muted = false, clientId = "hud-" + Math.random().toString(36).slice(2, 9);
+  let agentState = "idle", muted = false;
   async function postJson(p, b) {{
     return (await fetch(p, {{ method: "POST", headers: {{ "Content-Type": "application/json" }}, body: JSON.stringify(b || {{}}) }})).json();
   }}
-  async function toggleLive() {{ await postJson(agentState !== "idle" ? "/api/session/stop" : "/api/session/start", {{ clientId }}); }}
+  async function toggleLive() {{ await postJson("/api/desktop-hud/voice-toggle", {{}}); }}
   async function toggleMute() {{ await postJson("/api/session/mute", {{}}); }}
   async function sendAsk(ev) {{
     ev.preventDefault();
@@ -410,34 +415,315 @@ def build_desktop_hud_html(http_port: int, ws_port: int) -> str:
 """
 
 
+def run_standalone_widget(http_port: int, ws_port: int, inp_path: str) -> None:
+    """Entrypoint for the isolated MainThread native Win32 transparent 2D Elora HUD."""
+    import requests
+    import tkinter as tk
+
+    shared: Dict[str, Any] = {
+        "state": "idle",
+        "muted": False,
+        "mic_amp": 0.0,
+        "speaker_amp": 0.0,
+        "active_workers": 0,
+        "stop": False,
+    }
+
+    def ws_reader() -> None:
+        from websockets.sync.client import connect
+
+        uri = f"ws://127.0.0.1:{ws_port}"
+        while not shared["stop"]:
+            try:
+                with connect(uri, open_timeout=3) as ws:
+                    for raw in ws:
+                        if shared["stop"]:
+                            break
+                        if not isinstance(raw, str):
+                            continue
+                        try:
+                            msg = json.loads(raw)
+                        except Exception:
+                            continue
+                        mtype = msg.get("type")
+                        if mtype == "snapshot":
+                            snap = msg.get("snapshot") or {}
+                            shared["state"] = str(snap.get("state") or "idle")
+                            shared["muted"] = bool(snap.get("muted"))
+                            runs = ((snap.get("multiAgent") or {}).get("runs")) or []
+                            shared["active_workers"] = sum(
+                                1 for r in runs if r.get("status") in ("RUNNING", "QUEUED")
+                            )
+                        elif mtype == "state":
+                            shared["state"] = str(msg.get("state") or "idle")
+                            shared["muted"] = bool(msg.get("muted"))
+                        elif mtype == "amplitude":
+                            shared["mic_amp"] = float(msg.get("mic") or 0.0)
+                            shared["speaker_amp"] = float(msg.get("speaker") or 0.0)
+                        elif mtype == "multi_agent_update":
+                            run = msg.get("run") or {}
+                            shared["active_workers"] = 1 if run.get("status") in ("RUNNING", "QUEUED") else 0
+            except Exception:
+                time.sleep(1.2)
+
+    threading.Thread(target=ws_reader, daemon=True, name="EloraHudWsSync").start()
+
+    def post_api(path: str, payload: Optional[Dict[str, Any]] = None) -> None:
+        def _job() -> None:
+            try:
+                requests.post(f"http://127.0.0.1:{http_port}{path}", json=payload or {}, timeout=4)
+            except Exception:
+                pass
+
+        threading.Thread(target=_job, daemon=True).start()
+
+    renderer = EloraPuppetRenderer(inp_path, width=196, height=180)
+    root = tk.Tk()
+    root.title("Elora 2D HUD")
+    root.overrideredirect(True)
+    root.wm_attributes("-topmost", True)
+    root.configure(bg=_TRANSPARENT_KEY)
+    try:
+        root.wm_attributes("-transparentcolor", _TRANSPARENT_KEY)
+    except Exception:
+        pass
+
+    sw = root.winfo_screenwidth()
+    sh = root.winfo_screenheight()
+    root.geometry(f"+{max(40, sw - 250)}+{max(40, sh - 320)}")
+
+    wrap = tk.Frame(root, bg=_TRANSPARENT_KEY)
+    wrap.pack()
+
+    avatar_lbl = tk.Label(wrap, bg=_TRANSPARENT_KEY, bd=0, cursor="hand2")
+    avatar_lbl.pack()
+
+    dock_visible = [False]
+    dock = tk.Frame(
+        wrap,
+        bg="#0f1524",
+        highlightbackground="#38bdf8",
+        highlightthickness=1,
+        padx=8,
+        pady=6,
+    )
+
+    top_row = tk.Frame(dock, bg="#0f1524")
+    top_row.pack(fill="x", pady=(0, 5))
+    status_lbl = tk.Label(
+        top_row,
+        text="● Voice OFF",
+        fg="#bae6fd",
+        bg="#0f1524",
+        font=("Segoe UI", 9, "bold"),
+        cursor="fleur",
+    )
+    status_lbl.pack(side="left", padx=(0, 6))
+
+    voice_btn = tk.Button(
+        top_row,
+        text="Voice ON",
+        command=lambda: post_api("/api/desktop-hud/voice-toggle"),
+        bg="#0284c7",
+        fg="#fff",
+        bd=0,
+        padx=7,
+        pady=2,
+        font=("Segoe UI", 8, "bold"),
+        cursor="hand2",
+    )
+    voice_btn.pack(side="left", padx=2)
+
+    mute_btn = tk.Button(
+        top_row,
+        text="Mute",
+        command=lambda: post_api("/api/session/mute"),
+        bg="#1e293b",
+        fg="#e2e8f0",
+        bd=0,
+        padx=6,
+        pady=2,
+        font=("Segoe UI", 8),
+        cursor="hand2",
+    )
+    mute_btn.pack(side="left", padx=2)
+
+    tk.Button(
+        top_row,
+        text="★",
+        command=lambda: renderer.trigger_helpers(not renderer.show_helpers),
+        bg="#1e293b",
+        fg="#fde047",
+        bd=0,
+        padx=6,
+        pady=2,
+        font=("Segoe UI", 8),
+        cursor="hand2",
+    ).pack(side="left", padx=2)
+
+    tk.Button(
+        top_row,
+        text="↗",
+        command=lambda: webbrowser.open(f"http://127.0.0.1:{http_port}/"),
+        bg="#1e293b",
+        fg="#93c5fd",
+        bd=0,
+        padx=5,
+        pady=2,
+        font=("Segoe UI", 8),
+        cursor="hand2",
+    ).pack(side="left", padx=2)
+
+    def close_widget() -> None:
+        shared["stop"] = True
+        root.destroy()
+
+    tk.Button(
+        top_row,
+        text="×",
+        command=close_widget,
+        bg="#be123c",
+        fg="#fff",
+        bd=0,
+        padx=6,
+        pady=2,
+        font=("Segoe UI", 8, "bold"),
+        cursor="hand2",
+    ).pack(side="right", padx=(3, 0))
+
+    ask_row = tk.Frame(dock, bg="#0f1524")
+    ask_row.pack(fill="x")
+    ask_entry = tk.Entry(
+        ask_row,
+        bg="#090d18",
+        fg="#f8fafc",
+        insertbackground="#38bdf8",
+        relief="flat",
+        width=22,
+        font=("Segoe UI", 9),
+    )
+    ask_entry.pack(side="left", fill="x", expand=True, padx=(0, 5), ipady=3)
+
+    def submit_ask(_ev=None) -> None:
+        txt = ask_entry.get().strip()
+        if not txt:
+            return
+        ask_entry.delete(0, tk.END)
+        post_api("/api/chat", {"text": txt})
+
+    ask_entry.bind("<Return>", submit_ask)
+    tk.Button(
+        ask_row,
+        text="Ask",
+        command=submit_ask,
+        bg="#0284c7",
+        fg="#fff",
+        bd=0,
+        padx=8,
+        pady=2,
+        font=("Segoe UI", 8, "bold"),
+        cursor="hand2",
+    ).pack(side="left")
+
+    def toggle_options(_ev=None) -> None:
+        dock_visible[0] = not dock_visible[0]
+        if dock_visible[0]:
+            dock.pack(pady=(2, 0))
+        else:
+            dock.pack_forget()
+
+    drag_state = {"rx": 0, "ry": 0, "wx": 0, "wy": 0}
+
+    def start_right_drag(evt) -> None:
+        drag_state["rx"] = evt.x_root
+        drag_state["ry"] = evt.y_root
+        drag_state["wx"] = root.winfo_x()
+        drag_state["wy"] = root.winfo_y()
+
+    def do_right_drag(evt) -> None:
+        nx = drag_state["wx"] + (evt.x_root - drag_state["rx"])
+        ny = drag_state["wy"] + (evt.y_root - drag_state["ry"])
+        root.geometry(f"+{nx}+{ny}")
+
+    avatar_lbl.bind("<Button-1>", toggle_options)
+    avatar_lbl.bind("<ButtonPress-3>", start_right_drag)
+    avatar_lbl.bind("<B3-Motion>", do_right_drag)
+    status_lbl.bind("<ButtonPress-3>", start_right_drag)
+    status_lbl.bind("<B3-Motion>", do_right_drag)
+
+    photo_holder = {"img": None}
+
+    def tick() -> None:
+        if shared["stop"]:
+            return
+        st = shared["state"]
+        renderer.mode = (
+            "talk" if st == "speaking"
+            else ("listen" if st in ("listening", "connecting", "acting") else "idle")
+        )
+        renderer.mouth = min(1.0, max(0.08, shared["speaker_amp"] * 1.8)) if st == "speaking" else None
+        if shared["active_workers"] > 0 and not renderer.show_helpers:
+            renderer.trigger_helpers(True)
+
+        frame_img = renderer.render_colorkey_rgb()
+        tk_img = ImageTk.PhotoImage(frame_img)
+        photo_holder["img"] = tk_img
+        avatar_lbl.configure(image=tk_img)
+
+        is_live = st not in ("idle", "error")
+        if shared["active_workers"] > 0:
+            st_txt = f"● {shared['active_workers']} agents"
+        elif is_live:
+            mic_pct = 0 if shared["muted"] else min(100, int(round(shared["mic_amp"] * 100)))
+            st_txt = f"● {st} · {mic_pct}%" if st != "connecting" else "● connecting..."
+        else:
+            st_txt = "● Voice OFF"
+        status_lbl.configure(
+            text=st_txt,
+            fg="#34d399" if st == "speaking" else ("#38bdf8" if is_live else "#94a3b8"),
+        )
+        voice_btn.configure(
+            text="Voice OFF" if is_live else "Voice ON",
+            bg="#059669" if is_live else "#0284c7",
+        )
+        dock.configure(
+            highlightbackground="#34d399" if st == "speaking" else ("#38bdf8" if is_live else "#475569")
+        )
+        mute_btn.configure(text="Unmute" if shared["muted"] else "Mute")
+        root.after(42, tick)
+
+    tick()
+    root.mainloop()
+    shared["stop"] = True
+
+
 class DesktopHudController:
-    """Manages native transparent 2D Elora Avatar Desktop HUD widget."""
+    """Manages launching and stopping the standalone native transparent 2D Elora HUD process."""
 
     def __init__(
         self,
         http_port: int = 8765,
+        ws_port: int = 8766,
         inp_path: Optional[str] = None,
         on_toggle_live: Optional[Callable[[], Any]] = None,
         on_toggle_mute: Optional[Callable[[], Any]] = None,
         on_ask: Optional[Callable[[str], Any]] = None,
     ):
         self.http_port = http_port
+        self.ws_port = ws_port
         self.inp_path = inp_path or os.path.join(os.path.dirname(os.path.abspath(__file__)), "avatar-2d", "Elora.inp")
         self._on_toggle_live = on_toggle_live
         self._on_toggle_mute = on_toggle_mute
         self._on_ask = on_ask
 
         self._lock = threading.Lock()
-        self._thread: Optional[threading.Thread] = None
-        self._cmd_q: "queue.Queue[str]" = queue.Queue()
-        self._visible = False
-        self._shutdown = False
+        self._proc: Optional[subprocess.Popen] = None
+        self._last_error = ""
         self._state = "idle"
         self._muted = False
         self._mic_amp = 0.0
         self._speaker_amp = 0.0
         self._active_workers = 0
-        self._renderer: Optional[EloraPuppetRenderer] = None
 
     @staticmethod
     def is_disabled() -> bool:
@@ -445,7 +731,7 @@ class DesktopHudController:
 
     def is_open(self) -> bool:
         with self._lock:
-            return bool(self._visible)
+            return bool(self._proc is not None and self._proc.poll() is None)
 
     def update_live_state(
         self,
@@ -466,294 +752,70 @@ class DesktopHudController:
         if active_workers is not None:
             self._active_workers = int(active_workers)
 
-    def _ensure_ui_thread(self) -> bool:
-        if os.name != "nt":
-            return False
-        with self._lock:
-            if self._shutdown:
-                return False
-            if self._thread is not None and self._thread.is_alive():
-                return True
-            t = threading.Thread(target=self._ui_loop, daemon=True, name="RoseDesktopHudTk")
-            self._thread = t
-            t.start()
-            return True
-
-    def _dispatch_action(self, fn: Optional[Callable[..., Any]], *args: Any) -> None:
-        if fn is None:
-            return
-        threading.Thread(target=fn, args=args, daemon=True, name="RoseHudAction").start()
-
-    def _ui_loop(self) -> None:
-        try:
-            import tkinter as tk
-
-            renderer = EloraPuppetRenderer(self.inp_path, width=196, height=180)
-            self._renderer = renderer
-
-            root = tk.Tk()
-            root.title("Elora 2D HUD")
-            root.overrideredirect(True)
-            root.wm_attributes("-topmost", True)
-            root.configure(bg=_TRANSPARENT_KEY)
-            try:
-                root.wm_attributes("-transparentcolor", _TRANSPARENT_KEY)
-            except Exception:
-                pass
-
-            sw = root.winfo_screenwidth()
-            sh = root.winfo_screenheight()
-            root.geometry(f"+{max(40, sw - 250)}+{max(40, sh - 310)}")
-
-            wrap = tk.Frame(root, bg=_TRANSPARENT_KEY)
-            wrap.pack()
-
-            avatar_lbl = tk.Label(wrap, bg=_TRANSPARENT_KEY, bd=0, cursor="hand2")
-            avatar_lbl.pack()
-
-            # Options dock stacked cleanly BELOW Elora (hidden until left click!)
-            dock_visible = [False]
-            dock = tk.Frame(
-                wrap,
-                bg="#0f1524",
-                highlightbackground="#38bdf8",
-                highlightthickness=1,
-                padx=8,
-                pady=6,
-            )
-
-            top_row = tk.Frame(dock, bg="#0f1524")
-            top_row.pack(fill="x", pady=(0, 5))
-            status_lbl = tk.Label(
-                top_row,
-                text="● Voice OFF",
-                fg="#bae6fd",
-                bg="#0f1524",
-                font=("Segoe UI", 8.5, "bold"),
-                cursor="fleur",
-            )
-            status_lbl.pack(side="left", padx=(0, 6))
-
-            live_btn = tk.Button(
-                top_row,
-                text="Voice ON",
-                command=lambda: self._dispatch_action(self._on_toggle_live),
-                bg="#0284c7",
-                fg="#fff",
-                bd=0,
-                padx=7,
-                pady=2,
-                font=("Segoe UI", 8, "bold"),
-                cursor="hand2",
-            )
-            live_btn.pack(side="left", padx=2)
-
-            mute_btn = tk.Button(
-                top_row,
-                text="Mute",
-                command=lambda: self._dispatch_action(self._on_toggle_mute),
-                bg="#1e293b",
-                fg="#e2e8f0",
-                bd=0,
-                padx=6,
-                pady=2,
-                font=("Segoe UI", 8),
-                cursor="hand2",
-            )
-            mute_btn.pack(side="left", padx=2)
-
-            def toggle_helpers() -> None:
-                renderer.trigger_helpers(not renderer.show_helpers)
-
-            tk.Button(
-                top_row,
-                text="★",
-                command=toggle_helpers,
-                bg="#1e293b",
-                fg="#fde047",
-                bd=0,
-                padx=6,
-                pady=2,
-                font=("Segoe UI", 8),
-                cursor="hand2",
-            ).pack(side="left", padx=2)
-
-            tk.Button(
-                top_row,
-                text="↗",
-                command=lambda: webbrowser.open(f"http://127.0.0.1:{self.http_port}/"),
-                bg="#1e293b",
-                fg="#93c5fd",
-                bd=0,
-                padx=5,
-                pady=2,
-                font=("Segoe UI", 8),
-                cursor="hand2",
-            ).pack(side="left", padx=2)
-
-            def hide_hud() -> None:
-                with self._lock:
-                    self._visible = False
-                root.withdraw()
-
-            tk.Button(
-                top_row,
-                text="×",
-                command=hide_hud,
-                bg="#be123c",
-                fg="#fff",
-                bd=0,
-                padx=6,
-                pady=2,
-                font=("Segoe UI", 8, "bold"),
-                cursor="hand2",
-            ).pack(side="right", padx=(3, 0))
-
-            ask_row = tk.Frame(dock, bg="#0f1524")
-            ask_row.pack(fill="x")
-            ask_entry = tk.Entry(
-                ask_row,
-                bg="#090d18",
-                fg="#f8fafc",
-                insertbackground="#38bdf8",
-                relief="flat",
-                width=22,
-                font=("Segoe UI", 9),
-            )
-            ask_entry.pack(side="left", fill="x", expand=True, padx=(0, 5), ipady=3)
-
-            def submit_ask(_ev=None) -> None:
-                txt = ask_entry.get().strip()
-                if not txt:
-                    return
-                ask_entry.delete(0, tk.END)
-                self._dispatch_action(self._on_ask, txt)
-
-            ask_entry.bind("<Return>", submit_ask)
-            tk.Button(
-                ask_row,
-                text="Ask",
-                command=submit_ask,
-                bg="#0284c7",
-                fg="#fff",
-                bd=0,
-                padx=8,
-                pady=2,
-                font=("Segoe UI", 8, "bold"),
-                cursor="hand2",
-            ).pack(side="left")
-
-            def toggle_options(_ev=None) -> None:
-                dock_visible[0] = not dock_visible[0]
-                if dock_visible[0]:
-                    dock.pack(pady=(2, 0))
-                else:
-                    dock.pack_forget()
-
-            drag_state = {"rx": 0, "ry": 0, "wx": 0, "wy": 0, "moved": False}
-
-            def start_right_drag(evt) -> None:
-                drag_state["rx"] = evt.x_root
-                drag_state["ry"] = evt.y_root
-                drag_state["wx"] = root.winfo_x()
-                drag_state["wy"] = root.winfo_y()
-                drag_state["moved"] = False
-
-            def do_right_drag(evt) -> None:
-                nx = drag_state["wx"] + (evt.x_root - drag_state["rx"])
-                ny = drag_state["wy"] + (evt.y_root - drag_state["ry"])
-                drag_state["moved"] = True
-                root.geometry(f"+{nx}+{ny}")
-
-            avatar_lbl.bind("<Button-1>", toggle_options)
-            avatar_lbl.bind("<ButtonPress-3>", start_right_drag)
-            avatar_lbl.bind("<B3-Motion>", do_right_drag)
-            status_lbl.bind("<ButtonPress-3>", start_right_drag)
-            status_lbl.bind("<B3-Motion>", do_right_drag)
-
-            photo_holder = {"img": None}
-
-            def tick() -> None:
-                while not self._cmd_q.empty():
-                    cmd = self._cmd_q.get_nowait()
-                    if cmd == "quit":
-                        root.destroy()
-                        return
-                    if cmd == "show":
-                        root.deiconify()
-                        root.wm_attributes("-topmost", True)
-                    elif cmd == "hide":
-                        root.withdraw()
-
-                if self._visible:
-                    st = self._state
-                    renderer.mode = (
-                        "talk" if st == "speaking"
-                        else ("listen" if st in ("listening", "connecting", "acting") else "idle")
-                    )
-                    renderer.mouth = min(1.0, max(0.08, self._speaker_amp * 1.8)) if st == "speaking" else None
-                    if self._active_workers > 0 and not renderer.show_helpers:
-                        renderer.trigger_helpers(True)
-
-                    frame_img = renderer.render_colorkey_rgb()
-                    tk_img = ImageTk.PhotoImage(frame_img)
-                    photo_holder["img"] = tk_img
-                    avatar_lbl.configure(image=tk_img)
-
-                    is_live = st not in ("idle", "error")
-                    if self._active_workers > 0:
-                        st_txt = f"● {self._active_workers} agents"
-                    elif is_live:
-                        mic_pct = 0 if self._muted else min(100, int(round(self._mic_amp * 100)))
-                        st_txt = f"● {st} · {mic_pct}%" if st != "connecting" else "● connecting..."
-                    else:
-                        st_txt = "● Voice OFF"
-                    status_lbl.configure(
-                        text=st_txt,
-                        fg="#34d399" if st == "speaking" else ("#38bdf8" if is_live else "#94a3b8"),
-                    )
-                    live_btn.configure(
-                        text="Voice OFF" if is_live else "Voice ON",
-                        bg="#059669" if is_live else "#0284c7",
-                    )
-                    dock.configure(
-                        highlightbackground="#34d399" if st == "speaking" else ("#38bdf8" if is_live else "#475569")
-                    )
-                    mute_btn.configure(text="Unmute" if self._muted else "Mute")
-
-                root.after(42 if self._visible else 150, tick)
-
-            if not self._visible:
-                root.withdraw()
-            tick()
-            root.mainloop()
-        except Exception as exc:
-            logger.debug("Desktop HUD Tk loop stopped: %s", exc)
-
     def show(self) -> Dict[str, Any]:
         url = f"http://127.0.0.1:{self.http_port}/desktop-hud"
         if self.is_disabled():
             return {"ok": True, "disabled": True, "open": False, "url": url}
+        if os.name != "nt":
+            return {"ok": False, "error": "Native desktop HUD requires Windows GUI.", "url": url}
         with self._lock:
-            self._visible = True
-        if self._ensure_ui_thread():
-            self._cmd_q.put("show")
-            return {"ok": True, "open": True, "url": url}
-        return {"ok": False, "error": "Native desktop HUD requires Windows GUI.", "url": url}
+            self._last_error = ""
+            if self._proc is not None and self._proc.poll() is None:
+                return {"ok": True, "open": True, "alreadyOpen": True, "url": url}
+            cmd = [
+                sys.executable,
+                os.path.abspath(__file__),
+                "--widget",
+                "--http-port",
+                str(self.http_port),
+                "--ws-port",
+                str(self.ws_port),
+                "--inp-path",
+                os.path.abspath(self.inp_path),
+            ]
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            self._proc = subprocess.Popen(
+                cmd,
+                stderr=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                creationflags=flags,
+            )
+            proc = self._proc
+        time.sleep(0.35)
+        rc = proc.poll()
+        if rc is not None:
+            err_txt = ""
+            try:
+                err_txt = (proc.stderr.read() or b"").decode("utf-8", errors="replace").strip()[-300:]
+            except Exception:
+                pass
+            self._last_error = err_txt or f"HUD process exited with code {rc}"
+            return {"ok": False, "open": False, "error": self._last_error, "url": url}
+        return {"ok": True, "open": True, "url": url}
 
     def close(self) -> Dict[str, Any]:
         with self._lock:
-            self._visible = False
-        if self._thread is not None and self._thread.is_alive():
-            self._cmd_q.put("hide")
+            proc = self._proc
+            self._proc = None
+        if proc is not None:
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            if proc.stderr is not None:
+                try:
+                    proc.stderr.close()
+                except Exception:
+                    pass
         return {"ok": True, "open": False}
 
     def shutdown(self) -> None:
-        with self._lock:
-            self._shutdown = True
-            self._visible = False
-        if self._thread is not None and self._thread.is_alive():
-            self._cmd_q.put("quit")
+        self.close()
 
     def toggle(self) -> Dict[str, Any]:
         if self.is_open():
@@ -766,3 +828,17 @@ class DesktopHudController:
             "url": f"http://127.0.0.1:{self.http_port}/desktop-hud",
             "chromiumAvailable": bool(find_chromium_exe()),
         }
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--widget", action="store_true")
+    parser.add_argument("--http-port", type=int, default=8765)
+    parser.add_argument("--ws-port", type=int, default=8766)
+    parser.add_argument(
+        "--inp-path",
+        default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "avatar-2d", "Elora.inp"),
+    )
+    args = parser.parse_args()
+    if args.widget:
+        run_standalone_widget(args.http_port, args.ws_port, args.inp_path)

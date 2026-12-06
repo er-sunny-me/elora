@@ -525,6 +525,7 @@ class RosePcBackend:
         )
         self.desktop_hud = DesktopHudController(
             http_port=self.http_port,
+            ws_port=self.ws_port,
             on_toggle_live=self.toggle_voice_from_hud,
             on_toggle_mute=self.toggle_mute,
             on_ask=self.send_text,
@@ -2982,6 +2983,11 @@ def make_http_handler(backend: RosePcBackend):
                     res = backend.desktop_hud.close()
                 else:
                     res = backend.desktop_hud.toggle()
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+
+            if path == "/api/desktop-hud/voice-toggle":
+                res = backend.toggle_voice_from_hud()
                 self._send_json(200 if res.get("ok") else 400, res)
                 return
 
