@@ -28,6 +28,7 @@ from src.core.click_overlay import ClickHighlightOverlay
 from src.automation.desktop_provider import DesktopProvider
 from src.core.vault_manager import BlindPasswordVault
 from src.core.workspace_manager import get_workspace_paths, save_hermes_report
+from src.execution.sandbox import SandboxRunner
 
 try:
     import uiautomation as auto
@@ -338,6 +339,37 @@ PC_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
                 },
                 "timeoutSec": {"type": "INTEGER"},
             },
+        },
+    },
+    {
+        "name": "run_sandboxed_command",
+        "description": (
+            "Run a command in a sandbox for untrusted or generated code — a fresh empty temp folder as cwd, "
+            "scrubbed environment (no API keys or secrets leak in), hard timeout, capped output, and POSIX "
+            "resource limits. Use this instead of run_powershell for anything you did not write yourself "
+            "(downloaded scripts, installer one-liners, generated code, anything from the web) or anything "
+            "that must not see the real workspace or secrets. It is a guardrail, not Docker: the command "
+            "still runs as the same Windows user, so a determined command can reach outside its folder — "
+            "never run truly hostile code here. Use run_powershell for trusted work that needs the real workspace."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "command": {"type": "STRING"},
+                "timeoutSec": {
+                    "type": "INTEGER",
+                    "description": "Hard timeout in seconds (default 30, max 300). The process group is killed on expiry.",
+                },
+                "keepDir": {
+                    "type": "BOOLEAN",
+                    "description": "Keep the sandbox folder after the run and return its path, so files the command wrote can be inspected (default false — folder is deleted).",
+                },
+                "extraEnv": {
+                    "type": "OBJECT",
+                    "description": "Extra env vars for the command. Names that look like secrets (KEY/TOKEN/SECRET/PASSWORD/...) are refused and listed in droppedEnv.",
+                },
+            },
+            "required": ["command"],
         },
     },
     {
@@ -1648,6 +1680,9 @@ class PcController:
             if name == "run_powershell":
                 return self._handle_run_powershell(args)
 
+            if name == "run_sandboxed_command":
+                return self._handle_run_sandboxed_command(args)
+
             if name == "list_directory":
                 raw_path = str(args.get("path", ".") or ".").strip()
                 if raw_path in ("", "."):
@@ -2715,6 +2750,29 @@ class PcController:
                 )
             except Exception:
                 pass
+
+    def _handle_run_sandboxed_command(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        """Run a command sandboxed (OpenHands-style isolation, Elora-sized).
+
+        Fresh empty cwd under ``05_Tasks_And_Files/Sandbox``, scrubbed env,
+        hard timeout, capped output. The PowerShell guard refuses known bad
+        patterns before a process spawns; ``SandboxRunner`` never raises, so
+        this only wraps its result dict.
+        """
+        command = str(args.get("command", "") or "")
+        if not command.strip():
+            return {"ok": False, "sandboxed": True, "error": "Command is required."}
+        extra_env = args.get("extraEnv") or {}
+        if not isinstance(extra_env, dict):
+            return {"ok": False, "sandboxed": True, "error": "extraEnv must be an object."}
+        sandbox_root = os.path.join(get_workspace_paths()["files_dir"], "Sandbox")
+        runner = SandboxRunner(sandbox_root, guard=_check_unsafe_powershell)
+        return runner.run(
+            command,
+            timeout_sec=args.get("timeoutSec"),
+            keep_dir=bool(args.get("keepDir")),
+            extra_env=extra_env,
+        )
 
     def _handle_run_powershell(self, args: Dict[str, Any]) -> Dict[str, Any]:
         action = str(args.get("action") or "run").strip().lower()
