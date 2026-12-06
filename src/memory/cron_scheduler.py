@@ -1,6 +1,7 @@
 import logging
 import threading
 import time
+from datetime import datetime
 from typing import Any, Callable, Dict, Optional
 
 try:
@@ -8,9 +9,14 @@ try:
 except Exception:
     winsound = None
 
+from src.memory.active_hours import is_within_active_hours, parse_active_hours
 from src.memory.memory_store import MemoryVectorStore
 
 logger = logging.getLogger(__name__)
+
+# Outcome recorded in cron_runs when a one-shot job's only occurrence
+# falls outside its active-hours window (the store already disabled it).
+SKIPPED_OUTSIDE_ACTIVE_HOURS = "skipped_outside_active_hours"
 
 
 class PcCronScheduler:
@@ -19,10 +25,13 @@ class PcCronScheduler:
         store: MemoryVectorStore,
         on_trigger: Callable[[Dict[str, Any]], None],
         poll_interval_sec: float = 5.0,
+        now_fn: Optional[Callable[[], datetime]] = None,
     ):
         self.store = store
         self.on_trigger = on_trigger
         self.poll_interval_sec = poll_interval_sec
+        # Injectable clock (tests pin a fixed time); default is wall-clock now.
+        self._now_fn = now_fn or datetime.now
         self._running = False
         self._thread: threading.Thread | None = None
         self._lifecycle_lock = threading.Lock()
@@ -70,10 +79,56 @@ class PcCronScheduler:
                 # swallowed silently and the scheduler looked dead.
                 logger.exception("cron scheduler poll failed")
                 due = []
+            # No _running check here on purpose: the batch was already
+            # polled and marked run/disabled by the store, so stopping
+            # mid-batch must not drop the remaining jobs.
             for job in due:
-                # No _running check here on purpose: the batch was already
-                # polled and marked run/disabled by the store, so stopping
-                # mid-batch must not drop the remaining jobs.
+                # Active-hours gate (Run 80, OpenClaw cron activeHours):
+                # checked at fire time, against the clock now — a job whose
+                # due time fell inside the window but is only polled after
+                # the window closed must not fire late at night. Recurring
+                # jobs need nothing else: poll_due_jobs() already advanced
+                # next_run_at, so the job simply waits for its next
+                # occurrence. A one-shot job has no next occurrence (poll
+                # already disabled it), so the skip is recorded in
+                # cron_runs — otherwise it would vanish without a trace.
+                # A stored window that no longer parses (hand-edited DB)
+                # fails OPEN with a warning: a corrupt string must not
+                # silently kill a job forever.
+                window_raw = job.get("active_hours")
+                window = None
+                if window_raw:
+                    try:
+                        window = parse_active_hours(window_raw)
+                    except ValueError:
+                        logger.warning(
+                            "cron job has invalid stored active_hours %r "
+                            "(job id=%s); treating as unrestricted",
+                            window_raw,
+                            job.get("id"),
+                        )
+                if window is not None and not is_within_active_hours(
+                    window[0], window[1], self._now_fn()
+                ):
+                    logger.info(
+                        "cron job skipped: outside active hours %s "
+                        "(job id=%s title=%r)",
+                        window_raw,
+                        job.get("id"),
+                        job.get("title"),
+                    )
+                    if str(job.get("schedule_type")) == "once":
+                        try:
+                            self.store.record_cron_run(
+                                job["id"], SKIPPED_OUTSIDE_ACTIVE_HOURS
+                            )
+                        except Exception:
+                            logger.exception(
+                                "cron scheduler could not record skipped run "
+                                "(job id=%s)",
+                                job.get("id"),
+                            )
+                    continue
                 try:
                     if winsound is not None:
                         try:

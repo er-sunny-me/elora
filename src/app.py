@@ -3683,6 +3683,7 @@ def make_http_handler(backend: RosePcBackend):
                 auto_exec = bool(body.get("autoExecute", False))
                 action_type = str(body.get("actionType", "agent") or "agent")
                 action_target = str(body.get("actionTarget", "") or "")
+                active_hours = str(body.get("activeHours") or "").strip() or None
                 try:
                     res = backend.memory_store.create_cron_job(
                         title=title,
@@ -3692,6 +3693,7 @@ def make_http_handler(backend: RosePcBackend):
                         auto_execute=auto_exec,
                         action_type=action_type,
                         action_target=action_target,
+                        active_hours=active_hours,
                     )
                     backend._broadcast({"type": "data_changed"})
                     self._send_json(200, res)

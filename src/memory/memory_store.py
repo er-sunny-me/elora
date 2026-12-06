@@ -1,6 +1,7 @@
 from contextlib import contextmanager
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -15,6 +16,11 @@ import numpy as np
 
 from src.intelligence.schema import backup_database_before_migration, ensure_intelligence_schema
 from src.core.workspace_manager import get_workspace_paths
+from src.memory.active_hours import (
+    format_active_hours,
+    is_minute_in_window,
+    parse_active_hours,
+)
 
 LEGACY_DB_PATH = os.path.join(os.path.expanduser("~"), ".gema_pc", "gema_memory.db")
 LEGACY_ROSE_DB_PATH = os.path.join(os.path.expanduser("~"), ".rose_pc", "rose_memory.db")
@@ -228,6 +234,102 @@ def compute_next_run_ms(schedule_type: str, schedule_value: str, now_ms: Optiona
     raise ValueError(f"Unknown schedule_type: {schedule_type}")
 
 
+def can_schedule_reach_active_hours(
+    schedule_type: str,
+    schedule_value: str,
+    start_min: int,
+    end_min: int,
+    now_ms: Optional[int] = None,
+) -> bool:
+    """Can this schedule EVER fire inside the active-hours window?
+
+    Creation-time guard (OpenClaw's ``canCronScheduleReachActiveHours``,
+    adapted to Elora's schedule kinds): refuse a job whose occurrences
+    can never land inside its window, instead of creating a job that
+    silently never fires. Days (dom/mon/dow) only remove days, never add
+    clock slots, so only the clock pattern matters.
+
+    - daily / once-with-a-clock-time: that one clock time must be inside.
+    - once relative ("in 10m"): True — it fires once, soon; the
+      scheduler's fire-time check decides.
+    - interval: simulate occurrences from the first run (anchor = creation
+      time) for one full phase cycle — the minute-of-day repeats every
+      86400000/gcd(period, 86400000) steps, at most 17280 (the interval is
+      at least 5s), so the loop is bounded and exact. Note the poll loop
+      advances from poll time, not a fixed anchor, so phase can drift by
+      seconds per occurrence — this is a creation-time guard, not a
+      guarantee.
+    - cron: any (hour, minute) slot of the expression inside the window.
+    """
+    st = _normalize_schedule_type(schedule_type)
+    sv = schedule_value.strip()
+    now = now_ms or int(time.time() * 1000)
+
+    if st == "daily":
+        m = re.match(r"^(\d{1,2}):(\d{2})$", sv)
+        if not m:
+            raise ValueError(f"Invalid daily time (expected HH:MM): {sv}")
+        hh, mm = int(m.group(1)), int(m.group(2))
+        if hh > 23 or mm > 59:
+            raise ValueError(f"Invalid daily time (expected HH:MM): {sv}")
+        return is_minute_in_window(hh * 60 + mm, start_min, end_min)
+
+    if st == "once":
+        dur_re = re.compile(
+            r"^(?:(?:in|after|every)\s+)?(\d+)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)?$",
+            re.IGNORECASE,
+        )
+        rel = dur_re.match(sv)
+        if rel and rel.group(2):
+            return True
+        hm = re.match(r"^(\d{1,2}):(\d{2})$", sv)
+        if hm:
+            hh, mm = int(hm.group(1)), int(hm.group(2))
+            if hh > 23 or mm > 59:
+                raise ValueError(f"Invalid one-time schedule: {sv}")
+            return is_minute_in_window(hh * 60 + mm, start_min, end_min)
+        for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M:%S"):
+            try:
+                dt = datetime.strptime(sv, fmt)
+                return is_minute_in_window(dt.hour * 60 + dt.minute, start_min, end_min)
+            except ValueError:
+                pass
+        raise ValueError(f"Invalid one-time schedule: {sv}")
+
+    if st == "interval":
+        first = compute_next_run_ms("interval", sv, now)
+        period_ms = first - now
+        # Minute-of-day repeats every 86400000/gcd(period, day) steps;
+        # that cycle is at most 17280 (period >= 5s), so this is bounded
+        # and sees every minute-of-day the job can ever hit — including
+        # whole-day multiples, whose every occurrence shares one clock time.
+        cycle = 86400000 // math.gcd(period_ms, 86400000)
+        t = first
+        for _ in range(min(cycle, 20000)):
+            dt = datetime.fromtimestamp(t / 1000.0)
+            if is_minute_in_window(dt.hour * 60 + dt.minute, start_min, end_min):
+                return True
+            t += period_ms
+        return False
+
+    if st == "cron":
+        parts = sv.split()
+        if len(parts) != 5:
+            raise ValueError(f"Cron must have 5 fields (min hour dom mon dow): {sv}")
+        m_f, h_f = parts[0], parts[1]
+        for h in range(24):
+            if not _match_cron_field(h_f, h):
+                continue
+            for minute in range(60):
+                if _match_cron_field(m_f, minute) and is_minute_in_window(
+                    h * 60 + minute, start_min, end_min
+                ):
+                    return True
+        return False
+
+    raise ValueError(f"Unknown schedule_type: {schedule_type}")
+
+
 class MemoryVectorStore:
     def __init__(self, db_path: Optional[str] = None, api_key_getter=None):
         self.db_path = db_path if db_path is not None else get_workspace_paths()["db_path"]
@@ -287,6 +389,7 @@ class MemoryVectorStore:
                     auto_execute INTEGER NOT NULL DEFAULT 0,
                     action_type TEXT NOT NULL DEFAULT 'agent',
                     action_target TEXT NOT NULL DEFAULT '',
+                    active_hours TEXT,
                     created_at INTEGER NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS cron_runs (
@@ -319,6 +422,13 @@ class MemoryVectorStore:
                     conn.execute(f"ALTER TABLE cron_jobs ADD COLUMN {col} TEXT NOT NULL DEFAULT {default}")
                 except sqlite3.OperationalError:
                     pass
+            # Active-hours window (Run 80, OpenClaw cron activeHours):
+            # nullable TEXT "HH:MM-HH:MM"; NULL = no restriction. Pre-existing
+            # DBs gain the column with no data loss; old rows stay unrestricted.
+            try:
+                conn.execute("ALTER TABLE cron_jobs ADD COLUMN active_hours TEXT")
+            except sqlite3.OperationalError:
+                pass
             # Last-touch tracking (recall decay): pre-existing DBs gain the
             # column with no data loss; backfill from updated_at so old rows
             # decay from their last save, not from epoch.
@@ -811,15 +921,31 @@ class MemoryVectorStore:
         auto_execute: bool = False,
         action_type: str = "agent",
         action_target: str = "",
+        active_hours: Optional[str] = None,
     ) -> Dict[str, Any]:
         now_ms = int(time.time() * 1000)
         norm_type = _normalize_schedule_type(schedule_type)
         next_run = compute_next_run_ms(norm_type, schedule_value, now_ms)
+        # Active-hours window (Run 80, OpenClaw cron activeHours): validated
+        # here, before the row exists, so a bad window or a schedule that
+        # can never land inside it is refused instead of creating a job
+        # that silently never fires. Stored normalized ("08:00-22:00").
+        window = parse_active_hours(active_hours)
+        if window is not None and not can_schedule_reach_active_hours(
+            norm_type, schedule_value, window[0], window[1], now_ms
+        ):
+            raise ValueError(
+                f"Schedule {schedule_value!r} can never fire inside active hours "
+                f"{format_active_hours(window[0], window[1])!r}"
+            )
+        stored_window = (
+            format_active_hours(window[0], window[1]) if window is not None else None
+        )
         with self._lock, self._connect() as conn:
             cur = conn.execute(
                 """
-                INSERT INTO cron_jobs (title, instruction, schedule_type, schedule_value, next_run_at, enabled, auto_execute, action_type, action_target, created_at)
-                VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+                INSERT INTO cron_jobs (title, instruction, schedule_type, schedule_value, next_run_at, enabled, auto_execute, action_type, action_target, active_hours, created_at)
+                VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
                 """,
                 (
                     title.strip(),
@@ -830,6 +956,7 @@ class MemoryVectorStore:
                     1 if auto_execute else 0,
                     (action_type or "agent").strip(),
                     (action_target or "").strip(),
+                    stored_window,
                     now_ms,
                 ),
             )
@@ -840,6 +967,7 @@ class MemoryVectorStore:
             "title": title,
             "nextRunAt": next_run,
             "nextRunFormatted": datetime.fromtimestamp(next_run / 1000.0).strftime("%Y-%m-%d %H:%M:%S"),
+            "activeHours": stored_window,
         }
 
     def list_cron_jobs(self, include_disabled: bool = True) -> List[Dict[str, Any]]:
