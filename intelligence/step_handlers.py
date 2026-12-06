@@ -1210,6 +1210,34 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
     needs the "verb" return as well as the backward-rule exception,
     because the follower checks below only know listed verbs.
 
+    Run 57: the shape rules' verb slot is validated (Run 56
+    limitation (9)) — "The former beats the latter, and with the
+    former comes the prize." landed shared-"both" instead of side A:
+    the conjunction "and" read as the verb slot of the Run 52 rule
+    and the latter misread as a second subject. Three guards, one
+    idea: a word that cannot be a verb can never be the verb slot.
+    (1) The slot itself holds a conjunction or discourse adverb —
+    the prepositional rule requires its first word not to be one of
+    ``_FRONTED_DATIVE_LEADERS``. (2) The pointer is already the
+    direct object of the clause before it — the word right before
+    "the <pointer>" is a verb, listed or unknown (the verb list
+    cannot know every verb, Run 41), so any word that is none of
+    the things the gate knows counts; a leader, a preposition, a
+    preceder, another pointer word or "the" before the pointer does
+    not. (3) A parenthetical "[leader] <preposition> the <pointer>"
+    after the pointer is skipped, so a subject-waiting pointer
+    reads the verb after it closes ("The former, and with the
+    latter, wins the prize." — the former reads "wins") — gated
+    on (2), so an object pointer never reads the verb after the
+    phrase. The adverb leaders ("still", "also", ...) are skipped
+    before the rules run, so they reach the direct-object rule
+    instead — the prior-object guard is what catches them, and the
+    leader check is scoped to the prepositional rule so the
+    compound subject ("The former and the latter win the prize.")
+    still reads shared-"both". The clause-boundary cut keeps the
+    guard inside its own sentence, so "X beats Y. The latter
+    outshines the other." still lands on B.
+
     A parenthetical contrast is skipped: in "The latter, unlike the
     former, is faster." the word after "the latter" is "unlike", but the
     pointer's real follower is the verb after the parenthetical closes
@@ -1464,6 +1492,62 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
         and words_after[4] in _POINTER_WORDS
     ):
         words_after = _skip_pointer_adverbs(words_after[5:])
+    # Run 57: the shape rules below prove the pointer is the
+    # subject from the sentence's shape — but the shape is only
+    # proof when the pointer is not already the direct object of
+    # the clause before it. The word right before "the <pointer>"
+    # is a verb — and the verb list cannot know every verb
+    # (Run 41), so ANY word that is none of the things the gate
+    # knows counts: a listed verb ("beats") and an unknown one
+    # ("trounces") alike. A leader before the pointer does NOT
+    # count — it joins, so "It is cheap, and the latter
+    # contrasts with the former." is still side B (the latter
+    # IS the subject there); a preposition or preceder was
+    # already returned as "preceded" above, another pointer word
+    # cannot be a verb, and "the" means the pointer opens its
+    # clause ("The latter, with the former, wins." stays B —
+    # the Run 52 repair). The text is cut at the last clause
+    # boundary (``[.!?;:]`` — the Run 55 colon precedent, the
+    # Run 56 sentence precedent), so a word in an earlier
+    # sentence ("X beats Y. The latter outshines the other.")
+    # or a label ("Note: the latter contrasts with the
+    # former.") never counts as the verb before this pointer.
+    # The one boolean gates the parenthetical skip below and both
+    # shape rules, so they can never disagree about what the
+    # pointer is.
+    _clause_before = re.split(r"[.!?;:]", text[: match.start()])[-1]
+    _words_in_clause = re.findall(r"[a-z0-9]+", _clause_before)
+    _pointer_is_prior_object = (
+        len(_words_in_clause) >= 1
+        and _words_in_clause[-1] not in _FRONTED_DATIVE_LEADERS
+        and _words_in_clause[-1] not in _POINTER_PREPOSITIONS
+        and _words_in_clause[-1] not in _POINTER_PRECEDERS
+        and _words_in_clause[-1] not in _POINTER_WORDS
+        and _words_in_clause[-1] != "the"
+    )
+    # Run 57: a parenthetical "[leader] <preposition> the
+    # <pointer>" after the pointer is skipped the way the contrast
+    # phrases above are — the pointer's real follower is the verb
+    # after it closes ("The former, and with the latter, wins the
+    # prize." — the former reads "wins", not the shape). Gated on
+    # the guard above: a pointer that already has its verb must
+    # not read the verb after the phrase either ("The former
+    # beats the latter, and with the former comes the prize." —
+    # the latter is the object of "beats"; "comes" belongs to the
+    # former). Up to two adverbs may sit between leader and
+    # preposition ("and clearly with the latter"), skipped with
+    # the Run 42 discipline; the "other" counts as the pointer
+    # here, the same as in the shape rules below.
+    _lead = words_after[1:] if words_after and words_after[0] in _FRONTED_DATIVE_LEADERS else words_after
+    _lead = _skip_pointer_adverbs(_lead)
+    if (
+        not _pointer_is_prior_object
+        and len(_lead) >= 3
+        and _lead[0] in _POINTER_PREPOSITIONS
+        and _lead[1] == "the"
+        and (_lead[2] in _POINTER_WORDS or _lead[2] in ("other", "others"))
+    ):
+        words_after = _skip_pointer_adverbs(_lead[3:])
     if words_after:
         stems = _word_stems(words_after[0])
         if stems & _POINTER_VERBS:
@@ -1484,10 +1568,18 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
         # hold. An adverb between pointer and verb no longer blocks
         # the rule (Run 42): it is skipped above, so "The latter
         # clearly outshines the other." reads the shape on "outshines".
+        # Run 57: the shape rules below prove the pointer is the
+        # subject from the sentence's shape — but only when the
+        # pointer is not already the direct object of the clause
+        # before it (``_pointer_is_prior_object``, computed above
+        # with the parenthetical skip). Both rules share the one
+        # boolean, so they can never disagree about what the
+        # pointer is.
         if (
             len(words_after) >= 3
             and words_after[1] == "the"
             and (words_after[2] in _POINTER_WORDS or words_after[2] in ("other", "others"))
+            and not _pointer_is_prior_object
         ):
             return "verb"
         # Structural rule, prepositional object (Run 52): the same
@@ -1508,12 +1600,31 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
         # The Run 39 leak controls still hold: a noun in the
         # follower slot ("CEO", "step") never reaches this branch,
         # because the verb/noun checks above already returned "".
+        # Run 57: the verb slot itself is validated too — a
+        # conjunction or discourse adverb (``_FRONTED_DATIVE_LEADERS``)
+        # can never be a verb, so [leader, preposition, "the",
+        # pointer] is never a verb phrase of this pointer ("The
+        # former beats the latter, and with the former comes the
+        # prize." — the Run 56 pin: the conjunction "and" read as
+        # the verb slot and the latter misread as a second subject).
+        # Scoped to this rule on purpose: in the direct-object rule
+        # above the same word joins two subjects ("The former and
+        # the latter win the prize." is shared-"both", and the
+        # leader is doing that joining, not pretending to be a
+        # verb — pinned by test). The adverb leaders never reach
+        # this check — the initial skip above already read through
+        # them ("still with the former" fires the rule above, not
+        # this one) — so the check only ever sees the pure
+        # conjunctions and discourse markers that can never be a
+        # verb before a preposition.
         rest = _skip_pointer_adverbs(words_after[1:])
         if (
             len(rest) >= 3
+            and words_after[0] not in _FRONTED_DATIVE_LEADERS
             and rest[0] in _POINTER_PREPOSITIONS
             and rest[1] == "the"
             and (rest[2] in _POINTER_WORDS or rest[2] in ("other", "others"))
+            and not _pointer_is_prior_object
         ):
             return "verb"
     # No follower proved the pointer a side, and the preceder check at

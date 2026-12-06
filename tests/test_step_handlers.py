@@ -3111,19 +3111,397 @@ class TestCompareHandlers(unittest.TestCase):
             ),
             "a",
         )
-        # Pre-existing hole, pinned for the next run (not this
-        # one): the Run 52 shape rule reads "and with the former"
-        # as a verb phrase of the latter — the verb slot in that
-        # rule is never validated, so the latter misreads as a
-        # second subject and the fact lands shared-"both" instead
-        # of side A.
+        # Run 57: the Run 56 pin, fixed — the Run 52 shape rule
+        # read "and with the former" as a verb phrase of the
+        # latter, so the latter misread as a second subject and
+        # the fact landed shared-"both". The verb slot is now
+        # validated (leader check + prior-object guard), so the
+        # latter stays the object of "beats" and the fact lands
+        # on side A.
         self.assertEqual(
             _fact_side_detail(
                 "The former beats the latter, and with the former comes the prize.",
                 "Gemini 4",
                 "Claude Opus",
             ),
-            ("shared", "both"),
+            ("a", "pronoun"),
+        )
+
+    def test_fact_side_shape_rule_verb_slot(self):
+        # Run 57: the Run 56 pin — the shape rules' verb slot is
+        # validated now. "The former beats the latter, and with the
+        # former comes the prize." was shared-"both": the conjunction
+        # "and" read as the verb slot of the Run 52 rule and the
+        # latter misread as a second subject. The probe measured all
+        # 13 leaders, both directions, all four prepositions, the
+        # adverb variants and the unknown-verb preceders shared-"both"
+        # before the change (/tmp/probe_run57_shape_verb_slot.py,
+        # /tmp/probe_run57b_trace.py, /tmp/probe_run57c_edges.py,
+        # /tmp/probe_run57d_skip.py).
+        for leader in (
+            "and", "but", "so", "then", "also", "yet", "however",
+            "still", "now", "well", "even", "just", "only",
+        ):
+            self.assertEqual(
+                _fact_side(
+                    f"The former beats the latter, {leader} with the former comes the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "a",
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"The latter beats the former, {leader} with the latter comes the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "b",
+            )
+        self.assertEqual(
+            _fact_side_detail(
+                "The former beats the latter, and with the former comes the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            ("a", "pronoun"),
+        )
+        self.assertEqual(
+            _fact_side_detail(
+                "The latter beats the former, and with the latter comes the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            ("b", "pronoun"),
+        )
+        # The other prepositions take the same guard, "to" included
+        # (a fronted dative behind a leader, not an object):
+        for prep, verb in (("from", "comes"), ("against", "comes"), ("to", "belongs")):
+            self.assertEqual(
+                _fact_side(
+                    f"The former beats the latter, and {prep} the former {verb} the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "a",
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"The latter beats the former, and {prep} the latter {verb} the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "b",
+            )
+        # An adverb between the leader and the preposition, and one
+        # between the pointer and its verb, both read through:
+        self.assertEqual(
+            _fact_side(
+                "The former beats the latter, and clearly with the former comes the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former beats the latter, and with the former clearly comes the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        # Ordinals get the same guard ("beats" is the marker, so
+        # context holds; "belongs" is one too, Run 53):
+        self.assertEqual(
+            _fact_side(
+                "The first beats the second, and with the first comes the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The second beats the first, and with the second comes the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The first beats the second, and to the first belongs the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        # An unknown verb before the pointer counts too — the verb
+        # list cannot know every verb (Run 41), so any word that is
+        # none of the things the gate knows is read as the verb:
+        self.assertEqual(
+            _fact_side(
+                "The former trounces the latter, and with the former comes the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former trounces the latter, still with the former comes the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former eclipses the latter, and with the former comes the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        # The same hole in the direct-object rule: a two-clause
+        # fact whose second clause re-states the first subject.
+        self.assertEqual(
+            _fact_side(
+                "The former beats the latter and the former wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former beats the latter, and the former wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The latter beats the former and the latter wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        # "the other" in the shape is not a resolvable pointer, so
+        # its win does not attribute to a side — the only resolved
+        # subject is the former:
+        self.assertEqual(
+            _fact_side(
+                "The former beats the latter and the other wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former beats the latter, and with the other comes the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        # A repeat pointer's second clause is invisible by design
+        # (only the first occurrence is evaluated) — the "both" it
+        # used to give was the shape rule reading the second
+        # occurrence's words as the first pointer's object:
+        self.assertEqual(
+            _fact_side(
+                "The former beats the latter, and the latter wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former beats the latter, with the latter winning the race.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The first beats the second, and the second wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        # The compound subject still reads shared-"both": the leader
+        # there joins two subjects, it does not pretend to be a verb.
+        self.assertEqual(
+            _fact_side(
+                "The former and the latter win the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The latter and the former win the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        # The parenthetical "[leader] with the <pointer>" is skipped,
+        # so a subject-waiting pointer reads the verb after it closes
+        # — the former reads "wins" here, not the shape:
+        self.assertEqual(
+            _fact_side(
+                "The former, and with the latter, wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The latter, and with the former, wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former, and clearly with the latter, wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former, and with the latter, clearly wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former, and with the other, wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        # The bare parenthetical without a leader reads the same way:
+        self.assertEqual(
+            _fact_side(
+                "The former with the latter wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The latter with the former wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        # The clause-boundary cut: a word in an earlier sentence, or
+        # a label before a colon, never counts as the verb before
+        # this pointer — but two sentences with two subjects still
+        # read shared-"both" (the Run 56 way).
+        self.assertEqual(
+            _fact_side(
+                "X beats Y. The latter outshines the other.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "Note: the latter contrasts with the former.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The guide ships. The former contrasts with the latter.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former is slow. The latter contrasts with the former.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        # A leader before the pointer does NOT make it an object —
+        # it joins, so a subject after "and" still reads its verb:
+        self.assertEqual(
+            _fact_side(
+                "It is cheap, and the latter contrasts with the former.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        # Two-leader stacks already failed closed before this run
+        # (the second leader is not a preposition, so the shape
+        # never fired) — pinned so the new skip cannot change them:
+        self.assertEqual(
+            _fact_side(
+                "The former beats the latter, and so with the former comes the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former beats the latter, and then with the former comes the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        # A bare fragment after the parenthetical has no verb to
+        # read — shared, the safe direction:
+        self.assertEqual(
+            _fact_side(
+                "The former, and with the latter.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        # Residual edge, pinned (safe direction): the listed-verb
+        # path has no such guard — "beats the latter wins" still
+        # reads the dangling verb as the latter's own subject. A
+        # direct-object backward rule is a separate run's job, not
+        # this one's.
+        self.assertEqual(
+            _fact_side(
+                "The former beats the latter wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
         )
 
     def test_fact_side_fronted_dative_comma_lead_in(self):
@@ -4262,6 +4640,62 @@ class TestCompareHandlers(unittest.TestCase):
         self.assertEqual(kind("The former, unlike the latter, is faster.", "former"), "verb")
         # No follower at all (pointer ends the fact) is not a pointer.
         self.assertEqual(kind("Compare the former.", "former"), "")
+        # Run 57: the shape rules' verb slot is validated. A pointer
+        # that is already the direct object of the clause before it
+        # is not resurrected as a subject by a following shape — the
+        # word before "the <pointer>" is a verb, listed ("beats")
+        # or unknown ("trounces"), and a conjunction in the verb
+        # slot ("and with the former") is a new clause, not a verb
+        # phrase. The adverb leaders reach the direct-object rule
+        # instead (they are skipped first), and the same guard
+        # catches them there.
+        self.assertEqual(
+            kind("The former beats the latter, and with the former comes the prize.", "latter"), ""
+        )
+        self.assertEqual(
+            kind("The former beats the latter, and with the former comes the prize.", "former"),
+            "verb",
+        )
+        self.assertEqual(
+            kind("The former beats the latter, still with the former comes the prize.", "latter"),
+            "",
+        )
+        self.assertEqual(
+            kind("The former trounces the latter, and with the former comes the prize.", "latter"),
+            "",
+        )
+        self.assertEqual(
+            kind("The former beats the latter and the former wins.", "latter"), ""
+        )
+        self.assertEqual(
+            kind("The former beats the latter, and with the other comes the prize.", "latter"), ""
+        )
+        # The parenthetical skip: a subject-waiting pointer reads
+        # the verb after "[leader] with the <pointer>" closes.
+        self.assertEqual(
+            kind("The former, and with the latter, wins the prize.", "former"), "verb"
+        )
+        self.assertEqual(
+            kind("The former, and clearly with the latter, wins the prize.", "former"), "verb"
+        )
+        self.assertEqual(kind("The former with the latter wins.", "former"), "verb")
+        self.assertEqual(kind("The latter with the former wins.", "latter"), "verb")
+        # The clause-boundary cut: a word in an earlier sentence,
+        # or a label before a colon, never counts as the verb
+        # before this pointer.
+        self.assertEqual(kind("X beats Y. The latter outshines the other.", "latter"), "verb")
+        self.assertEqual(kind("Note: the latter contrasts with the former.", "latter"), "verb")
+        # A leader before the pointer joins, it does not make it
+        # an object — the subject after "and" still reads its verb.
+        self.assertEqual(
+            kind("It is cheap, and the latter contrasts with the former.", "latter"), "verb"
+        )
+        # The genuine shape rules are untouched: a listed verb, an
+        # unknown verb and a prepositional object still prove the
+        # pointer is the subject when it is not already an object.
+        self.assertEqual(kind("The former contrasts with the latter.", "former"), "verb")
+        self.assertEqual(kind("The latter outshines the other.", "latter"), "verb")
+        self.assertEqual(kind("The former hugs the latter.", "former"), "verb")
 
     def test_word_stems_units(self):
         self.assertIn("write", _word_stems("writes"))
@@ -5718,6 +6152,46 @@ class TestCompareHandlers(unittest.TestCase):
         )
         self.assertEqual(
             out["sideBFacts"][1]["fact"], "In the end, with the latter, comes the prize."
+        )
+        self.assertEqual(out["sharedFacts"][0]["fact"], "It does something.")
+        self.assertEqual(out["confidence"], 0.7)
+
+    def test_compare_items_shape_rule_verb_slot_pointer_facts(self):
+        # Run 57, end to end: a two-clause fact whose second clause
+        # re-states the first subject lands on that subject through
+        # level 2, no embedder needed. Before Run 57 both facts
+        # landed shared-"both" (probe-measured).
+        facts = {
+            "facts": [
+                {"fact": "Gemini 4 is fast and cheap.", "source": "Gemini 4 speed"},
+                {"fact": "Claude Opus writes careful code.", "source": "Claude Opus coding"},
+                {
+                    "fact": "The former beats the latter, and with the former comes the prize.",
+                    "source": "AI news roundup",
+                },
+                {
+                    "fact": "The latter beats the former, and with the latter comes the prize.",
+                    "source": "AI news roundup",
+                },
+                {"fact": "It does something.", "source": "AI news roundup"},
+            ],
+            "factCount": 5,
+        }
+        out = self.registry.default_handler(
+            "compare_items",
+            _threaded_input(
+                "Compare Gemini 4 with Claude Opus — sort the gathered facts by side",
+                {"extract_facts": facts},
+            ),
+        )
+        self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (2, 2, 1))
+        self.assertEqual(
+            out["sideAFacts"][1]["fact"],
+            "The former beats the latter, and with the former comes the prize.",
+        )
+        self.assertEqual(
+            out["sideBFacts"][1]["fact"],
+            "The latter beats the former, and with the latter comes the prize.",
         )
         self.assertEqual(out["sharedFacts"][0]["fact"], "It does something.")
         self.assertEqual(out["confidence"], 0.7)
