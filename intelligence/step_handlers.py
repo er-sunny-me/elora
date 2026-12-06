@@ -318,6 +318,37 @@ _POINTER_PRECEDERS = frozenset({
     "contrast", "opposed",
 })
 
+# Multi-word contrast phrases (Run 64): the same phrases the preceder
+# check and the forward skip already name (Runs 46-52), named once
+# here so the parenthetical skip, the preceder check and the forward
+# skip cannot drift apart — a phrase added to one and not the others
+# would leave a residual in exactly one position. The three-word
+# phrases are the substitution / preference / contrast family ("in
+# place of", "in lieu of", "in preference to", "in favour/favor of",
+# "as opposed to", "in contrast to/with", "in comparison to/with");
+# the two-word phrases are the ones whose first word is already a
+# preceder ("compared with/to") or whose pair the preceder check
+# already names ("instead of" — Run 58). Lists, not tuples, so the
+# ``words[-3:] in ...`` / ``words[0:3] in ...`` checks below keep
+# working unchanged.
+_POINTER_CONTRAST_PHRASES_3 = (
+    ["in", "place", "of"],
+    ["in", "lieu", "of"],
+    ["in", "preference", "to"],
+    ["in", "favour", "of"],
+    ["in", "favor", "of"],
+    ["as", "opposed", "to"],
+    ["in", "contrast", "to"],
+    ["in", "contrast", "with"],
+    ["in", "comparison", "to"],
+    ["in", "comparison", "with"],
+)
+_POINTER_CONTRAST_PHRASES_2 = (
+    ["compared", "with"],
+    ["compared", "to"],
+    ["instead", "of"],
+)
+
 # Prepositions through which a comparison verb takes its object
 # (Run 52): "contrasts with the latter", "differs from the latter",
 # "competes against the latter", "compares to the latter". A pointer
@@ -721,12 +752,50 @@ _FRONTED_WITH_BARE_OBJECT_DENY = (
 # over "vs", so the marker and the gate cannot drift apart. The
 # comma after the verb is already consumed by the verb slot's
 # ``[,;]?``; the parenthetical carries its own closing ``[,;]?``.
-# A multi-word parenthetical ("in contrast to the former") is not
-# covered — the gate does not skip it either, in either position.
+# Run 64: the head may be a multi-word phrase ("in contrast to the
+# former", "compared with the former", "instead of the former") and
+# the contrast may name "the other" ("unlike the other") — the
+# head alternation is built from the same phrase sets the kind gate
+# consults (``_POINTER_CONTRAST_PHRASES_3`` /
+# ``_POINTER_CONTRAST_PHRASES_2`` / ``_POINTER_PRECEDERS``), longest
+# first so "in contrast to" wins over "contrast" and "compared
+# with" over "compared", so the marker and the gate cannot drift
+# apart again. Without it ordinals stayed shared in the multi-word
+# forms while pronouns landed (the Run 61/62 gap pattern) — "in"
+# is on the bare-object denylist, so the bare-object arm could not
+# rescue them either.
+_FRONTED_WITH_PARENTHETICAL_HEAD = (
+    r"(?:"
+    + "|".join(
+        sorted(
+            [r"\s+".join(phrase) for phrase in _POINTER_CONTRAST_PHRASES_3]
+            + [r"\s+".join(phrase) for phrase in _POINTER_CONTRAST_PHRASES_2]
+            + sorted(_POINTER_PRECEDERS),
+            key=len,
+            reverse=True,
+        )
+    )
+    + r")"
+)
 _FRONTED_WITH_PARENTHETICAL = (
-    r"(?:\s*(?:"
-    + "|".join(sorted(_POINTER_PRECEDERS, key=len, reverse=True))
-    + r")\s+the\s+(?:former|latter|first|second)[,;]?)?"
+    r"(?:\s*"
+    + _FRONTED_WITH_PARENTHETICAL_HEAD
+    + r"\s+the\s+(?:former|latter|first|second|other)[,;]?)?"
+)
+# Run 64: the same parenthetical may sit between the pointer and its
+# verb ("And with the second, in contrast to the first, comes the
+# prize.") — the marker needs the slot there too, or ordinals stay
+# shared in the pre-verb position while pronouns land. It sits after
+# the pre-verb adverb group and before the verb slot, with a second
+# adverb group after it — the same order the gate reads (adverbs,
+# then the parenthetical, then adverbs again). The trailing ``\s*``
+# is the slot's own: the post-verb slot's closing comma is followed
+# by the second adverb group's ``\s+`` / the object's ``\s+``, but
+# here the verb follows directly. The kind gate still does the
+# attributing, so a marker that fires where the gate fails closed
+# changes nothing.
+_FRONTED_WITH_PRE_VERB_PARENTHETICAL = (
+    _FRONTED_WITH_PARENTHETICAL + r"\s*"
 )
 _COMPARATIVE_MARKERS = (
     r"\bthan\b",
@@ -887,6 +956,10 @@ _COMPARATIVE_MARKERS = (
     # marker that fires where the gate fails closed changes nothing.
     r"\bwith\s+the\s+(?:first|second)[,;]?\s+(?:"
     + _FRONTED_WITH_ADVERB
+    + r"[,;]?\s+){0,2}"
+    + _FRONTED_WITH_PRE_VERB_PARENTHETICAL
+    + r"(?:"
+    + _FRONTED_WITH_ADVERB
     + r"[,;]?\s+){0,2}(?!the\b|a\b|an\b)[a-z]+[,;]?(?:\s+"
     + _FRONTED_WITH_ADVERB
     + r"[,;]?){0,2}"
@@ -895,6 +968,10 @@ _COMPARATIVE_MARKERS = (
     + _FRONTED_WITH_ADVERB
     + r"[,;]?){0,2}\s+(?:the|a|an)\s+[a-z]+\b",
     r"\bwith\s+the\s+(?:first|second)[,;]?\s+(?:"
+    + _FRONTED_WITH_ADVERB
+    + r"[,;]?\s+){0,2}"
+    + _FRONTED_WITH_PRE_VERB_PARENTHETICAL
+    + r"(?:"
     + _FRONTED_WITH_ADVERB
     + r"[,;]?\s+){0,2}(?!the\b|a\b|an\b)[a-z]+[,;]?(?:\s+"
     + _FRONTED_WITH_ADVERB
@@ -1054,6 +1131,19 @@ def _is_fronted_accompaniment_verb(word: str) -> bool:
         return False
     if word in _POINTER_PREPOSITIONS:
         return False
+    # Run 64: a word on the bare-object denylist cannot be the verb
+    # slot either — the set is curated as words that are not verbs
+    # (time/place adverbials, prepositions, pronouns, manner
+    # adjectives that complete a verb). Without this "of" reads as
+    # the verb and "the former" as its object, so a bare "instead
+    # of the former" parenthetical misreads as a whole clause about
+    # the pointer ("And with the latter, instead of the former." /
+    # "..., close behind." both landed on B — the Run 52 repair
+    # broken by one word). The marginal verb readings in the set
+    # ("clean", "last", "loose") are not comparison verbs, and the
+    # shapes they would need are not comparison facts.
+    if word in _FRONTED_ACCOMPANIMENT_NON_NOUNS:
+        return False
     if word in ("the", "a", "an"):
         return False
     if word in _LY_NON_ADVERBS:
@@ -1099,6 +1189,54 @@ def _is_bare_accompaniment_noun(word: str) -> bool:
     return True
 
 
+def _skip_parenthetical_contrast(words: "list[str]") -> "list[str]":
+    """Skip one parenthetical contrast at the head of ``words`` (Run 64):
+    [single-word preceder | two/three-word contrast phrase] + "the" +
+    pointer/"other" — "unlike the former", "in contrast to the former",
+    "as opposed to the former", "compared with the former", "instead
+    of the former", "unlike the other". Adverbs are re-skipped after
+    it (Run 42 discipline), so "..., clearly comes ..." reads through.
+    At most ONE phrase is skipped — a doubled parenthetical ("unlike
+    the former, unlike the latter, ...") fails closed past it, the
+    Run 63 pin. The contrast names the other side either way, so "the
+    other" counts as the pointer here, the same as in the Run 57
+    parenthetical skip — the phrase is only ever ignored, never
+    attributed on. The three-word phrases are the same ones the
+    preceder check and the forward skip name (Runs 46-52), read from
+    ``_POINTER_CONTRAST_PHRASES_3`` / ``_POINTER_CONTRAST_PHRASES_2``
+    so the three sites cannot drift apart. Returns the input list
+    itself when nothing matches (so callers can tell by identity
+    whether a phrase was skipped) and a new list otherwise; the
+    input is never mutated."""
+    # Each arm requires a word after the phrase: a bare "[phrase] the
+    # [pointer]" with nothing after it is never skipped — the Run 41
+    # shape rule still needs to read it ("The former compared the
+    # latter." reads "verb" on "compared" + "the latter", and a skip
+    # here would empty the follower and lose the subject).
+    if (
+        len(words) >= 4
+        and words[0] in _POINTER_PRECEDERS
+        and words[1] == "the"
+        and (words[2] in _POINTER_WORDS or words[2] in ("other", "others"))
+    ):
+        return _skip_pointer_adverbs(words[3:])
+    if (
+        len(words) >= 5
+        and words[0:2] in _POINTER_CONTRAST_PHRASES_2
+        and words[2] == "the"
+        and (words[3] in _POINTER_WORDS or words[3] in ("other", "others"))
+    ):
+        return _skip_pointer_adverbs(words[4:])
+    if (
+        len(words) >= 6
+        and words[0:3] in _POINTER_CONTRAST_PHRASES_3
+        and words[3] == "the"
+        and (words[4] in _POINTER_WORDS or words[4] in ("other", "others"))
+    ):
+        return _skip_pointer_adverbs(words[5:])
+    return words
+
+
 def _is_fronted_accompaniment(words_after: "list[str]") -> bool:
     """True when the words after a pointer (adverbs already skipped,
     a parenthetical contrast already skipped — Run 54) read as a
@@ -1128,29 +1266,28 @@ def _is_fronted_accompaniment(words_after: "list[str]") -> bool:
         return False
     if not _is_fronted_accompaniment_verb(words_after[0]):
         return False
-    rest = _skip_pointer_adverbs(words_after[1:])
+    # Run 64: the parenthetical is tried BEFORE the adverbs are
+    # skipped — "instead" is an adverb in its own right, so the
+    # adverb skip would eat the head of "instead of the <pointer>"
+    # before the phrase is ever seen ("And with the second
+    # outshines, instead of the former, the prize." stayed shared
+    # on the kind, not the marker — "instead" is a marker itself,
+    # so context was never the gap). When no phrase is at the head,
+    # the adverbs are skipped and the phrase is tried once more —
+    # still at most one parenthetical in total, so a doubled
+    # parenthetical ("unlike the former, unlike the latter, ...")
+    # still fails closed past it, the Run 63 pin. Adverbs may sit
+    # on either side of the phrase, so they are re-skipped after it
+    # by the helper itself; a parenthetical with no object after it
+    # ("outshines, unlike the former.") still fails closed below,
+    # the same as a bare verb.
+    rest = words_after[1:]
+    skipped = _skip_parenthetical_contrast(rest)
+    if skipped is rest:
+        skipped = _skip_parenthetical_contrast(_skip_pointer_adverbs(rest))
+    rest = skipped
     if not rest:
         return False
-    # Run 63: a parenthetical contrast may sit between the verb and
-    # its object ("And with the second outshines, unlike the former,
-    # the prize.") — the same [preceder, "the", pointer] shape the
-    # pre-verb skip in ``_pointer_use_kind`` already skips (Run 54),
-    # now in the post-verb position. Adverbs may sit on either side
-    # of it, so they are re-skipped after it; a parenthetical with
-    # no object after it ("outshines, unlike the former.") still
-    # fails closed below, the same as a bare verb. A multi-word
-    # parenthetical ("in contrast to the former") is NOT skipped —
-    # the pre-verb skip does not cover it either, in either
-    # position, so it stays a consistent residual (pinned by test).
-    if (
-        len(rest) >= 3
-        and rest[0] in _POINTER_PRECEDERS
-        and rest[1] == "the"
-        and rest[2] in _POINTER_WORDS
-    ):
-        rest = _skip_pointer_adverbs(rest[3:])
-        if not rest:
-            return False
     if rest[0] in ("the", "a", "an"):
         return len(rest) >= 2
     return _is_bare_accompaniment_noun(rest[0])
@@ -1674,18 +1811,10 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
     # sibling Run 50 never added (the backward half already worked
     # via "contrast" in the preceders, so this entry is belt and
     # braces; the forward skip is the half that was missing).
-    if len(words_before) >= 3 and words_before[-3:] in (
-        ["in", "place", "of"],
-        ["in", "lieu", "of"],
-        ["in", "preference", "to"],
-        ["in", "favour", "of"],
-        ["in", "favor", "of"],
-        ["as", "opposed", "to"],
-        ["in", "contrast", "to"],
-        ["in", "contrast", "with"],
-        ["in", "comparison", "to"],
-        ["in", "comparison", "with"],
-    ):
+    # Run 64: the list lives in ``_POINTER_CONTRAST_PHRASES_3`` now
+    # (same ten phrases) so the preceder check, the forward skip
+    # and the parenthetical skip cannot drift apart.
+    if len(words_before) >= 3 and words_before[-3:] in _POINTER_CONTRAST_PHRASES_3:
         return "preceded"
     # The follower is read before the backward rule now (Run 54):
     # the fronted-"with" exception below needs it, and the
@@ -1695,14 +1824,25 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
     # discarding ``words_after`` — the preceder checks above still
     # run first, and every check below sees the same list as before.
     words_after = re.findall(r"[a-z0-9]+", text[match.end():])
-    words_after = _skip_pointer_adverbs(words_after)
-    if (
-        len(words_after) >= 4
-        and words_after[0] in _POINTER_PRECEDERS
-        and words_after[1] == "the"
-        and words_after[2] in _POINTER_WORDS
-    ):
-        words_after = _skip_pointer_adverbs(words_after[3:])
+    # Run 64: one parenthetical contrast is skipped here, whatever
+    # its shape — a single preceder ("unlike the former"), a
+    # multi-word phrase ("in contrast to the former", "compared
+    # with the former", "instead of the former") or "the other"
+    # ("unlike the other") — via the same helper the post-verb
+    # position in ``_is_fronted_accompaniment`` uses, so the two
+    # positions can never disagree. The skip runs before the
+    # backward rule below: without it the rule reads the pointer as
+    # the object of "with" and the fact stays shared. The phrase is
+    # tried before the adverbs are skipped, for the same reason as
+    # in ``_is_fronted_accompaniment`` — "instead" is an adverb
+    # too, so the adverb skip would eat the head of "instead of
+    # the <pointer>" and leave "of" to misread as the verb. When no
+    # phrase is at the head, the adverbs are skipped and the phrase
+    # is tried once more — still at most one parenthetical.
+    skipped = _skip_parenthetical_contrast(words_after)
+    if skipped is words_after:
+        skipped = _skip_parenthetical_contrast(_skip_pointer_adverbs(words_after))
+    words_after = skipped
     # Run 52: a pointer immediately after [word, preposition] is
     # the object of the clause before it — "contrasts with the
     # latter", "differs from the latter", "competes against the
@@ -1873,7 +2013,7 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
     # nothing, so the fact stayed shared).
     if (
         len(words_after) >= 5
-        and words_after[0:3] in (["in", "place", "of"], ["in", "lieu", "of"], ["in", "preference", "to"], ["in", "favour", "of"], ["in", "favor", "of"], ["as", "opposed", "to"], ["in", "contrast", "to"], ["in", "contrast", "with"], ["in", "comparison", "to"], ["in", "comparison", "with"])
+        and words_after[0:3] in _POINTER_CONTRAST_PHRASES_3
         and words_after[3] == "the"
         and words_after[4] in _POINTER_WORDS
     ):
@@ -2013,6 +2153,18 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
         and (_lead[2] in _POINTER_WORDS or _lead[2] in ("other", "others"))
     ):
         words_after = _skip_pointer_adverbs(_lead[3:])
+    # Run 64: a contrast phrase may follow the parenthetical just
+    # skipped ("The former, and with the latter, in contrast to the
+    # former, wins the prize.") — the verb after it is still this
+    # pointer's, so the phrase is skipped the same way, under the
+    # same gate. Without it the former reads nothing there and the
+    # fact stays shared, while the single-word twin ("..., unlike
+    # the former, wins ...") reads "wins" through the shape rule
+    # below. The same call also repairs the plain forward form
+    # ("The former, instead of the latter, wins." — the forward
+    # skip above names only the three-word phrases).
+    if not _pointer_is_prior_object:
+        words_after = _skip_parenthetical_contrast(words_after)
     if words_after:
         stems = _word_stems(words_after[0])
         if stems & _POINTER_VERBS:
