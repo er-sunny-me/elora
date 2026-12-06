@@ -2934,14 +2934,17 @@ class TestCompareHandlers(unittest.TestCase):
             ),
             "b",
         )
-        # Residual edges, pinned shared (safe direction): a comma
-        # right after the pointer closes the phrase, so a lead-in
-        # plus a parenthetical — in either order — fails closed.
+        # Run 56: the residual edges above are now fixed — the
+        # close guard reads the clause, not just the comma. A
+        # lead-in with no verb-less subject before "with" is only
+        # a pause or a parenthetical contrast, so the pointer reads
+        # its verb (Run 55 pins flipped — deliberate change,
+        # probe-measured in /tmp/probe_run56_close_guard.py).
         self.assertEqual(
             _fact_side(
                 "In the end, with the latter, comes the prize.", "Gemini 4", "Claude Opus"
             ),
-            "shared",
+            "b",
         )
         self.assertEqual(
             _fact_side(
@@ -2949,7 +2952,7 @@ class TestCompareHandlers(unittest.TestCase):
                 "Gemini 4",
                 "Claude Opus",
             ),
-            "shared",
+            "b",
         )
         self.assertEqual(
             _fact_side(
@@ -2957,7 +2960,170 @@ class TestCompareHandlers(unittest.TestCase):
                 "Gemini 4",
                 "Claude Opus",
             ),
-            "shared",
+            "b",
+        )
+        self.assertEqual(
+            _fact_side_detail(
+                "In the end, with the latter, comes the prize.", "Gemini 4", "Claude Opus"
+            ),
+            ("b", "pronoun"),
+        )
+        # Ordinals land behind the pause comma too — the marker
+        # pattern tolerates the comma now (Run 56), and the kind
+        # gate already read through it:
+        self.assertEqual(
+            _fact_side(
+                "In the end, with the second, comes the prize.", "Gemini 4", "Claude Opus"
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "Note: with the second, unlike the first, comes the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the second, clearly comes the prize.", "Gemini 4", "Claude Opus"
+            ),
+            "b",
+        )
+        # A finished clause before "with" makes it two clauses,
+        # comma or not — the Run 53 way:
+        self.assertEqual(
+            _fact_side_detail(
+                "The former wins, with the latter, comes the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            ("shared", "both"),
+        )
+        # A pointer in an earlier sentence never blocks a later
+        # fronted phrase:
+        self.assertEqual(
+            _fact_side(
+                "The former, slow and steady. In the end, with the latter, comes the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+
+    def test_fact_side_fronted_with_close_guard(self):
+        # Run 56: the close guard is shared by both halves now and
+        # reads the clause, not just the comma. A comma after the
+        # pointer closes the "with" phrase only when the clause
+        # before it already has a comparative pointer as its
+        # subject still waiting for its verb — the verb after the
+        # comma is that subject's. The probe measured the leader
+        # half shared-"both" and the repair "a" before the change
+        # (/tmp/probe_run56_close_guard.py, /tmp/probe_run56b_edges.py).
+        for leader in ("And", "But", "So", "Then", "Also", "Yet", "Only"):
+            self.assertEqual(
+                _fact_side(
+                    f"The former, {leader.lower()} with the latter, wins the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "a",
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"The latter, {leader.lower()} with the former, wins the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "b",
+            )
+        # The parenthetical-inside-parenthetical: the verb still
+        # belongs to the outer subject, even with a contrast
+        # parenthetical between the pointer and the verb.
+        self.assertEqual(
+            _fact_side(
+                "The former, and with the latter, unlike the former, wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The latter, and with the former, unlike the latter, wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        # Ordinals get the same guard:
+        self.assertEqual(
+            _fact_side(
+                "The first, and with the second, wins the prize.", "Gemini 4", "Claude Opus"
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The second, and with the first, wins the prize.", "Gemini 4", "Claude Opus"
+            ),
+            "b",
+        )
+        # A subject that already has its verb is a finished clause
+        # — the verb after the comma belongs to the pointer, so the
+        # fact reads both subjects:
+        self.assertEqual(
+            _fact_side_detail(
+                "The former wins, and with the latter, comes the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            ("shared", "both"),
+        )
+        self.assertEqual(
+            _fact_side_detail(
+                "The former is slow, with the latter, comes the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            ("shared", "both"),
+        )
+        # The Run 52 repair still holds behind the leader half too:
+        self.assertEqual(
+            _fact_side_detail(
+                "The former, and with the latter, wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            ("a", "pronoun"),
+        )
+        # Residual edges, pinned (safe direction): a garden-path
+        # comma + adverb after the pointer still fails to the
+        # earlier subject — "surprisingly comes the prize" reads
+        # like the repair, and the verb after it cannot be told
+        # from a transitive one without a bigger verb model.
+        self.assertEqual(
+            _fact_side(
+                "The former, with the latter, surprisingly, comes the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        # Pre-existing hole, pinned for the next run (not this
+        # one): the Run 52 shape rule reads "and with the former"
+        # as a verb phrase of the latter — the verb slot in that
+        # rule is never validated, so the latter misreads as a
+        # second subject and the fact lands shared-"both" instead
+        # of side A.
+        self.assertEqual(
+            _fact_side_detail(
+                "The former beats the latter, and with the former comes the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            ("shared", "both"),
         )
 
     def test_fact_side_fronted_dative_comma_lead_in(self):
@@ -3947,10 +4113,53 @@ class TestCompareHandlers(unittest.TestCase):
         # A closing comma after the pointer means the phrase was
         # parenthetical — the verb belongs to the earlier subject:
         self.assertEqual(kind("The former, with the latter, wins the prize.", "latter"), "preceded")
-        self.assertEqual(kind("In the end, with the latter, comes the prize.", "latter"), "preceded")
+        # Run 56: the close guard reads the clause, not just the
+        # comma — a comma after the pointer closes the phrase only
+        # when the clause before it already has a pointer subject
+        # still waiting for its verb. A lead-in with no such
+        # subject is only a pause or a parenthetical contrast, so
+        # the pointer reads its verb now (Run 55 pins flipped —
+        # deliberate change, probe-measured).
+        self.assertEqual(kind("In the end, with the latter, comes the prize.", "latter"), "verb")
         self.assertEqual(
             kind("Note: with the latter, unlike the former, comes the prize.", "latter"),
+            "verb",
+        )
+        self.assertEqual(
+            kind("In the end, with the latter, unlike the former, comes the prize.", "latter"),
+            "verb",
+        )
+        self.assertEqual(kind("In the end, with the second, comes the prize.", "second"), "verb")
+        self.assertEqual(
+            kind("Note: with the second, unlike the first, comes the prize.", "second"), "verb"
+        )
+        # The leader half gets the same guard: a verb-less subject
+        # before "with" owns the verb after the comma, even behind
+        # a leader — and even when a parenthetical contrast sits
+        # between the pointer and the verb.
+        self.assertEqual(
+            kind("The former, and with the latter, wins the prize.", "latter"), "preceded"
+        )
+        self.assertEqual(
+            kind("The latter, and with the former, wins the prize.", "former"), "preceded"
+        )
+        self.assertEqual(
+            kind("The former, and with the latter, unlike the former, wins the prize.", "latter"),
             "preceded",
+        )
+        # A subject that already has its verb is a finished clause,
+        # so the verb after the comma belongs to the pointer:
+        self.assertEqual(
+            kind("The former wins, and with the latter, comes the prize.", "latter"), "verb"
+        )
+        self.assertEqual(
+            kind("The former wins, with the latter, comes the prize.", "latter"), "verb"
+        )
+        # A pointer in an earlier sentence never blocks a later
+        # fronted phrase — the guard reads only the current clause:
+        self.assertEqual(
+            kind("The former, slow and steady. In the end, with the latter, comes the prize.", "latter"),
+            "verb",
         )
         # Run 55: a bare-noun object and an unknown verb in a
         # fronted "with" phrase — all thirteen leaders, both
@@ -5461,6 +5670,55 @@ class TestCompareHandlers(unittest.TestCase):
         self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (2, 2, 1))
         self.assertEqual(out["sideAFacts"][1]["fact"], "But with the former outshines the prize.")
         self.assertEqual(out["sideBFacts"][1]["fact"], "And with the latter comes victory.")
+        self.assertEqual(out["sharedFacts"][0]["fact"], "It does something.")
+        self.assertEqual(out["confidence"], 0.7)
+
+    def test_compare_items_fronted_with_close_guard_facts(self):
+        # Run 56, end to end: a lead-in plus a pause comma — and a
+        # lead-in plus a parenthetical contrast — in a fronted
+        # "with" phrase land on their sides through level 2, no
+        # embedder needed. Before Run 56 both facts stayed shared
+        # (probe-measured). The repair fact stays shared: its verb
+        # belongs to the former, not the latter.
+        facts = {
+            "facts": [
+                {"fact": "Gemini 4 is fast and cheap.", "source": "Gemini 4 speed"},
+                {"fact": "Claude Opus writes careful code.", "source": "Claude Opus coding"},
+                {
+                    "fact": "In the end, with the latter, comes the prize.",
+                    "source": "AI news roundup",
+                },
+                {
+                    "fact": "Note: with the former, unlike the latter, comes the prize.",
+                    "source": "AI news roundup",
+                },
+                {
+                    "fact": "The former, and with the latter, wins the prize.",
+                    "source": "AI news roundup",
+                },
+                {"fact": "It does something.", "source": "AI news roundup"},
+            ],
+            "factCount": 6,
+        }
+        out = self.registry.default_handler(
+            "compare_items",
+            _threaded_input(
+                "Compare Gemini 4 with Claude Opus — sort the gathered facts by side",
+                {"extract_facts": facts},
+            ),
+        )
+        self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (3, 2, 1))
+        self.assertEqual(
+            out["sideAFacts"][1]["fact"],
+            "Note: with the former, unlike the latter, comes the prize.",
+        )
+        self.assertEqual(
+            out["sideAFacts"][2]["fact"],
+            "The former, and with the latter, wins the prize.",
+        )
+        self.assertEqual(
+            out["sideBFacts"][1]["fact"], "In the end, with the latter, comes the prize."
+        )
         self.assertEqual(out["sharedFacts"][0]["fact"], "It does something.")
         self.assertEqual(out["confidence"], 0.7)
 

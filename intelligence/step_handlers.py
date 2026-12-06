@@ -607,7 +607,14 @@ _COMPARATIVE_MARKERS = (
     # with the first appears in the index." — a relative clause, the
     # backward rule reads the ordinal as the object) never reaches
     # the marker's verb, so it stays shared (probe-measured).
-    r"\bwith\s+the\s+(?:first|second)\s+(?:(?:very|[a-z]+ly)\s+){0,2}(?:come|came|arrive|go|went|follow|appear)\w*\b",
+    # Run 56: a pause comma may sit at either joint of that shape
+    # ("In the end, with the second, comes the prize.", "with the
+    # second clearly, comes the prize.") — the kind gate reads
+    # through the comma since the Run 56 close-guard rewrite, and
+    # the marker now does too. The shape is still the guard: the
+    # comma alone never creates context ("The first, comes home."
+    # has no "with the first" + verb, so it stays shared).
+    r"\bwith\s+the\s+(?:first|second)[,;]?\s+(?:(?:very|[a-z]+ly)[,;]?\s+){0,2}(?:come|came|arrive|go|went|follow|appear)\w*\b",
     # Run 46: the substitution phrases are comparative vocabulary
     # too ("in place of" / "in lieu of" — the same family as
     # "instead" / "rather"): without them an ordinal fact whose only
@@ -834,6 +841,36 @@ def _is_fronted_accompaniment(words_after: "list[str]") -> bool:
     if rest[0] in ("the", "a", "an"):
         return len(rest) >= 2
     return _is_bare_accompaniment_noun(rest[0])
+
+
+def _has_verbless_pointer_subject(text_before: str) -> bool:
+    """True when the clause before a fronted "with" phrase already
+    has a comparative pointer as its subject that is still waiting
+    for its verb (Run 56): "The former, with the latter, wins the
+    prize." — the former has no verb yet, so the verb after the
+    comma ("wins") is the former's, not the latter's, and the
+    "with" phrase is a parenthetical, not a new clause. A pointer
+    that already has its verb ("The former wins, with the latter,
+    comes the prize.") is a finished clause, so the verb after the
+    comma belongs to the pointer after "with" and the phrase IS a
+    new clause. Only the clause's FIRST pointer is read — a later
+    one is usually the object ("The former beats the latter, ..."),
+    not a subject waiting for a verb. The text is cut at the last
+    sentence boundary, so a pointer in an earlier sentence ("The
+    former is slow. In the end, with the latter, comes the prize.")
+    never blocks a later fronted phrase. An unknown verb between
+    the pointer and "with" ("trounces") is not in ``_POINTER_VERBS``,
+    so the guard stays on — failing closed, the safe direction."""
+    segment = re.split(r"[.!?;]", text_before)[-1]
+    words = re.findall(r"[a-z0-9]+", segment)
+    for i, word in enumerate(words):
+        if word not in _POINTER_WORDS:
+            continue
+        between = words[i + 1:]
+        if between and between[-1] == "with":
+            between = between[:-1]
+        return not any(_word_stems(w) & _POINTER_VERBS for w in between)
+    return False
 
 
 def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
@@ -1316,6 +1353,22 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
     # needs no such guard: "And with the latter, unlike the former,
     # comes the prize." has a comma after the pointer too, and the
     # parenthetical skip above already read through it.
+    # Run 56: the close guard is now shared by both halves and
+    # reads the clause, not just the comma. A comma after the
+    # pointer closes the "with" phrase ONLY when the clause before
+    # it already has a comparative pointer as its subject that is
+    # still waiting for its verb — "The former, with the latter,
+    # wins the prize." (Run 52 repair) and the leader-half hole
+    # "The former, and with the latter, wins the prize." (Run 55
+    # limitation (9)). When no such subject is waiting, the comma
+    # is only a pause or opens a parenthetical contrast, so "In the
+    # end, with the latter, comes the prize." and "Note: with the
+    # latter, unlike the former, comes the prize." now land on
+    # their pointer, and "The former wins, with the latter, comes
+    # the prize." reads as two clauses (shared-"both", the Run 53
+    # way). The parenthetical skip needs no special case here: a
+    # skipped contrast proves nothing about whose verb follows —
+    # the waiting subject before "with" is what decides.
     # Whether this pointer heads a fronted "with" phrase that starts
     # a new clause (Run 54 leader half + Run 55 punctuation half):
     # shared by the backward rule below and the "verb" return after
@@ -1326,10 +1379,11 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
         and words_before[-2] != "the"
         and (
             words_before[-2] in _FRONTED_DATIVE_LEADERS
-            or (
-                re.search(r"[,;:]\s*with\s*$", text[: match.start()])
-                and not re.match(r"\s*[,;]", text[match.end():])
-            )
+            or re.search(r"[,;:]\s*with\s*$", text[: match.start()])
+        )
+        and not (
+            re.match(r"\s*[,;]", text[match.end():])
+            and _has_verbless_pointer_subject(text[: match.start()])
         )
     )
     if (
