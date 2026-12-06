@@ -587,6 +587,7 @@ class RosePcBackend:
         self.cron_scheduler = PcCronScheduler(
             store=self.memory_store,
             on_trigger=self._on_cron_triggered,
+            on_permanent_failure=self._on_cron_permanent_failure,
         )
         self._wire_client()
         threading.Thread(
@@ -2988,6 +2989,31 @@ class RosePcBackend:
         )
         self._append_log("Reminder/Cron", f"{title}: {instr} ({outcome})", kind="reminder")
         self._broadcast({"type": "data_changed"})
+
+    def _on_cron_permanent_failure(self, job: dict, category, attempts: int) -> None:
+        """Owner alert when a cron job fails for good (Run 81).
+
+        Runs on the scheduler thread, so it only broadcasts a toast and
+        appends a dashboard log line — the same two channels a fired
+        reminder already uses. ``category`` is the retry classifier's
+        label (``rate_limit``/``network``/...) or ``None`` for a permanent
+        error; ``attempts`` counts the original fire plus its retries.
+        """
+        title = job.get("title", "Reminder")
+        reason = f" ({category})" if category else ""
+        msg = f"Reminder failed{reason} after {attempts} attempt(s) — {title}. Check the job in the dashboard."
+        try:
+            self._broadcast({"type": "toast", "level": "error", "message": msg})
+        except Exception:
+            pass
+        try:
+            self._append_log("Reminder/Cron", msg, kind="reminder")
+        except Exception:
+            pass
+        try:
+            self._broadcast({"type": "data_changed"})
+        except Exception:
+            pass
 
     def _telegram_status_summary(self) -> str:
         t = self.get_telemetry()

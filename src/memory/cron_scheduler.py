@@ -10,6 +10,13 @@ except Exception:
     winsound = None
 
 from src.memory.active_hours import is_within_active_hours, parse_active_hours
+from src.memory.cron_retry import (
+    MAX_RETRIES,
+    OUTCOME_FAILED,
+    OUTCOME_RETRY_SCHEDULED,
+    classify_trigger_failure,
+    retry_delay_sec,
+)
 from src.memory.memory_store import MemoryVectorStore
 
 logger = logging.getLogger(__name__)
@@ -26,15 +33,139 @@ class PcCronScheduler:
         on_trigger: Callable[[Dict[str, Any]], None],
         poll_interval_sec: float = 5.0,
         now_fn: Optional[Callable[[], datetime]] = None,
+        on_permanent_failure: Optional[Callable[[Dict[str, Any], Optional[str], int], None]] = None,
     ):
         self.store = store
         self.on_trigger = on_trigger
         self.poll_interval_sec = poll_interval_sec
         # Injectable clock (tests pin a fixed time); default is wall-clock now.
         self._now_fn = now_fn or datetime.now
+        # Called (best-effort) when a job fails permanently or exhausts its
+        # retries: (job, failure category or None, attempts made). The app
+        # wires this to a dashboard toast + log line so the owner hears
+        # about a dead reminder instead of it vanishing silently.
+        self.on_permanent_failure = on_permanent_failure
         self._running = False
         self._thread: threading.Thread | None = None
         self._lifecycle_lock = threading.Lock()
+
+    # -- retry bookkeeping (Run 81; every call is best-effort) --------
+
+    def _record_run(self, job_id: Any, outcome: str) -> None:
+        try:
+            self.store.record_cron_run(job_id, outcome)
+        except Exception:
+            logger.exception(
+                "cron scheduler could not record run outcome %r (job id=%s)",
+                outcome,
+                job_id,
+            )
+
+    def _clear_retry(self, job_id: Any) -> None:
+        try:
+            clear = getattr(self.store, "clear_retry", None)
+            if clear is not None:
+                clear(job_id)
+        except Exception:
+            logger.exception(
+                "cron scheduler could not clear retry state (job id=%s)", job_id
+            )
+
+    def _disable_job(self, job_id: Any) -> None:
+        try:
+            toggle = getattr(self.store, "toggle_cron_job", None)
+            if toggle is not None:
+                toggle(job_id, False)
+        except Exception:
+            logger.exception(
+                "cron scheduler could not disable failed job (job id=%s)", job_id
+            )
+
+    def _alert_permanent_failure(
+        self, job: Dict[str, Any], category: Optional[str], attempts: int
+    ) -> None:
+        if self.on_permanent_failure is None:
+            return
+        try:
+            self.on_permanent_failure(job, category, attempts)
+        except Exception:
+            logger.exception(
+                "cron permanent-failure callback failed (job id=%s title=%r)",
+                job.get("id"),
+                job.get("title"),
+            )
+
+    def _handle_trigger_failure(self, job: Dict[str, Any], exc: BaseException) -> None:
+        """Decide retry vs final failure after on_trigger raised (Run 81).
+
+        Retries already used = the job's stored ``retry_count`` (0 on the
+        first failure). A transient failure with budget left queues a
+        retry with exponential backoff and records
+        ``failed_retry_scheduled``; anything else is final: record
+        ``failed``, disable a one-shot job (it has no next occurrence),
+        and alert the owner via ``on_permanent_failure``.
+        """
+        error_text = f"{type(exc).__name__}: {exc}"
+        hint = classify_trigger_failure(error_text)
+        try:
+            retries_used = int(job.get("retry_count") or 0)
+        except (TypeError, ValueError):
+            retries_used = 0
+        if hint["retryable"] and retries_used < MAX_RETRIES:
+            delay_sec = retry_delay_sec(retries_used + 1)
+            try:
+                schedule = getattr(self.store, "schedule_retry", None)
+                if schedule is None:
+                    raise AttributeError("store has no schedule_retry")
+                new_count = schedule(job["id"], delay_sec * 1000)
+            except Exception:
+                # The retry could not be persisted — do not pretend it
+                # will happen. Fall through to final-failure handling.
+                logger.exception(
+                    "cron job retry could not be scheduled (job id=%s title=%r); "
+                    "treating as final failure",
+                    job.get("id"),
+                    job.get("title"),
+                )
+            else:
+                if new_count is not None:
+                    logger.warning(
+                        "cron job trigger failed (%s); retry %d/%d in %ds "
+                        "(job id=%s title=%r)",
+                        hint["category"],
+                        new_count,
+                        MAX_RETRIES,
+                        delay_sec,
+                        job.get("id"),
+                        job.get("title"),
+                    )
+                    self._record_run(job["id"], OUTCOME_RETRY_SCHEDULED)
+                    return
+                logger.warning(
+                    "cron job trigger failed (%s) but the job is gone "
+                    "(job id=%s title=%r); no retry possible",
+                    hint["category"],
+                    job.get("id"),
+                    job.get("title"),
+                )
+                # The job was deleted between poll and failure: there is
+                # nothing to record or alert about — its failure is moot.
+                return
+        attempts = retries_used + 1
+        logger.error(
+            "cron job failed permanently (%s) after %d attempt(s) "
+            "(job id=%s title=%r): %s",
+            hint["category"] or "permanent",
+            attempts,
+            job.get("id"),
+            job.get("title"),
+            error_text,
+        )
+        self._record_run(job["id"], OUTCOME_FAILED)
+        if str(job.get("schedule_type")) == "once":
+            self._disable_job(job["id"])
+        self._clear_retry(job["id"])
+        self._alert_permanent_failure(job, hint["category"], attempts)
 
     def start(self) -> None:
         with self._lifecycle_lock:
@@ -117,17 +248,13 @@ class PcCronScheduler:
                         job.get("id"),
                         job.get("title"),
                     )
+                    if job.get("is_retry"):
+                        # The pending retry is swallowed by policy, not by
+                        # failure — reset its count so the next real failure
+                        # starts from a clean budget.
+                        self._clear_retry(job["id"])
                     if str(job.get("schedule_type")) == "once":
-                        try:
-                            self.store.record_cron_run(
-                                job["id"], SKIPPED_OUTSIDE_ACTIVE_HOURS
-                            )
-                        except Exception:
-                            logger.exception(
-                                "cron scheduler could not record skipped run "
-                                "(job id=%s)",
-                                job.get("id"),
-                            )
+                        self._record_run(job["id"], SKIPPED_OUTSIDE_ACTIVE_HOURS)
                     continue
                 try:
                     if winsound is not None:
@@ -136,15 +263,20 @@ class PcCronScheduler:
                         except Exception:
                             pass
                     self.on_trigger(job)
-                except Exception:
-                    # One crashing job must not kill the rest of the batch:
-                    # poll_due_jobs() already marked every due job as
-                    # run/disabled, so a skipped job here is lost forever.
-                    logger.exception(
-                        "cron job trigger failed (job id=%s title=%r)",
-                        job.get("id"),
-                        job.get("title"),
-                    )
+                except Exception as exc:
+                    # One crashing job must not kill the rest of the batch.
+                    # Run 81: a failed occurrence is no longer lost — a
+                    # transient failure queues a bounded retry, a permanent
+                    # one (or an exhausted budget) is recorded + alerted.
+                    # Success recording stays with on_trigger (app.py
+                    # records the real outcome); only failures are recorded
+                    # here, because on_trigger never gets to record them.
+                    self._handle_trigger_failure(job, exc)
+                else:
+                    if job.get("is_retry"):
+                        # The retry landed: reset the budget so the next
+                        # failure starts clean.
+                        self._clear_retry(job["id"])
             # Sleep in 0.5s slices so stop() is noticed quickly. At least
             # one slice: a sub-0.5s poll interval used to sleep zero times
             # and busy-spin the loop.

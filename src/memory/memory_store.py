@@ -429,6 +429,20 @@ class MemoryVectorStore:
                 conn.execute("ALTER TABLE cron_jobs ADD COLUMN active_hours TEXT")
             except sqlite3.OperationalError:
                 pass
+            # Retry state (Run 81, OpenClaw cron retry-hint): how many times
+            # the current occurrence already failed, and when its next retry
+            # is due (ms epoch, NULL = no retry pending). Pre-existing DBs
+            # gain the columns with no data loss; old rows start at 0/NULL.
+            try:
+                conn.execute(
+                    "ALTER TABLE cron_jobs ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0"
+                )
+            except sqlite3.OperationalError:
+                pass
+            try:
+                conn.execute("ALTER TABLE cron_jobs ADD COLUMN retry_at INTEGER")
+            except sqlite3.OperationalError:
+                pass
             # Last-touch tracking (recall decay): pre-existing DBs gain the
             # column with no data loss; backfill from updated_at so old rows
             # decay from their last save, not from epoch.
@@ -1001,6 +1015,53 @@ class MemoryVectorStore:
                          (SELECT id FROM cron_runs WHERE job_id=? ORDER BY id DESC LIMIT 50)""",
                          (job_id, job_id))
 
+    def schedule_retry(self, job_id: int, delay_ms: int, now_ms: Optional[int] = None) -> Optional[int]:
+        """Queue a retry for a failed occurrence (Run 81).
+
+        Bumps ``retry_count`` and sets ``retry_at`` to ``now + delay`` so
+        :meth:`poll_due_jobs` returns the job again when the retry is due.
+        A one-shot job was disabled by the poll that fired it, so it is
+        re-enabled here — otherwise its retry could never be polled; a
+        recurring job is already enabled, so its flag is untouched. Returns
+        the new retry count, or ``None`` when the job no longer exists
+        (deleted between poll and failure).
+        """
+        now = now_ms if now_ms is not None else int(time.time() * 1000)
+        try:
+            delay = int(delay_ms)
+        except (TypeError, ValueError):
+            delay = 0
+        if delay < 0:
+            delay = 0
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """UPDATE cron_jobs
+                   SET retry_count = retry_count + 1,
+                       retry_at = ?,
+                       enabled = CASE WHEN schedule_type = 'once' THEN 1 ELSE enabled END
+                   WHERE id = ?""",
+                (now + delay, int(job_id)),
+            )
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute(
+                "SELECT retry_count FROM cron_jobs WHERE id = ?", (int(job_id),)
+            ).fetchone()
+            return int(row[0]) if row else None
+
+    def clear_retry(self, job_id: int) -> None:
+        """Reset a job's retry state (Run 81).
+
+        Called when an occurrence finally succeeds (or when a pending retry
+        is swallowed by policy, e.g. an active-hours skip): the next failure
+        starts from a clean count instead of inheriting a stale one.
+        """
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE cron_jobs SET retry_count = 0, retry_at = NULL WHERE id = ?",
+                (int(job_id),),
+            )
+
     def delete_cron_job(self, job_id: int) -> bool:
         with self._lock, self._connect() as conn:
             conn.execute("DELETE FROM cron_runs WHERE job_id=?", (job_id,))
@@ -1011,14 +1072,48 @@ class MemoryVectorStore:
         now = now_ms or int(time.time() * 1000)
         with self._lock, self._connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM cron_jobs WHERE enabled = 1 AND next_run_at <= ? ORDER BY next_run_at ASC",
-                (now,),
+                """SELECT * FROM cron_jobs
+                   WHERE enabled = 1
+                     AND ((next_run_at <= ? AND (retry_at IS NULL OR retry_at <= ?))
+                          OR (retry_at IS NOT NULL AND retry_at <= ?))
+                   ORDER BY next_run_at ASC""",
+                (now, now, now),
             ).fetchall()
             due: List[Dict[str, Any]] = []
             for r in rows:
                 due.append(dict(r))
                 stype = r["schedule_type"]
-                if stype == "once":
+                retry_due = r["retry_at"] is not None and r["retry_at"] <= now
+                # A once job's next_run_at stays in the past forever after
+                # its first (and only) occurrence, so "next_run_at <= now"
+                # can never mean a fresh occurrence for it: any poll of a
+                # once job with a due retry IS the retry. For recurring
+                # jobs, a due retry is a retry only while the next
+                # occurrence is still in the future; otherwise the fresh
+                # occurrence subsumes it (see below).
+                is_retry_poll = retry_due and (
+                    stype == "once" or r["next_run_at"] > now
+                )
+                if is_retry_poll:
+                    # Retry poll (Run 81): this is the same failed
+                    # occurrence, not a new one — consume the retry slot
+                    # without advancing next_run_at. The dict carries
+                    # is_retry so the scheduler knows this attempt counts
+                    # against the retry budget. A one-shot job is disabled
+                    # again here (its retry re-enabled it): if this attempt
+                    # fails and another retry is due, schedule_retry
+                    # re-enables it; if it succeeds, the job must not sit
+                    # enabled with a past next_run_at and fire again.
+                    due[-1]["is_retry"] = True
+                    due[-1]["retry_at"] = None
+                    conn.execute(
+                        """UPDATE cron_jobs
+                           SET retry_at = NULL, last_run_at = ?,
+                               enabled = CASE WHEN schedule_type = 'once' THEN 0 ELSE enabled END
+                           WHERE id = ?""",
+                        (now, r["id"]),
+                    )
+                elif stype == "once":
                     conn.execute(
                         "UPDATE cron_jobs SET enabled = 0, last_run_at = ? WHERE id = ?",
                         (now, r["id"]),
@@ -1034,6 +1129,14 @@ class MemoryVectorStore:
                         conn.execute(
                             "UPDATE cron_jobs SET enabled = 0, last_run_at = ? WHERE id = ?",
                             (now, r["id"]),
+                        )
+                    if retry_due:
+                        # Same subsumption as the once branch above.
+                        due[-1]["retry_count"] = 0
+                        due[-1]["retry_at"] = None
+                        conn.execute(
+                            "UPDATE cron_jobs SET retry_count = 0, retry_at = NULL WHERE id = ?",
+                            (r["id"],),
                         )
         return due
 
