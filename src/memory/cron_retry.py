@@ -15,10 +15,13 @@ This module is the pure, stdlib-only core of that policy:
   ``server_error``), from the exception (type name + message) or a plain
   error string.
 * :func:`retry_delay_sec` — bounded exponential backoff for the next retry
-  attempt (30s, 60s, 120s, ... capped at 15 minutes). Deterministic on
-  purpose: no jitter, so the dashboard can show the exact next-retry time.
-  OpenClaw staggers concurrent deliveries; Elora has one poll loop, so a
-  fixed schedule is the honest reading here.
+  attempt (30s, 60s, 120s, ... capped at 15 minutes), with a
+  deterministic per-job stagger (Run 83, OpenClaw ``src/cron/stagger.ts``):
+  several jobs failing together no longer retry at the exact same second.
+  The stagger is a stable hash of ``(job id, attempt)``, so the same job
+  always waits the same time for the same attempt — the dashboard can
+  still show the exact next-retry time, and a restart changes nothing.
+  Without a job id the old exact ladder is returned (back-compatible).
 
 The durable part (retry counters / next-retry time) lives in the store
 (``MemoryVectorStore.schedule_retry`` / ``clear_retry``); the scheduler
@@ -26,6 +29,7 @@ The durable part (retry counters / next-retry time) lives in the store
 the network, so it is unit-testable without a store.
 """
 
+import hashlib
 import re
 from typing import Any, Dict, Optional
 
@@ -35,6 +39,16 @@ MAX_RETRIES = 3
 # Backoff ladder: attempt 1 waits this long, then doubles each time.
 RETRY_BASE_SEC = 30
 RETRY_MAX_SEC = 900  # 15 minutes
+
+# Stagger window (Run 83): a job's retry waits the ladder delay +/- this
+# fraction. 25% keeps every retry recognisably on its ladder rung (attempt
+# 1: 22-37s, attempt 2: 45-75s, attempt 3: 90-150s) while spreading jobs
+# that failed together across a ~15s / ~30s / ~60s window. OpenClaw's
+# stagger is a flat up-to-5-minute window on top-of-hour schedules; Elora
+# staggers retries instead, because that is where simultaneous firing
+# actually hurts here — one rate-limit event failing five jobs at once.
+DEFAULT_JITTER_FRAC = 0.25
+MAX_JITTER_FRAC = 0.5
 
 # Outcomes recorded in cron_runs (see MemoryVectorStore.record_cron_run).
 OUTCOME_FAILED = "failed"
@@ -137,8 +151,25 @@ def classify_trigger_failure(error: Any) -> Dict[str, Optional[Any]]:
     return {"retryable": False, "category": None}
 
 
+def _stagger_fraction(job_id: Any, attempt: int) -> float:
+    """Deterministic stagger in [-1.0, +1.0] for one (job, attempt) pair.
+
+    SHA-256 of ``"<job_id>:<attempt>"`` — stable across processes and
+    restarts, uniform enough that different jobs spread across the window
+    instead of clustering. ``str(job_id)`` is used so an int id, a string
+    id, or any other id shape all work; it cannot raise for normal ids.
+    """
+    digest = hashlib.sha256(f"{job_id}:{attempt}".encode("utf-8")).digest()
+    value = int.from_bytes(digest[:8], "big")
+    return (value / (2 ** 64)) * 2.0 - 1.0
+
+
 def retry_delay_sec(
-    attempt: int, base_sec: float = RETRY_BASE_SEC, max_sec: float = RETRY_MAX_SEC
+    attempt: int,
+    base_sec: float = RETRY_BASE_SEC,
+    max_sec: float = RETRY_MAX_SEC,
+    job_id: Any = None,
+    jitter_frac: float = DEFAULT_JITTER_FRAC,
 ) -> int:
     """Seconds to wait before retry ``attempt`` (1-based).
 
@@ -146,6 +177,14 @@ def retry_delay_sec(
     Attempt 0 or below (and non-numeric garbage) means "first retry", so it
     returns the base delay instead of raising: a bad attempt number must
     never block a retry from being scheduled.
+
+    With a ``job_id`` the delay is staggered by up to ``jitter_frac`` of
+    the ladder value (default +/-25%), deterministically per (job,
+    attempt): the same job retries after the same delay every time, so the
+    stored ``retry_at`` stays exact and restart-stable. Without a job id
+    the exact ladder is returned, as before. The stagger is applied
+    before the cap, so a staggered delay never exceeds ``max_sec``, and
+    the result is always at least 1 second.
     """
     try:
         attempt = int(attempt)
@@ -162,4 +201,15 @@ def retry_delay_sec(
         base = float(RETRY_BASE_SEC)
     if cap <= 0:
         cap = float(RETRY_MAX_SEC)
-    return int(min(base * (2 ** (attempt - 1)), cap))
+    ladder = base * (2 ** (attempt - 1))
+    if job_id is not None:
+        try:
+            frac = float(jitter_frac)
+        except (TypeError, ValueError):
+            frac = float(DEFAULT_JITTER_FRAC)
+        if frac < 0:
+            frac = 0.0
+        if frac > MAX_JITTER_FRAC:
+            frac = float(MAX_JITTER_FRAC)
+        ladder = ladder * (1.0 + _stagger_fraction(job_id, attempt) * frac)
+    return max(1, int(min(ladder, cap)))

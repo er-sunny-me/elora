@@ -1,4 +1,5 @@
-"""Tests for Run 81 — cron trigger-failure retry (OpenClaw retry-hint).
+"""Tests for Run 81 — cron trigger-failure retry (OpenClaw retry-hint)
+— plus Run 83 deterministic retry stagger (OpenClaw stagger.ts).
 
 Covers the pure classifier + backoff, the store's durable retry state
 (migration, schedule/clear, poll behaviour), and the scheduler's
@@ -126,6 +127,65 @@ class TestRetryDelaySec(unittest.TestCase):
     def test_custom_base_and_cap(self):
         self.assertEqual(retry_delay_sec(2, base_sec=10, max_sec=15), 15)
         self.assertEqual(retry_delay_sec(1, base_sec=10, max_sec=15), 10)
+
+
+class TestRetryStagger(unittest.TestCase):
+    """Run 83 — deterministic per-job stagger (OpenClaw stagger.ts)."""
+
+    def test_no_job_id_is_exact_ladder(self):
+        # Back-compatible: callers without a job id get the old numbers.
+        self.assertEqual(retry_delay_sec(1, job_id=None), 30)
+        self.assertEqual(retry_delay_sec(3, job_id=None), 120)
+
+    def test_deterministic_per_job_and_attempt(self):
+        for job_id in (1, 8, "reminder-42"):
+            for attempt in (1, 2, 3):
+                first = retry_delay_sec(attempt, job_id=job_id)
+                self.assertEqual(
+                    retry_delay_sec(attempt, job_id=job_id), first,
+                    f"job {job_id!r} attempt {attempt} must be stable",
+                )
+
+    def test_stays_within_quarter_of_ladder(self):
+        for attempt, ladder in ((1, 30), (2, 60), (3, 120), (4, 240)):
+            for job_id in range(1, 21):
+                delay = retry_delay_sec(attempt, job_id=job_id)
+                self.assertGreaterEqual(delay, int(ladder * 0.75))
+                self.assertLessEqual(delay, int(ladder * 1.25) + 1)
+
+    def test_different_jobs_spread(self):
+        # Twenty jobs failing on the same attempt must not all retry at
+        # the same second — that is the whole point of the stagger.
+        delays = {retry_delay_sec(1, job_id=i) for i in range(1, 21)}
+        self.assertGreaterEqual(len(delays), 5)
+
+    def test_same_job_differs_across_attempts(self):
+        delays = {retry_delay_sec(a, job_id=7) for a in (1, 2, 3)}
+        self.assertEqual(len(delays), 3)
+
+    def test_cap_still_holds_with_stagger(self):
+        for job_id in range(1, 21):
+            self.assertLessEqual(retry_delay_sec(10, job_id=job_id), 900)
+            self.assertGreaterEqual(retry_delay_sec(10, job_id=job_id), 1)
+
+    def test_zero_jitter_is_exact_ladder(self):
+        for job_id in (1, 2, 3):
+            self.assertEqual(retry_delay_sec(2, job_id=job_id, jitter_frac=0), 60)
+
+    def test_bad_jitter_frac_falls_back_safely(self):
+        for bad in (None, "nope", -1, 5):
+            delay = retry_delay_sec(1, job_id=3, jitter_frac=bad)
+            self.assertGreaterEqual(delay, 15)  # never below half the ladder
+            self.assertLessEqual(delay, 45)  # never above 1.5x the ladder
+
+    def test_bad_attempt_with_job_id_still_first_retry(self):
+        delay = retry_delay_sec(0, job_id=9)
+        self.assertGreaterEqual(delay, 22)
+        self.assertLessEqual(delay, 38)
+
+    def test_string_and_int_ids_both_work(self):
+        self.assertIsInstance(retry_delay_sec(1, job_id="abc"), int)
+        self.assertIsInstance(retry_delay_sec(1, job_id=123), int)
 
 
 # --- store ------------------------------------------------------------
@@ -381,7 +441,12 @@ class TestSchedulerRetry(unittest.TestCase):
 
         _, store, _ = self._run([job], on_trigger=on_trigger, alerts=alerts)
         self.assertEqual(attempts, [1])
-        self.assertEqual(store.scheduled, [(1, 30_000)])
+        # Run 83: the delay is staggered per (job, attempt) — attempt 1
+        # waits 30s +/- 25%, so pin the window, not the exact second.
+        self.assertEqual(len(store.scheduled), 1)
+        self.assertEqual(store.scheduled[0][0], 1)
+        self.assertGreaterEqual(store.scheduled[0][1], 22_500)
+        self.assertLessEqual(store.scheduled[0][1], 37_500)
         self.assertEqual(store.recorded, [(1, OUTCOME_RETRY_SCHEDULED)])
         self.assertEqual(alerts, [])
 
@@ -465,6 +530,24 @@ class TestSchedulerRetry(unittest.TestCase):
         sched.stop(timeout=2.0)
         self.assertEqual(fired, [7])
 
+    def test_scheduler_staggers_different_jobs(self):
+        # Run 83: the scheduler must pass the job id into the backoff, so
+        # jobs that fail together spread their retries instead of all
+        # retrying at the same second. Direct call — no thread needed.
+        store = _ScriptedStore([[]])
+        sched = PcCronScheduler(store, lambda j: None, poll_interval_sec=0.05)
+        self._schedulers.append(sched)
+        for jid in range(1, 21):
+            job = {"id": jid, "title": f"J{jid}", "schedule_type": "daily",
+                   "retry_count": 0}
+            sched._handle_trigger_failure(job, RuntimeError("fetch failed"))
+        self.assertEqual(len(store.scheduled), 20)
+        delays = {delay for _, delay in store.scheduled}
+        self.assertGreaterEqual(len(delays), 5)
+        for _, delay in store.scheduled:
+            self.assertGreaterEqual(delay, 22_500)
+            self.assertLessEqual(delay, 37_500)
+
     def test_backoff_grows_with_retry_count(self):
         job = {"id": 8, "title": "Slow", "schedule_type": "daily",
                "retry_count": 2, "active_hours": None}
@@ -473,8 +556,12 @@ class TestSchedulerRetry(unittest.TestCase):
             raise RuntimeError("timed out")
 
         _, store, _ = self._run([job], on_trigger=on_trigger)
-        # Third retry attempt waits 120s (attempt index 3).
-        self.assertEqual(store.scheduled, [(8, 120_000)])
+        # Third retry attempt waits 120s (attempt index 3), staggered
+        # +/- 25% since Run 83 — pin the window, not the exact second.
+        self.assertEqual(len(store.scheduled), 1)
+        self.assertEqual(store.scheduled[0][0], 8)
+        self.assertGreaterEqual(store.scheduled[0][1], 90_000)
+        self.assertLessEqual(store.scheduled[0][1], 150_000)
         self.assertEqual(store.recorded, [(8, OUTCOME_RETRY_SCHEDULED)])
 
 

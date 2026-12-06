@@ -113,7 +113,11 @@ class PcCronScheduler:
         except (TypeError, ValueError):
             retries_used = 0
         if hint["retryable"] and retries_used < MAX_RETRIES:
-            delay_sec = retry_delay_sec(retries_used + 1)
+            # Run 83: the delay is staggered per (job, attempt), so jobs
+            # that failed together do not retry at the exact same second
+            # and re-trigger the same rate limit. Deterministic — the
+            # stored retry_at stays exact.
+            delay_sec = retry_delay_sec(retries_used + 1, job_id=job.get("id"))
             try:
                 schedule = getattr(self.store, "schedule_retry", None)
                 if schedule is None:
