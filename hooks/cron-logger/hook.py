@@ -1,0 +1,43 @@
+"""Bundled hook: cron-logger (Run 85).
+
+Elora's own cron lifecycle events — ``cron:job:triggered`` /
+``cron:job:skipped`` / ``cron:job:retry`` / ``cron:job:failed`` — each
+become one JSON line in ``<log_dir>/hooks.jsonl``. Only the event name,
+the job id, the schedule shape and the outcome fields are recorded —
+the instruction text is never written to the log (the privacy rule
+from the session-logger: a hook log is an audit trail, not a
+transcript).
+
+``handle`` takes the 3-argument form so it receives the registry's
+context (``log_dir``). Without a ``log_dir`` in the context the hook
+skips cleanly instead of guessing a path.
+"""
+
+import json
+import time
+from pathlib import Path
+
+
+def handle(event, payload, context):
+    log_dir = (context or {}).get("log_dir")
+    if not log_dir:
+        return {"skipped": "no log_dir in hook context"}
+    payload = payload or {}
+    entry = {
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime()),
+        "event": event,
+        "jobId": payload.get("jobId"),
+        "scheduleType": payload.get("scheduleType"),
+        "isRetry": payload.get("isRetry"),
+    }
+    title = payload.get("title")
+    if isinstance(title, str):
+        entry["titleLength"] = len(title)
+    for key in ("reason", "activeHours", "category", "attempt", "attempts", "delaySec"):
+        if payload.get(key) is not None:
+            entry[key] = payload[key]
+    path = Path(log_dir)
+    path.mkdir(parents=True, exist_ok=True)
+    with open(path / "hooks.jsonl", "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    return {"logged": True}

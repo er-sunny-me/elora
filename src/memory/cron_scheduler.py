@@ -26,6 +26,19 @@ logger = logging.getLogger(__name__)
 # falls outside its active-hours window (the store already disabled it).
 SKIPPED_OUTSIDE_ACTIVE_HOURS = "skipped_outside_active_hours"
 
+#: Cron job lifecycle hook events (Run 85). OpenClaw has no cron hook
+#: events — its cron failures go to failure alerts (``src/cron/
+#: failure-notification-text.ts``) and webhooks (``cron:run-outcome-
+#: notice``) instead — so these names are Elora's own, in the same
+#: ``family:thing:verb`` shape as the rest of KNOWN_EVENTS. A hook may
+#: subscribe to any one of them, or to the ``cron:*`` family.
+CRON_JOB_TRIGGERED = "cron:job:triggered"
+CRON_JOB_SKIPPED = "cron:job:skipped"
+CRON_JOB_RETRY = "cron:job:retry"
+CRON_JOB_FAILED = "cron:job:failed"
+#: Skip reason for an active-hours skip (the only skip reason so far).
+SKIP_REASON_OUTSIDE_ACTIVE_HOURS = "outside_active_hours"
+
 
 class PcCronScheduler:
     def __init__(
@@ -35,6 +48,7 @@ class PcCronScheduler:
         poll_interval_sec: float = 5.0,
         now_fn: Optional[Callable[[], datetime]] = None,
         on_permanent_failure: Optional[Callable[[Dict[str, Any], Optional[str], int], None]] = None,
+        on_event: Optional[Callable[[str, Dict[str, Any]], None]] = None,
     ):
         self.store = store
         self.on_trigger = on_trigger
@@ -46,9 +60,56 @@ class PcCronScheduler:
         # wires this to a dashboard toast + log line so the owner hears
         # about a dead reminder instead of it vanishing silently.
         self.on_permanent_failure = on_permanent_failure
+        # Called (best-effort) with (event, payload) for every cron job
+        # lifecycle event — triggered / skipped / retry / failed (Run 85).
+        # The app wires this to the hook registry's fire-and-forget
+        # dispatch, so a slow hook can never delay the poll thread. The
+        # scheduler never imports the registry itself: this stays a plain
+        # callback, like on_trigger and on_permanent_failure.
+        self.on_event = on_event
         self._running = False
         self._thread: threading.Thread | None = None
         self._lifecycle_lock = threading.Lock()
+
+    # -- hook events (Run 85; every call is best-effort) ------------
+
+    @staticmethod
+    def _job_payload(job: Dict[str, Any], **extra: Any) -> Dict[str, Any]:
+        """A hook payload for ``job``: identity + outcome fields only.
+
+        The job dict carries the reminder's instruction text, which a
+        hook must never see (the session-logger privacy rule — a hook
+        log is an audit trail, not a transcript). Only the id, the
+        title, the schedule shape and the event's own fields are passed
+        on; anything else the caller adds via ``extra`` must be equally
+        free of instruction text.
+        """
+        payload: Dict[str, Any] = {
+            "jobId": job.get("id"),
+            "title": job.get("title"),
+            "scheduleType": job.get("schedule_type"),
+            "isRetry": bool(job.get("is_retry")),
+        }
+        payload.update(extra)
+        return payload
+
+    def _emit_event(self, event: str, payload: Dict[str, Any]) -> None:
+        """Fire one lifecycle event at ``on_event``; never raises.
+
+        A throwing event sink must not kill the poll loop or the rest
+        of the batch — the event is a side channel, the job outcome in
+        cron_runs is the record of truth.
+        """
+        if self.on_event is None:
+            return
+        try:
+            self.on_event(event, payload)
+        except Exception:
+            logger.exception(
+                "cron lifecycle event %r failed (job id=%s); continuing",
+                event,
+                payload.get("jobId"),
+            )
 
     # -- retry bookkeeping (Run 81; every call is best-effort) --------
 
@@ -145,6 +206,15 @@ class PcCronScheduler:
                         job.get("title"),
                     )
                     self._record_run(job["id"], OUTCOME_RETRY_SCHEDULED)
+                    self._emit_event(
+                        CRON_JOB_RETRY,
+                        self._job_payload(
+                            job,
+                            category=hint["category"],
+                            attempt=new_count,
+                            delaySec=delay_sec,
+                        ),
+                    )
                     return
                 logger.warning(
                     "cron job trigger failed (%s) but the job is gone "
@@ -167,6 +237,12 @@ class PcCronScheduler:
             error_text,
         )
         self._record_run(job["id"], OUTCOME_FAILED)
+        self._emit_event(
+            CRON_JOB_FAILED,
+            self._job_payload(
+                job, category=hint["category"], attempts=attempts
+            ),
+        )
         if str(job.get("schedule_type")) == "once":
             self._disable_job(job["id"])
         self._clear_retry(job["id"])
@@ -273,6 +349,19 @@ class PcCronScheduler:
                         self._clear_retry(job["id"])
                     if str(job.get("schedule_type")) == "once":
                         self._record_run(job["id"], SKIPPED_OUTSIDE_ACTIVE_HOURS)
+                    # Run 85: a recurring skip used to leave no trace at
+                    # all except this log line (Run 80 limitation (29));
+                    # now every skip — once or recurring — is visible to
+                    # hooks, which can log it, count it, or nudge the
+                    # owner about a window that keeps swallowing a job.
+                    self._emit_event(
+                        CRON_JOB_SKIPPED,
+                        self._job_payload(
+                            job,
+                            reason=SKIP_REASON_OUTSIDE_ACTIVE_HOURS,
+                            activeHours=window_raw,
+                        ),
+                    )
                     continue
                 try:
                     if winsound is not None:
@@ -291,6 +380,12 @@ class PcCronScheduler:
                     # here, because on_trigger never gets to record them.
                     self._handle_trigger_failure(job, exc)
                 else:
+                    # The trigger ran: a hook watching cron jobs now sees
+                    # the fire (Run 85) — success recording itself stays
+                    # with on_trigger (app.py records the real outcome).
+                    self._emit_event(
+                        CRON_JOB_TRIGGERED, self._job_payload(job)
+                    )
                     if job.get("is_retry"):
                         # The retry landed: reset the budget so the next
                         # failure starts clean.

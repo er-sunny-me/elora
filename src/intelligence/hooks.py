@@ -131,6 +131,15 @@ KNOWN_EVENTS = frozenset(
         "message:received",
         "message:replied",
         "wake:detected",
+        # Cron job lifecycle (Run 85, OpenClaw has no cron hook events —
+        # its cron failures go to failure alerts and webhooks instead;
+        # Elora's scheduler fires these so hooks can observe them):
+        # a due job fired, was skipped outside its active-hours window,
+        # was queued for a retry, or failed for good.
+        "cron:job:triggered",
+        "cron:job:skipped",
+        "cron:job:retry",
+        "cron:job:failed",
     }
 )
 

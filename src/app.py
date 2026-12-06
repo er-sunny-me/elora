@@ -588,6 +588,12 @@ class RosePcBackend:
             store=self.memory_store,
             on_trigger=self._on_cron_triggered,
             on_permanent_failure=self._on_cron_permanent_failure,
+            # Run 85: cron lifecycle events (triggered / skipped / retry
+            # / failed) go to hooks fire-and-forget — a slow hook can
+            # never delay the poll thread, same as message:replied.
+            on_event=lambda event, payload: self._dispatch_hook(
+                event, payload, background=True
+            ),
         )
         self._wire_client()
         threading.Thread(
