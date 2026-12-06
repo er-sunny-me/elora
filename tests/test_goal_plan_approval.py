@@ -640,6 +640,13 @@ class TestGoalPlanLiveProgress(_GoalPlanBackendHarness):
             self.assertEqual(step["status"], "ok")
             self.assertEqual(step["attempts"], 1)
             self.assertIsInstance(step["confidence"], float)
+        # Run 32: each finished step carries its latency — the same
+        # number the finished report stores for that step.
+        report_steps = record["report"]["steps"]
+        for step, report_step in zip(progress["steps"], report_steps):
+            self.assertIsInstance(step.get("latencyMs"), float)
+            self.assertGreaterEqual(step["latencyMs"], 0.0)
+            self.assertEqual(step["latencyMs"], report_step["latencyMs"])
         # The list carries the same progress — and still no full report.
         listed = self.backend.list_goal_plans()["plans"]
         self.assertEqual(len(listed), 1)
@@ -682,6 +689,9 @@ class TestGoalPlanLiveProgress(_GoalPlanBackendHarness):
         self.assertEqual(seen_running["steps"][0]["status"], "running")
         self.assertEqual(seen_running["steps"][1]["status"], "pending")
         self.assertEqual(seen_running["steps"][2]["status"], "pending")
+        # Run 32: mid-run no step has a latency yet — the running step is
+        # still timing, the pending ones have not started.
+        self.assertTrue(all(s.get("latencyMs") is None for s in seen_running["steps"]))
         self.assertTrue(
             any(b.get("type") == "goal_plan_progress" for b in self.broadcasts),
             "no live progress broadcast mid-run",
@@ -705,6 +715,12 @@ class TestGoalPlanLiveProgress(_GoalPlanBackendHarness):
         self.assertEqual(progress["steps"][1]["status"], "not_run")
         self.assertEqual(progress["steps"][2]["status"], "not_run")
         self.assertIsNone(progress["currentStep"])
+        # Run 32: the failed step reports the time it spent failing; the
+        # steps that never ran report 0.0.
+        self.assertIsInstance(progress["steps"][0].get("latencyMs"), float)
+        self.assertGreaterEqual(progress["steps"][0]["latencyMs"], 0.0)
+        self.assertEqual(progress["steps"][1].get("latencyMs"), 0.0)
+        self.assertEqual(progress["steps"][2].get("latencyMs"), 0.0)
 
     def test_undecomposable_goal_has_no_progress(self):
         plan_id, record = self._run_plan("flibberty gibbet zzz")

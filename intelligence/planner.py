@@ -157,7 +157,13 @@ class TaskPlanner:
     def _step_event(
         kind: str, record: Dict[str, Any], index: int, total: int
     ) -> Dict[str, Any]:
-        """The ``step_finished`` event for a resolved step record."""
+        """The ``step_finished`` event for a resolved step record.
+
+        (Run 32.) Carries the step's ``latencyMs`` — the same number the
+        finished report stores — so the live panel can show how long each
+        step took without waiting for the plan to finish. A step that
+        never ran reports ``0.0`` (it took no time at all).
+        """
         return {
             "event": kind,
             "step": record["name"],
@@ -166,6 +172,7 @@ class TaskPlanner:
             "status": record["status"],
             "attempts": record.get("attempts", 0),
             "confidence": record.get("confidence"),
+            "latencyMs": record.get("latencyMs"),
             "error": record.get("error"),
             "usedAlternative": record.get("usedAlternative"),
         }
@@ -451,9 +458,13 @@ class TaskPlanner:
         for live progress: it receives one small JSON-safe dict per event
         (``plan_started`` once, then ``step_started`` / ``step_finished``
         per step, and ``step_finished`` with status ``"not_run"`` for the
-        steps an abort never reached). The report itself is unchanged —
-        progress is a live view, not a second result. A callback that
-        raises is logged and ignored; it can never break the plan.
+        steps an abort never reached). Each ``step_finished`` also carries
+        the step's ``latencyMs`` (Run 32 — the same number the finished
+        report stores; ``0.0`` for a step that never ran), so the live
+        panel can show per-step time without waiting for the plan to
+        finish. The report itself is unchanged — progress is a live view,
+        not a second result. A callback that raises is logged and ignored;
+        it can never break the plan.
         """
         steps = self._validate_plan(goal, steps)
         t0 = time.perf_counter()
@@ -577,36 +588,29 @@ class TaskPlanner:
             ran_names = {r["name"] for r in step_records}
             for j, spec in enumerate(steps):
                 if spec["name"] not in ran_names:
-                    step_records.append(
-                        {
-                            "name": spec["name"],
-                            "status": "not_run",
-                            "attempts": 0,
-                            "provider": None,
-                            "confidence": None,
-                            "escalateBelow": spec.get("escalate_below", _DEFAULT_ESCALATE_BELOW),
-                            "latencyMs": 0.0,
-                            "error": None,
-                            "usedAlternative": None,
-                            "result": None,
-                        }
-                    )
+                    # (Run 32.) The live event goes through the same
+                    # `_step_event` as every other finish, so a `not_run`
+                    # step carries the same shape — including `latencyMs`
+                    # 0.0 — instead of a hand-built second shape that can
+                    # drift from it.
+                    record = {
+                        "name": spec["name"],
+                        "status": "not_run",
+                        "attempts": 0,
+                        "provider": None,
+                        "confidence": None,
+                        "escalateBelow": spec.get("escalate_below", _DEFAULT_ESCALATE_BELOW),
+                        "latencyMs": 0.0,
+                        "error": None,
+                        "usedAlternative": None,
+                        "result": None,
+                    }
+                    step_records.append(record)
                     results[spec["name"]] = None
                     # Live progress: the step never started, but the panel
                     # should show it as not run, not stuck "pending".
                     self._emit_progress(
-                        on_step_progress,
-                        {
-                            "event": "step_finished",
-                            "step": spec["name"],
-                            "index": j,
-                            "total": len(steps),
-                            "status": "not_run",
-                            "attempts": 0,
-                            "confidence": None,
-                            "error": None,
-                            "usedAlternative": None,
-                        },
+                        on_step_progress, self._step_event("step_finished", record, j, len(steps))
                     )
 
         confidences = [r["confidence"] for r in step_records if r["confidence"] is not None]

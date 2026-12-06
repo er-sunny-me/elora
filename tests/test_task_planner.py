@@ -407,6 +407,13 @@ class TestPlannerProgress(unittest.TestCase):
         self.assertEqual([e["confidence"] for e in finished], [0.9, 0.7])
         self.assertEqual([e["index"] for e in finished], [0, 1])
         self.assertTrue(all(e["total"] == 2 for e in finished))
+        # Run 32: each finish carries its latency — the SAME number the
+        # finished report stores, so the live panel and the report can
+        # never disagree about how long a step took.
+        for event, step in zip(finished, out["steps"]):
+            self.assertIsInstance(event.get("latencyMs"), float)
+            self.assertGreaterEqual(event["latencyMs"], 0.0)
+            self.assertEqual(event["latencyMs"], step["latencyMs"])
 
     def test_abort_marks_unrun_steps_not_run(self):
         out = self.planner.run_plan(
@@ -429,6 +436,11 @@ class TestPlannerProgress(unittest.TestCase):
         )
         self.assertEqual(self.events[-1]["attempts"], 0)
         self.assertIsNotNone(self.events[2]["error"])
+        # Run 32: the failed step reports the time it spent failing; the
+        # step that never ran reports 0.0 — it took no time at all.
+        self.assertIsInstance(self.events[2].get("latencyMs"), float)
+        self.assertGreaterEqual(self.events[2]["latencyMs"], 0.0)
+        self.assertEqual(self.events[-1].get("latencyMs"), 0.0)
 
     def test_substitute_emits_alternative_start_and_substituted_finish(self):
         out = self.planner.run_plan(

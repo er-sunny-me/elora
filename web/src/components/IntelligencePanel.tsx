@@ -797,6 +797,11 @@ export function IntelligencePanel({
                                       <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
                                         {step.confidence != null && `conf ${formatConfidence(step.confidence)}`}
                                         {step.attempts != null && step.attempts > 1 && ` · ${step.attempts} attempts`}
+                                        {/* Run 32: per-step latency — only
+                                            once the step finished (a
+                                            running step has none yet, and
+                                            a never-run step took 0ms). */}
+                                        {step.latencyMs != null && step.latencyMs > 0 && ` · ${Math.round(step.latencyMs)}ms`}
                                         {step.usedAlternative && ` · via ${step.usedAlternative}`}
                                       </span>
                                     </div>

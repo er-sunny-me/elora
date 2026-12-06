@@ -269,6 +269,10 @@ export interface GoalPlanProgressStep {
   status: string;
   attempts?: number;
   confidence?: number | null;
+  // Run 32: per-step latency in ms — the same number the finished report
+  // stores; null while the step is pending/running, 0 for a step that
+  // never ran.
+  latencyMs?: number | null;
   usedAlternative?: string;
 }
 

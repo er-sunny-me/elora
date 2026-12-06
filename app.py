@@ -365,7 +365,7 @@ class RosePcBackend:
                         progress["currentIndex"] = None
                         progress["currentStep"] = None
                         progress["steps"] = [
-                            {"name": str(n), "status": "pending", "attempts": 0, "confidence": None}
+                            {"name": str(n), "status": "pending", "attempts": 0, "confidence": None, "latencyMs": None}
                             for n in names
                         ]
                     elif kind == "step_started":
@@ -383,6 +383,12 @@ class RosePcBackend:
                             step["attempts"] = attempts if isinstance(attempts, int) else step.get("attempts", 0)
                             conf = event.get("confidence")
                             step["confidence"] = conf if isinstance(conf, (int, float)) else None
+                            # Run 32: per-step latency, same number the
+                            # finished report stores (0.0 for a step that
+                            # never ran). A non-numeric value stays None —
+                            # the panel treats None as "no time yet".
+                            lat = event.get("latencyMs")
+                            step["latencyMs"] = lat if isinstance(lat, (int, float)) else None
                             if event.get("usedAlternative"):
                                 step["usedAlternative"] = str(event["usedAlternative"])
                             if progress.get("currentIndex") == idx:
