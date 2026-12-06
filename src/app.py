@@ -68,6 +68,7 @@ from src.core.workspace_manager import (
 from src.core.paths import AVATAR_2D_DIR, REPO_ROOT, WEB_DIST_DIR
 from src.intelligence.compaction import TranscriptCompactor
 from src.intelligence.hooks import HookRegistry
+from src.intelligence.session_store import TextSessionStore
 
 logger = logging.getLogger(__name__)
 
@@ -498,6 +499,14 @@ class RosePcBackend:
         # rolling checkpoint for _text_history. Created here (not lazily)
         # so get_snapshot() always has stats to report.
         self._compactor = TranscriptCompactor()
+        # Session persistence (Run 73, OpenClaw session store): the text
+        # session survives a restart — history + compaction checkpoint
+        # are restored from disk. A missing/corrupt file just starts
+        # empty; persistence never breaks boot.
+        self._session_store = TextSessionStore()
+        self._session_restored = False
+        self._session_saved_at: Optional[float] = None
+        self._restore_text_session()
         self.memory_store.intelligence_engine = self.intelligence
         self.consolidator = MemoryConsolidatorAgent(
             memory_store=self.memory_store,
@@ -2150,6 +2159,11 @@ class RosePcBackend:
                 "logs": list(self._logs),
                 "commands": list(getattr(self, "_commands", ())),
                 "compaction": self._compactor.get_stats(),
+                "textSession": {
+                    "restored": getattr(self, "_session_restored", False),
+                    "messages": len(self._text_history),
+                    "savedAt": getattr(self, "_session_saved_at", None),
+                },
                 "tasks": self.memory_store.list_tasks(),
                 "telemetry": self.get_telemetry(),
                 "memories": self.memory_store.list_recent_memories(40),
@@ -2268,6 +2282,47 @@ class RosePcBackend:
             declarations=[],
         )
 
+    # -- text-history session persistence (Run 73, OpenClaw) ---------
+    def _restore_text_session(self) -> None:
+        """Restore the text session (history + compaction checkpoint)
+        saved by an earlier process. Never raises — a missing or bad
+        file just means an empty history, exactly like a fresh boot."""
+        try:
+            store = getattr(self, "_session_store", None)
+            if store is None:
+                return
+            state = store.load()
+            if not state:
+                return
+            compactor = getattr(self, "_compactor", None)
+            if compactor is not None:
+                compactor.restore_state(state.get("compactor") or {})
+            self._text_history = list(state.get("history") or [])
+            self._session_restored = True
+            logger.info(
+                "Restored text session: %d messages, %d prior compactions",
+                len(self._text_history),
+                compactor.compactions if compactor is not None else 0,
+            )
+        except Exception:
+            logger.exception("Text session restore failed; starting with empty history")
+
+    def _persist_text_session(self) -> None:
+        """Best-effort save of the text session (history + checkpoint).
+        Never raises — a failed save is logged and the turn goes on."""
+        try:
+            store = getattr(self, "_session_store", None)
+            compactor = getattr(self, "_compactor", None)
+            if store is None or compactor is None:
+                return
+            if store.save(
+                history=list(self._text_history),
+                compactor=compactor.export_state(),
+            ):
+                self._session_saved_at = time.time()
+        except Exception:
+            logger.exception("Text session persist failed")
+
     def _compacted_history(self) -> List[Dict[str, str]]:
         """``prior_history`` for the next text-mode request: compact first
         (at most once per call — OpenClaw's request-boundary rule), then
@@ -2287,6 +2342,9 @@ class RosePcBackend:
                 outcome = compactor.compact(self._text_history, self._summarize_history)
                 if outcome["compacted"]:
                     self._text_history = outcome["history"]
+                    # The checkpoint changed — persist it with the tail,
+                    # so a restart rebuilds from the new summary.
+                    self._persist_text_session()
                     logger.info(
                         "Compacted text history: %d messages -> %d kept, %d tokens -> %d (%s)",
                         outcome["droppedMessages"] + outcome["keptMessages"],
@@ -2322,6 +2380,9 @@ class RosePcBackend:
         self._text_history.append({"role": "assistant", "content": reply})
         if len(self._text_history) > 24:
             self._text_history = self._text_history[-24:]
+        # Persist the turn, so a restart keeps the conversation (and
+        # the next boot restores it instead of starting empty).
+        self._persist_text_session()
 
     def start_session(self, client_id=None, allow_pc_audio: bool = False) -> Dict[str, Any]:
         with self._lock:

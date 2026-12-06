@@ -13,6 +13,7 @@ This file tests the compactor pure (no model, no backend) and the
 backend wiring through a real ``RosePcBackend`` on the same
 fake-``sounddevice`` harness as tests/test_hooks.py.
 """
+import os
 import sys
 import tempfile
 import time
@@ -26,6 +27,7 @@ from src.intelligence.compaction import (
     estimate_tokens,
 )
 from src.intelligence.hooks import HookRegistry
+from src.intelligence.session_store import TextSessionStore
 
 
 def _msg(role, text):
@@ -289,6 +291,19 @@ class TestBackendCompactionWiring(unittest.TestCase):
         self._app_env_patch.start()
         from src.app import RosePcBackend
 
+        # Session persistence (Run 73) must not leak between tests:
+        # point the store at a scratch file, so a previous test's
+        # saved history/checkpoint can never restore into this backend
+        # and change the exact prior_history these tests assert on.
+        self._session_tmp = tempfile.TemporaryDirectory()
+        self._store_patch = patch(
+            "src.app.TextSessionStore",
+            lambda *a, **k: TextSessionStore(
+                path=os.path.join(self._session_tmp.name, "text-session.json")
+            ),
+        )
+        self._store_patch.start()
+
         self.backend = RosePcBackend(http_port=18787, ws_port=18788)
         self.b = self.backend
         self.b._refresh_env_settings = lambda: None  # keep test api key
@@ -351,7 +366,9 @@ class TestBackendCompactionWiring(unittest.TestCase):
         self._run_patch.stop()
         self._env_patch.stop()
         self._app_env_patch.stop()
+        self._store_patch.stop()
         self.tmp.cleanup()
+        self._session_tmp.cleanup()
 
     def _wait_until(self, cond, timeout=5.0):
         deadline = time.monotonic() + timeout

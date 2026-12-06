@@ -44,8 +44,11 @@ no OpenClaw code copied):
 
 from __future__ import annotations
 
+import logging
 import time
 from typing import Any, Callable, Dict, List, Optional
+
+logger = logging.getLogger(__name__)
 
 #: Elora's codebase-wide token estimate: 1 token per 4 chars
 #: (``memory_consolidator.py`` / ``multi_agent.py`` use the same rule).
@@ -133,6 +136,45 @@ class TranscriptCompactor:
             "tokensSavedTotal": self._tokens_saved_total,
             "lastCompactedAt": self._last_compacted_at,
         }
+
+    # -- persistence (Run 73, OpenClaw session store) ------------------
+    def export_state(self) -> Dict[str, Any]:
+        """Everything a restart needs to rebuild this checkpoint:
+        the summary plus its counters. This is what
+        ``TextSessionStore`` persists next to the history."""
+        return {
+            "summary": self._summary,
+            "compactions": self._compactions,
+            "qualityDegraded": self._quality_degraded,
+            "tokensSavedTotal": self._tokens_saved_total,
+            "lastCompactedAt": self._last_compacted_at,
+        }
+
+    def restore_state(self, state: Dict[str, Any]) -> None:
+        """Restore a checkpoint exported by ``export_state``. Tolerant
+        by design: a partial or mistyped dict restores what it can and
+        leaves the rest at defaults — a bad session file must never
+        break boot. Never raises."""
+        if not isinstance(state, dict):
+            return
+        try:
+            summary = state.get("summary")
+            if isinstance(summary, str):
+                self._summary = summary[: self.max_summary_chars]
+            compactions = state.get("compactions")
+            if isinstance(compactions, (int, float)) and compactions >= 0:
+                self._compactions = int(compactions)
+            degraded = state.get("qualityDegraded")
+            if isinstance(degraded, bool):
+                self._quality_degraded = degraded
+            saved = state.get("tokensSavedTotal")
+            if isinstance(saved, (int, float)) and saved >= 0:
+                self._tokens_saved_total = int(saved)
+            last = state.get("lastCompactedAt")
+            if isinstance(last, (int, float)) and last > 0:
+                self._last_compacted_at = float(last)
+        except Exception:
+            logger.warning("Compactor state restore failed; keeping defaults", exc_info=True)
 
     # -- pressure ------------------------------------------------------
     def history_tokens(self, history: List[Dict[str, str]]) -> int:
