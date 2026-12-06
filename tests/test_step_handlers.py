@@ -89,6 +89,7 @@ from intelligence.step_handlers import (
     _MIN_PROFILE_TOKENS,
     _POINTER_ADVERBS,
     _POINTER_DISCOURSE_MARKERS,
+    _POINTER_PRECEDERS,
     _fact_side,
     _fact_side_detail,
     _has_subject,
@@ -6066,6 +6067,54 @@ class TestCompareHandlers(unittest.TestCase):
         self.assertEqual(kind("The former contrasts with the latter.", "former"), "verb")
         self.assertEqual(kind("The latter outshines the other.", "latter"), "verb")
         self.assertEqual(kind("The former hugs the latter.", "former"), "verb")
+        # Run 63: a parenthetical contrast between the verb and its
+        # object is skipped the way the pre-verb one is — the
+        # pointer still reads its verb. Every preceder in the live
+        # set heads the skip (the same set the pre-verb skip uses),
+        # pronouns and ordinals alike; a bare fragment after the
+        # parenthetical still fails closed, and so does a
+        # parenthetical with no pointer inside it.
+        for preceder in sorted(_POINTER_PRECEDERS):
+            self.assertEqual(
+                kind(
+                    f"And with the second outshines, {preceder} the former, the prize.",
+                    "second",
+                ),
+                "verb",
+                preceder,
+            )
+            self.assertEqual(
+                kind(
+                    f"And with the latter outshines, {preceder} the former, the prize.",
+                    "latter",
+                ),
+                "verb",
+                preceder,
+            )
+        self.assertEqual(
+            kind("And with the second outshines, unlike the former, victory.", "second"),
+            "verb",
+        )
+        self.assertEqual(
+            kind("And with the second comes, unlike the former, the prize.", "second"),
+            "verb",
+        )
+        self.assertEqual(
+            kind("And with the second outshines, unlike the former.", "second"),
+            "preceded",
+        )
+        self.assertEqual(
+            kind("And with the second outshines, unlike the prize.", "second"),
+            "preceded",
+        )
+        self.assertEqual(
+            kind("And with the second CEO, unlike the former, the prize.", "second"),
+            "verb",
+        )
+        self.assertEqual(
+            kind("And with the second CEO, unlike the former, wins the prize.", "second"),
+            "preceded",
+        )
 
     def test_word_stems_units(self):
         self.assertIn("write", _word_stems("writes"))
@@ -7799,15 +7848,18 @@ class TestCompareHandlers(unittest.TestCase):
             ),
             "shared",
         )
-        # A parenthetical after the verb is NOT read through — the
-        # kind gate has no skip there (residual, safe direction):
+        # A parenthetical after the verb IS read through now —
+        # Run 63: the kind gate skips "[preceder] the <pointer>"
+        # between the verb and its object, the way the pre-verb
+        # skip already did (Run 54). The Run 62 residual pin
+        # flips shared → "b" (deliberate change).
         self.assertEqual(
             _fact_side(
                 "And with the second outshines, unlike the former, the prize.",
                 "Gemini 4",
                 "Claude Opus",
             ),
-            "shared",
+            "b",
         )
         # The old guards still hold behind the new joint: a
         # relative clause, a mid-clause "with the ordinal", a plain
@@ -7843,6 +7895,369 @@ class TestCompareHandlers(unittest.TestCase):
             "a",
         )
 
+    def test_fact_side_fronted_with_post_verb_parenthetical(self):
+        # Run 63: a parenthetical contrast between the verb and its
+        # object is read through — "And with the second outshines,
+        # unlike the former, the prize." stayed shared (Run 62
+        # residual, probe-measured: kind "preceded" — the
+        # accompaniment check saw "unlike" where the object should
+        # be), while the pre-verb twin already landed on its side.
+        # Unknown verbs, both directions, article object:
+        for verb in ("outshines", "eclipses", "trounces", "dwarfs", "surpasses"):
+            self.assertEqual(
+                _fact_side(
+                    f"And with the second {verb}, unlike the former, the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "b",
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"And with the first {verb}, unlike the latter, the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "a",
+            )
+        self.assertEqual(
+            _fact_side_detail(
+                "And with the second outshines, unlike the former, the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            ("b", "pronoun"),
+        )
+        # Pronoun pointers read the same way:
+        for pointer, side in (("latter", "b"), ("former", "a")):
+            other = "former" if pointer == "latter" else "latter"
+            self.assertEqual(
+                _fact_side(
+                    f"And with the {pointer} outshines, unlike the {other}, the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                side,
+            )
+        # Listed verbs, and a second preceder head ("than" — the
+        # pre-verb skip reads it too, probe-measured):
+        for verb in ("comes", "follows", "arrives"):
+            self.assertEqual(
+                _fact_side(
+                    f"And with the second {verb}, unlike the former, the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "b",
+            )
+        self.assertEqual(
+            _fact_side(
+                "And with the second outshines, than the former, the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        # Bare-noun object, both directions, and indefinite articles:
+        for noun in ("victory", "success", "glory"):
+            self.assertEqual(
+                _fact_side(
+                    f"And with the second outshines, unlike the former, {noun}.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "b",
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"And with the first outshines, unlike the latter, {noun}.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "a",
+            )
+        for article in ("a prize", "an award", "the other"):
+            self.assertEqual(
+                _fact_side(
+                    f"And with the second outshines, unlike the former, {article}.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "b",
+            )
+        # A semicolon after the verb, and an adverb on either side
+        # of the parenthetical (with and without its own comma):
+        self.assertEqual(
+            _fact_side(
+                "And with the second outshines; unlike the former, the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the second outshines, clearly, unlike the former, the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the second outshines, unlike the former, clearly the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the second outshines, unlike the former, clearly, the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the second outshines, unlike the former, clearly victory.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        # A pre-verb adverb with the post-verb parenthetical, and
+        # two adverbs split across it:
+        self.assertEqual(
+            _fact_side(
+                "And with the second quite outshines, unlike the former, the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the second outshines, clearly, unlike the former, quickly the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        # All 13 leaders, both directions, and punctuation lead-ins:
+        for lead_in in (
+            "And", "But", "So", "Then", "Also", "Yet", "However",
+            "Still", "Now", "Well", "Even", "Just", "Only",
+        ):
+            self.assertEqual(
+                _fact_side(
+                    f"{lead_in} with the second outshines, unlike the former, the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "b",
+                lead_in,
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"{lead_in} with the first outshines, unlike the latter, the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "a",
+                lead_in,
+            )
+        self.assertEqual(
+            _fact_side(
+                "In the end, with the second outshines, unlike the former, the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "Note: with the second outshines, unlike the former, the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        # Unattributed first clause — the second subject stands alone:
+        self.assertEqual(
+            _fact_side(
+                "It is cheap, and with the second outshines, unlike the former, the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        # A second pointer after the parenthetical reads as its own
+        # subject — shared-"both", the Run 62 comma-ends-the-clause way:
+        self.assertEqual(
+            _fact_side(
+                "And with the second outshines, unlike the former, the first wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        # The kind gate still does the attributing — everything it
+        # fails closed on stays shared: a noun in the verb slot
+        # with no article after it, a denylist word, a homograph
+        # bare object (the article disambiguates it), the
+        # three-adverb cap, a bare fragment, a parenthetical with
+        # no pointer inside it, and a doubled parenthetical:
+        for noun in ("CEO", "model"):
+            self.assertEqual(
+                _fact_side(
+                    f"And with the second {noun}, unlike the former, wins the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "shared",
+            )
+        for word in sorted(_FRONTED_ACCOMPANIMENT_NON_NOUNS):
+            self.assertEqual(
+                _fact_side(
+                    f"And with the second outshines, unlike the former, {word}.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "shared",
+            )
+        for word in ("change", "help", "praise", "support"):
+            self.assertEqual(
+                _fact_side(
+                    f"And with the second outshines, unlike the former, {word}.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "shared",
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"And with the second outshines, unlike the former, the {word}.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "b",
+            )
+        self.assertEqual(
+            _fact_side(
+                "And with the second very clearly quite outshines, unlike the former, the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the second outshines, unlike the former.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the second outshines, unlike the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the second outshines, unlike the former, unlike the latter, the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        # The trade-off, pinned (Run 55 philosophy, one clause
+        # further out): a noun in the verb slot followed by an
+        # article object — even past a parenthetical — reads as a
+        # verb, the same as "CEO the prize wins." without one.
+        self.assertEqual(
+            _fact_side(
+                "And with the second CEO, unlike the former, the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        # Residuals (safe direction): "the other" is no pointer
+        # word, and a multi-word parenthetical phrase is skipped in
+        # neither position — the pre-verb twin stays shared too
+        # (probe-measured, both positions).
+        self.assertEqual(
+            _fact_side(
+                "And with the second outshines, unlike the other, the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        for phrase in (
+            "in contrast to the former",
+            "as opposed to the former",
+            "compared with the former",
+            "in comparison with the former",
+        ):
+            self.assertEqual(
+                _fact_side(
+                    f"And with the second outshines, {phrase}, the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "shared",
+                phrase,
+            )
+        # The old guards still hold behind the new skip: a relative
+        # clause, a mid-clause "with the ordinal", a plain sequence
+        # fact, a dislocated subject, and the garden-path comma +
+        # adverb (the verb belongs to the earlier subject):
+        self.assertEqual(
+            _fact_side(
+                "The guide ships with the first, appears in the index.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The box comes with the first, contains the manual.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The first step comes with the setup.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the second, the first wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former, with the latter, surprisingly, comes the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+
     def test_compare_items_fronted_with_verb_comma_pointer_facts(self):
         # Run 62, end to end: an ordinal in a fronted "with" phrase
         # whose verb carries a pause comma lands on its side
@@ -7868,6 +8283,35 @@ class TestCompareHandlers(unittest.TestCase):
         self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (2, 2, 1))
         self.assertEqual(out["sideAFacts"][1]["fact"], "And with the first comes, victory.")
         self.assertEqual(out["sideBFacts"][1]["fact"], "And with the second outshines, the prize.")
+        self.assertEqual(out["sharedFacts"][0]["fact"], "It does something.")
+        self.assertEqual(out["confidence"], 0.7)
+
+    def test_compare_items_fronted_with_post_verb_parenthetical_pointer_facts(self):
+        # Run 63, end to end: an ordinal in a fronted "with" phrase
+        # whose verb and object are split by a parenthetical
+        # contrast lands on its side through level 2, no embedder
+        # needed. Before Run 63 both facts stayed shared
+        # (probe-measured).
+        facts = {
+            "facts": [
+                {"fact": "Gemini 4 is fast and cheap.", "source": "Gemini 4 speed"},
+                {"fact": "Claude Opus writes careful code.", "source": "Claude Opus coding"},
+                {"fact": "And with the second outshines, unlike the former, the prize.", "source": "AI news roundup"},
+                {"fact": "And with the first comes, unlike the latter, victory.", "source": "AI news roundup"},
+                {"fact": "It does something.", "source": "AI news roundup"},
+            ],
+            "factCount": 5,
+        }
+        out = self.registry.default_handler(
+            "compare_items",
+            _threaded_input(
+                "Compare Gemini 4 with Claude Opus — sort the gathered facts by side",
+                {"extract_facts": facts},
+            ),
+        )
+        self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (2, 2, 1))
+        self.assertEqual(out["sideAFacts"][1]["fact"], "And with the first comes, unlike the latter, victory.")
+        self.assertEqual(out["sideBFacts"][1]["fact"], "And with the second outshines, unlike the former, the prize.")
         self.assertEqual(out["sharedFacts"][0]["fact"], "It does something.")
         self.assertEqual(out["confidence"], 0.7)
 

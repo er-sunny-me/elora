@@ -714,6 +714,20 @@ _FRONTED_WITH_BARE_OBJECT_DENY = (
     )
     + ")"
 )
+# Run 63: the parenthetical contrast that may sit between the verb
+# and its object ("outshines, unlike the former, the prize") — the
+# same single-word preceders the kind gate skips in
+# ``_is_fronted_accompaniment``, longest first so "versus" wins
+# over "vs", so the marker and the gate cannot drift apart. The
+# comma after the verb is already consumed by the verb slot's
+# ``[,;]?``; the parenthetical carries its own closing ``[,;]?``.
+# A multi-word parenthetical ("in contrast to the former") is not
+# covered — the gate does not skip it either, in either position.
+_FRONTED_WITH_PARENTHETICAL = (
+    r"(?:\s*(?:"
+    + "|".join(sorted(_POINTER_PRECEDERS, key=len, reverse=True))
+    + r")\s+the\s+(?:former|latter|first|second)[,;]?)?"
+)
 _COMPARATIVE_MARKERS = (
     r"\bthan\b",
     r"\bmore\b",
@@ -860,14 +874,33 @@ _COMPARATIVE_MARKERS = (
     # word ("outshines, home") and the three-adverb cap all stay
     # shared, and a double comma ("outshines,, the prize") still
     # fails closed — one ``[,;]?`` matches one comma.
+    # Run 63: a parenthetical contrast may sit between the verb and
+    # its object ("And with the second outshines, unlike the former,
+    # the prize." — the Run 62 residual): the kind gate already
+    # reads through it, but the marker refused, so ordinals stayed
+    # shared while pronouns landed. The parenthetical slot sits
+    # after the post-verb adverb group, with a second adverb group
+    # after it — the same order the gate reads (adverbs, then the
+    # parenthetical, then adverbs again) — so "clearly, unlike the
+    # former," and "unlike the former, clearly" both consult their
+    # ordinals. The kind gate still does the attributing, so a
+    # marker that fires where the gate fails closed changes nothing.
     r"\bwith\s+the\s+(?:first|second)[,;]?\s+(?:"
     + _FRONTED_WITH_ADVERB
     + r"[,;]?\s+){0,2}(?!the\b|a\b|an\b)[a-z]+[,;]?(?:\s+"
+    + _FRONTED_WITH_ADVERB
+    + r"[,;]?){0,2}"
+    + _FRONTED_WITH_PARENTHETICAL
+    + r"(?:\s+"
     + _FRONTED_WITH_ADVERB
     + r"[,;]?){0,2}\s+(?:the|a|an)\s+[a-z]+\b",
     r"\bwith\s+the\s+(?:first|second)[,;]?\s+(?:"
     + _FRONTED_WITH_ADVERB
     + r"[,;]?\s+){0,2}(?!the\b|a\b|an\b)[a-z]+[,;]?(?:\s+"
+    + _FRONTED_WITH_ADVERB
+    + r"[,;]?){0,2}"
+    + _FRONTED_WITH_PARENTHETICAL
+    + r"(?:\s+"
     + _FRONTED_WITH_ADVERB
     + r"[,;]?){0,2}\s+"
     + _FRONTED_WITH_BARE_OBJECT_DENY
@@ -1072,8 +1105,11 @@ def _is_fronted_accompaniment(words_after: "list[str]") -> bool:
     fronted accompaniment: a verb followed, after up to two more
     adverbs, by an article and its object ("comes the prize",
     "arrives the package", "comes a prize") or by a bare-noun object
-    ("comes victory", "arrives success" — Run 55). That shape is a
-    whole clause about the pointer ("With the latter comes the prize."
+    ("comes victory", "arrives success" — Run 55). A parenthetical
+    contrast may sit between the verb and its object too
+    ("outshines, unlike the former, the prize" — Run 63), with
+    adverbs on either side of it. That shape is a whole clause
+    about the pointer ("With the latter comes the prize."
     — the prize comes with the latter), so the pointer is its subject.
     The verb may be one the list does not know ("outshines the prize"
     — Run 55, the Run 41 shape argument: the word is none of the
@@ -1095,6 +1131,26 @@ def _is_fronted_accompaniment(words_after: "list[str]") -> bool:
     rest = _skip_pointer_adverbs(words_after[1:])
     if not rest:
         return False
+    # Run 63: a parenthetical contrast may sit between the verb and
+    # its object ("And with the second outshines, unlike the former,
+    # the prize.") — the same [preceder, "the", pointer] shape the
+    # pre-verb skip in ``_pointer_use_kind`` already skips (Run 54),
+    # now in the post-verb position. Adverbs may sit on either side
+    # of it, so they are re-skipped after it; a parenthetical with
+    # no object after it ("outshines, unlike the former.") still
+    # fails closed below, the same as a bare verb. A multi-word
+    # parenthetical ("in contrast to the former") is NOT skipped —
+    # the pre-verb skip does not cover it either, in either
+    # position, so it stays a consistent residual (pinned by test).
+    if (
+        len(rest) >= 3
+        and rest[0] in _POINTER_PRECEDERS
+        and rest[1] == "the"
+        and rest[2] in _POINTER_WORDS
+    ):
+        rest = _skip_pointer_adverbs(rest[3:])
+        if not rest:
+            return False
     if rest[0] in ("the", "a", "an"):
         return len(rest) >= 2
     return _is_bare_accompaniment_noun(rest[0])
