@@ -28,6 +28,7 @@ from src.memory.cron_timezone import (  # noqa: E402
     resolve_timezone,
     wall_to_epoch_ms,
 )
+from src.memory.cron_stagger import stable_stagger_offset_ms  # noqa: E402
 from src.memory.memory_store import (  # noqa: E402
     MemoryVectorStore,
     can_schedule_reach_active_hours,
@@ -369,6 +370,10 @@ class TestCreateCronJobTimezone(unittest.TestCase):
     def test_poll_advances_daily_job_in_its_zone(self):
         # A daily 09:00 Kolkata job due at 04:00 UTC (09:30 IST) advances
         # to tomorrow 09:00 IST = 03:30 UTC — not to 09:00 local time.
+        # (Run 84: the advance also applies the default 5-minute stagger
+        # — daily 09:00 is top-of-hour — so the next run is 03:30 UTC
+        # plus this job's deterministic offset, not 03:30 sharp. The
+        # inserted row is the first in a fresh DB, so its id is 1.)
         conn = sqlite3.connect(self.store.db_path)
         conn.execute(
             "INSERT INTO cron_jobs (title, instruction, schedule_type,"
@@ -381,7 +386,11 @@ class TestCreateCronJobTimezone(unittest.TestCase):
         due = self.store.poll_due_jobs(now_ms=_utc_ms(2026, 12, 7, 4, 0))
         self.assertEqual([j["title"] for j in due], ["Z"])
         jobs = self.store.list_cron_jobs()
-        self.assertEqual(jobs[0]["next_run_at"], _utc_ms(2026, 12, 8, 3, 30))
+        self.assertEqual(
+            jobs[0]["next_run_at"],
+            _utc_ms(2026, 12, 8, 3, 30)
+            + stable_stagger_offset_ms(1, 300000),
+        )
 
 
 class _ScriptedStore:

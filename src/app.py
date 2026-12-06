@@ -3711,6 +3711,7 @@ def make_http_handler(backend: RosePcBackend):
                 action_target = str(body.get("actionTarget", "") or "")
                 active_hours = str(body.get("activeHours") or "").strip() or None
                 timezone = str(body.get("timezone") or "").strip() or None
+                stagger_ms = body.get("staggerMs")
                 try:
                     res = backend.memory_store.create_cron_job(
                         title=title,
@@ -3722,6 +3723,7 @@ def make_http_handler(backend: RosePcBackend):
                         action_target=action_target,
                         active_hours=active_hours,
                         timezone=timezone,
+                        stagger_ms=stagger_ms,
                     )
                     backend._broadcast({"type": "data_changed"})
                     self._send_json(200, res)

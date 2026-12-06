@@ -26,6 +26,12 @@ from src.memory.cron_timezone import (
     resolve_timezone,
     wall_to_epoch_ms,
 )
+from src.memory.cron_stagger import (
+    apply_stagger_to_next_run,
+    normalize_stagger_ms,
+    resolve_effective_stagger_ms,
+    stable_stagger_offset_ms,
+)
 
 LEGACY_DB_PATH = os.path.join(os.path.expanduser("~"), ".gema_pc", "gema_memory.db")
 LEGACY_ROSE_DB_PATH = os.path.join(os.path.expanduser("~"), ".rose_pc", "rose_memory.db")
@@ -165,13 +171,17 @@ def _normalize_schedule_type(schedule_type: str) -> str:
     return st
 
 
-def compute_next_run_ms(
+def _compute_next_run_ms_plain(
     schedule_type: str,
     schedule_value: str,
     now_ms: Optional[int] = None,
     timezone: Optional[str] = None,
 ) -> int:
-    """Next occurrence of a schedule, as epoch ms.
+    """Next occurrence of a schedule, as epoch ms, WITHOUT stagger.
+
+    This is the plain wall-clock math; :func:`compute_next_run_ms`
+    wraps it and applies the schedule-level stagger (Run 84) for
+    recurring top-of-hour jobs that carry a job id.
 
     ``timezone`` is the job's IANA zone (Run 82, OpenClaw cron ``tz``):
     daily / once-clock / once-ISO / cron wall clocks are read in that zone
@@ -284,6 +294,53 @@ def compute_next_run_ms(
     raise ValueError(f"Unknown schedule_type: {schedule_type}")
 
 
+def compute_next_run_ms(
+    schedule_type: str,
+    schedule_value: str,
+    now_ms: Optional[int] = None,
+    timezone: Optional[str] = None,
+    job_id: Any = None,
+    stagger_ms: Any = None,
+) -> int:
+    """Next occurrence of a schedule, as epoch ms (stagger-aware).
+
+    ``timezone`` is the job's IANA zone (Run 82, OpenClaw cron ``tz``):
+    daily / once-clock / once-ISO / cron wall clocks are read in that zone
+    (``"09:00"`` in ``Asia/Kolkata`` is 09:00 IST, i.e. 03:30 UTC), while
+    interval schedules are durations and ignore it. ``None`` means PC
+    local time, exactly as before. A wall time that does not exist
+    (spring-forward gap) is skipped — daily moves to the next day, cron
+    skips that minute, and a one-time ISO time is refused.
+
+    ``job_id`` + ``stagger_ms`` apply the schedule-level stagger (Run 84,
+    OpenClaw ``src/cron/stagger.ts`` + ``jobs-scheduling.ts``): a
+    recurring top-of-hour schedule (cron minute ``"0"``, or daily
+    ``"HH:00"``) fires at its base time plus a deterministic per-job
+    offset inside the stagger window (default 5 min, explicit
+    ``stagger_ms`` overrides, ``0`` = exact). Without a job id there is
+    no stable offset to compute, so the plain time is returned — this is
+    the creation-time case, where the id does not exist yet and the
+    caller recomputes after the INSERT. ``once`` and ``interval``
+    schedules never stagger.
+    """
+    st = _normalize_schedule_type(schedule_type)
+    if st in ("cron", "daily") and job_id is not None:
+        window = resolve_effective_stagger_ms(st, schedule_value, stagger_ms)
+        if window > 0:
+            offset = stable_stagger_offset_ms(job_id, window)
+            if offset > 0:
+                now = now_ms if now_ms is not None else int(time.time() * 1000)
+                tz = timezone
+                return apply_stagger_to_next_run(
+                    lambda cursor_ms: _compute_next_run_ms_plain(
+                        st, schedule_value, cursor_ms, timezone=tz
+                    ),
+                    now,
+                    offset,
+                )
+    return _compute_next_run_ms_plain(schedule_type, schedule_value, now_ms, timezone)
+
+
 def can_schedule_reach_active_hours(
     schedule_type: str,
     schedule_value: str,
@@ -291,6 +348,7 @@ def can_schedule_reach_active_hours(
     end_min: int,
     now_ms: Optional[int] = None,
     timezone: Optional[str] = None,
+    stagger_ms: Any = None,
 ) -> bool:
     """Can this schedule EVER fire inside the active-hours window?
 
@@ -304,6 +362,18 @@ def can_schedule_reach_active_hours(
     cron wall clocks ARE the job's wall clock, so those branches need no
     conversion; the interval branch simulates occurrences, so its
     minute-of-day is computed in the job's zone.
+
+    A staggered job (Run 84) is checked on its real fire range, not
+    just its authored clock time: a recurring top-of-hour schedule
+    fires at its authored slot plus a per-job offset of up to
+    ``stagger_ms`` (default 5 min), so the check looks at every minute
+    from the slot up to the slot plus ``(stagger_ms - 1) // 60000``
+    minutes. A daily 09:00 job with a 09:02-09:05 window can fire
+    (its slot lands at 09:00-09:04), but a daily 03:00 job with an
+    08:00-22:00 window still cannot (03:00-03:04 never lands inside)
+    and is still refused — the Run 80 guard keeps its teeth. ``once``
+    and ``interval`` schedules never stagger, so their branches are
+    unchanged.
 
     - daily / once-with-a-clock-time: that one clock time must be inside.
     - once relative ("in 10m"): True — it fires once, soon; the
@@ -321,6 +391,25 @@ def can_schedule_reach_active_hours(
     sv = schedule_value.strip()
     now = now_ms or int(time.time() * 1000)
 
+    # Stagger reach (Run 84): a staggered top-of-hour schedule fires
+    # anywhere from its authored slot up to this many minutes past it
+    # (offset < stagger_ms, so the last reachable minute is the slot
+    # plus (stagger_ms - 1) // 60000). Zero when the schedule does not
+    # stagger — the branches below then behave exactly as before.
+    extra_min = 0
+    if st in ("cron", "daily"):
+        window_ms = resolve_effective_stagger_ms(st, sv, stagger_ms)
+        if window_ms > 0:
+            extra_min = (window_ms - 1) // 60000
+
+    def _slot_reaches(slot_min: int) -> bool:
+        # Any minute the staggered fire can land on, wrapping past
+        # midnight, inside the window?
+        return any(
+            is_minute_in_window((slot_min + d) % 1440, start_min, end_min)
+            for d in range(extra_min + 1)
+        )
+
     if st == "daily":
         m = re.match(r"^(\d{1,2}):(\d{2})$", sv)
         if not m:
@@ -328,7 +417,7 @@ def can_schedule_reach_active_hours(
         hh, mm = int(m.group(1)), int(m.group(2))
         if hh > 23 or mm > 59:
             raise ValueError(f"Invalid daily time (expected HH:MM): {sv}")
-        return is_minute_in_window(hh * 60 + mm, start_min, end_min)
+        return _slot_reaches(hh * 60 + mm)
 
     if st == "once":
         dur_re = re.compile(
@@ -384,9 +473,7 @@ def can_schedule_reach_active_hours(
             if not _match_cron_field(h_f, h):
                 continue
             for minute in range(60):
-                if _match_cron_field(m_f, minute) and is_minute_in_window(
-                    h * 60 + minute, start_min, end_min
-                ):
+                if _match_cron_field(m_f, minute) and _slot_reaches(h * 60 + minute):
                     return True
         return False
 
@@ -454,6 +541,7 @@ class MemoryVectorStore:
                     action_target TEXT NOT NULL DEFAULT '',
                     active_hours TEXT,
                     timezone TEXT,
+                    stagger_ms INTEGER,
                     created_at INTEGER NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS cron_runs (
@@ -498,6 +586,16 @@ class MemoryVectorStore:
             # Pre-existing DBs gain the column with no data loss.
             try:
                 conn.execute("ALTER TABLE cron_jobs ADD COLUMN timezone TEXT")
+            except sqlite3.OperationalError:
+                pass
+            # Schedule-level stagger window (Run 84, OpenClaw cron
+            # staggerMs): nullable INTEGER milliseconds; NULL = no
+            # explicit window, so the default applies (5 min for
+            # recurring top-of-hour schedules, 0 otherwise); 0 = fire
+            # exactly on schedule. Pre-existing DBs gain the column
+            # with no data loss; old rows stay NULL (default behaviour).
+            try:
+                conn.execute("ALTER TABLE cron_jobs ADD COLUMN stagger_ms INTEGER")
             except sqlite3.OperationalError:
                 pass
             # Retry state (Run 81, OpenClaw cron retry-hint): how many times
@@ -1008,6 +1106,7 @@ class MemoryVectorStore:
         action_target: str = "",
         active_hours: Optional[str] = None,
         timezone: Optional[str] = None,
+        stagger_ms: Any = None,
     ) -> Dict[str, Any]:
         now_ms = int(time.time() * 1000)
         norm_type = _normalize_schedule_type(schedule_type)
@@ -1015,6 +1114,19 @@ class MemoryVectorStore:
         # before the row exists. The zone governs both the schedule's wall
         # clock and the active-hours window; None = PC local time.
         zone = normalize_timezone(timezone)
+        # Schedule-level stagger window (Run 84, OpenClaw cron staggerMs):
+        # validated here, before the row exists. None = no explicit
+        # window (the default applies: 5 min for recurring top-of-hour
+        # schedules, 0 otherwise); 0 = fire exactly on schedule. A
+        # supplied-but-unusable value is refused, like a bad timezone.
+        stagger: Optional[int] = None
+        if stagger_ms is not None:
+            stagger = normalize_stagger_ms(stagger_ms)
+            if stagger is None:
+                raise ValueError(
+                    "staggerMs must be a non-negative integer number of "
+                    "milliseconds (0 = exact, max 3600000)"
+                )
         next_run = compute_next_run_ms(norm_type, schedule_value, now_ms, timezone=zone)
         # Active-hours window (Run 80, OpenClaw cron activeHours): validated
         # here, before the row exists, so a bad window or a schedule that
@@ -1022,7 +1134,8 @@ class MemoryVectorStore:
         # that silently never fires. Stored normalized ("08:00-22:00").
         window = parse_active_hours(active_hours)
         if window is not None and not can_schedule_reach_active_hours(
-            norm_type, schedule_value, window[0], window[1], now_ms, timezone=zone
+            norm_type, schedule_value, window[0], window[1], now_ms, timezone=zone,
+            stagger_ms=stagger,
         ):
             raise ValueError(
                 f"Schedule {schedule_value!r} can never fire inside active hours "
@@ -1034,8 +1147,8 @@ class MemoryVectorStore:
         with self._lock, self._connect() as conn:
             cur = conn.execute(
                 """
-                INSERT INTO cron_jobs (title, instruction, schedule_type, schedule_value, next_run_at, enabled, auto_execute, action_type, action_target, active_hours, timezone, created_at)
-                VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
+                INSERT INTO cron_jobs (title, instruction, schedule_type, schedule_value, next_run_at, enabled, auto_execute, action_type, action_target, active_hours, timezone, stagger_ms, created_at)
+                VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     title.strip(),
@@ -1048,10 +1161,27 @@ class MemoryVectorStore:
                     (action_target or "").strip(),
                     stored_window,
                     zone,
+                    stagger,
                     now_ms,
                 ),
             )
             jid = cur.lastrowid
+            # The stagger offset needs the real job id, which only exists
+            # after the INSERT — recompute the first run with it now, in
+            # the same locked block, so no poll can fire the unstaggered
+            # time in between. Only recurring top-of-hour schedules move;
+            # everything else keeps the plain next run computed above.
+            if norm_type in ("cron", "daily"):
+                staggered = compute_next_run_ms(
+                    norm_type, schedule_value, now_ms, timezone=zone,
+                    job_id=jid, stagger_ms=stagger,
+                )
+                if staggered != next_run:
+                    next_run = staggered
+                    conn.execute(
+                        "UPDATE cron_jobs SET next_run_at = ? WHERE id = ?",
+                        (next_run, jid),
+                    )
         return {
             "ok": True,
             "id": jid,
@@ -1060,6 +1190,7 @@ class MemoryVectorStore:
             "nextRunFormatted": datetime.fromtimestamp(next_run / 1000.0).strftime("%Y-%m-%d %H:%M:%S"),
             "activeHours": stored_window,
             "timezone": zone,
+            "staggerMs": stagger,
         }
 
     def list_cron_jobs(self, include_disabled: bool = True) -> List[Dict[str, Any]]:
@@ -1203,6 +1334,12 @@ class MemoryVectorStore:
                             r["schedule_value"],
                             now,
                             timezone=r["timezone"] if "timezone" in r.keys() else None,
+                            # Schedule-level stagger (Run 84): the advance
+                            # keeps the job's own deterministic offset, so
+                            # a top-of-hour job fires at :00 + offset every
+                            # occurrence, not just the first one.
+                            job_id=r["id"],
+                            stagger_ms=r["stagger_ms"] if "stagger_ms" in r.keys() else None,
                         )
                         conn.execute(
                             "UPDATE cron_jobs SET next_run_at = ?, last_run_at = ? WHERE id = ?",
