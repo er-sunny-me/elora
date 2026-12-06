@@ -1323,7 +1323,7 @@ class RosePcBackend:
                 )
             else:
                 self._broadcast({"type": "vault_changed"})
-            if name in ("save_memory", "delete_memory", "create_reminder_or_cron", "delete_reminder", "delete_cron_job", "set_user_profile"):
+            if name in ("save_memory", "delete_memory", "create_reminder_or_cron", "delete_reminder", "delete_cron_job", "update_reminder", "set_user_profile"):
                 self._broadcast({"type": "data_changed"})
             if self._audio_owner is not None:
                 self._set_state("listening", self._voice_blocker or "Listening...")
@@ -2919,7 +2919,7 @@ class RosePcBackend:
                     elif not res.get("ok") and res.get("error"):
                         detail = f" {res.get('error')}"
                     self._append_log("Action", f"{status} {name}{detail}", kind="action")
-                    if name in ("save_memory", "delete_memory", "create_reminder_or_cron", "delete_reminder", "delete_cron_job", "set_user_profile"):
+                    if name in ("save_memory", "delete_memory", "create_reminder_or_cron", "delete_reminder", "delete_cron_job", "update_reminder", "set_user_profile"):
                         self._broadcast({"type": "data_changed"})
                     return res
 
@@ -3977,6 +3977,68 @@ def make_http_handler(backend: RosePcBackend):
                 self._send_json(200 if res.get("ok") else 404, res)
                 return
 
+            self._send_json(404, {"ok": False, "error": "Not found"})
+
+        def do_PUT(self) -> None:
+            # Run 88 — the only PUT route: update a cron job (OpenClaw
+            # cron.update). A partial patch: only the fields present in
+            # the body change; an explicit null clears activeHours /
+            # timezone / staggerMs. Validation lives in the store and
+            # raises ValueError on a bad patch (400); a missing job is
+            # a 404. Mirrors the POST /api/cron field names.
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            try:
+                body = self._read_json_body()
+            except Exception as e:
+                if "too large" in str(e):
+                    self._send_json(413, {"ok": False, "error": "Request body too large"})
+                else:
+                    self._send_json(400, {"ok": False, "error": f"Invalid JSON: {e}"})
+                return
+            if path.startswith("/api/cron/"):
+                try:
+                    jid = int(path.rsplit("/", 1)[-1])
+                except ValueError:
+                    self._send_json(400, {"ok": False, "error": "Invalid job ID"})
+                    return
+                if not isinstance(body, dict):
+                    self._send_json(400, {"ok": False, "error": "Expected a JSON object"})
+                    return
+                api_to_store = {
+                    "title": "title",
+                    "instruction": "instruction",
+                    "scheduleType": "schedule_type",
+                    "scheduleValue": "schedule_value",
+                    "autoExecute": "auto_execute",
+                    "actionType": "action_type",
+                    "actionTarget": "action_target",
+                    "activeHours": "active_hours",
+                    "timezone": "timezone",
+                    "staggerMs": "stagger_ms",
+                    "enabled": "enabled",
+                }
+                unknown = sorted(set(body) - set(api_to_store))
+                if unknown:
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": f"Unknown field(s): {', '.join(unknown)}"},
+                    )
+                    return
+                patch = {
+                    api_to_store[k]: v for k, v in body.items()
+                }
+                try:
+                    res = backend.memory_store.update_cron_job(jid, **patch)
+                except (ValueError, TypeError) as e:
+                    self._send_json(400, {"ok": False, "error": str(e)})
+                    return
+                if res is None:
+                    self._send_json(404, {"ok": False, "error": "Job not found"})
+                    return
+                backend._broadcast({"type": "data_changed"})
+                self._send_json(200, res)
+                return
             self._send_json(404, {"ok": False, "error": "Not found"})
 
         def do_DELETE(self) -> None:

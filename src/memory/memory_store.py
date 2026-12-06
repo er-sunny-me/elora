@@ -1299,6 +1299,281 @@ class MemoryVectorStore:
         )
         return True
 
+    def update_cron_job(self, job_id: int, **fields: Any) -> Optional[Dict[str, Any]]:
+        """Partially update a cron job (Run 88, OpenClaw ``cron.update`` /
+        ``applyJobPatch`` in the local clone
+        ``~/workspace/agent-refs/openclaw``, MIT-licensed).
+
+        OpenClaw's update is a patch: ``cron.update(job.id, patch)``
+        changes only the fields the patch names (its tests patch
+        ``{ name: "Renamed" }``, ``{ enabled: ... }``,
+        ``{ delivery: { target: "owner" } }``, ``{ payload }``), and
+        the mutation goes through the mutation-completion guard
+        (``src/cron/mutation-completion.ts``: ``cron.add`` /
+        ``cron.update`` / ``cron.remove``) so one invocation keeps
+        only the effect its mutation owner accepted. Elora's own
+        patch, same idea, Elora's shape — no wholesale copy, the
+        validation and the reschedule rules below are Elora's:
+
+        - Only the fields passed change; anything else keeps its
+          stored value. ``None`` clears ``active_hours`` /
+          ``timezone`` / ``stagger_ms`` (back to "no window" / PC
+          local time / the default stagger window). Any other keyword
+          raises ``TypeError`` — a patch with a misspelled field is
+          refused rather than silently ignored.
+        - Validation is creation's validation (Run 80/82/84) run on
+          the *merged* values, before anything is written: the
+          schedule must still parse, the timezone must still resolve,
+          the stagger window must still be usable, and a job with an
+          active-hours window must still be able to reach it — a bad
+          patch raises ``ValueError`` and the row is untouched.
+        - When a schedule-affecting field changes (``schedule_type``,
+          ``schedule_value``, ``timezone``, ``stagger_ms``),
+          ``next_run_at`` is recomputed from now with the job id and
+          the stagger (exactly like creation's post-INSERT recompute),
+          and any pending retry is cleared — the old failure belonged
+          to the old schedule. Editing only the title / instruction /
+          action leaves ``next_run_at`` alone.
+        - A spent one-shot (disabled, ``next_run_at`` in the past)
+          rescheduled to a future time is re-enabled — unless the
+          patch itself sets ``enabled``, which always wins. A paused
+          recurring job keeps its pause — only the spent-once case
+          resurrects.
+        - A patch that changes nothing effective returns the current
+          job with ``changed == []`` and fires no event. A missing job
+          returns ``None`` and fires nothing.
+        - After the write commits, ``cron:job:updated`` fires (the
+          Run 86 event — until now it only ever fired for a toggle)
+          with ``changed`` (the API-style field names that changed)
+          plus the new schedule shape (``scheduleValue`` /
+          ``activeHours`` / ``timezone`` / ``staggerMs`` /
+          ``enabled``, when changed). The instruction text is never
+          in the payload — only ``"instruction"`` in ``changed``.
+        - Read, validate and write happen in one locked block, so a
+          concurrent toggle can never be silently overwritten by a
+          stale read (the validation is pure computation, no I/O —
+          the scheduler's poll holds the same lock across the same
+          schedule math).
+        """
+        allowed = {
+            "title", "instruction", "schedule_type", "schedule_value",
+            "auto_execute", "action_type", "action_target",
+            "active_hours", "timezone", "stagger_ms", "enabled",
+        }
+        unknown = sorted(set(fields) - allowed)
+        if unknown:
+            raise TypeError(
+                f"Unknown cron job field(s): {', '.join(unknown)}"
+            )
+        if not fields:
+            raise ValueError("Nothing to update: pass at least one field")
+
+        now_ms = int(time.time() * 1000)
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM cron_jobs WHERE id = ?", (int(job_id),)
+            ).fetchone()
+            if row is None:
+                return None
+            cur = dict(row)
+
+            def _pick(name, current):
+                return fields[name] if name in fields else current
+
+            # --- validate the merged values (same guards as creation) ---
+            title = _pick("title", cur["title"])
+            if not isinstance(title, str) or not title.strip():
+                raise ValueError("title must be a non-empty string")
+            title = title.strip()
+            instruction = _pick("instruction", cur["instruction"])
+            if not isinstance(instruction, str) or not instruction.strip():
+                raise ValueError("instruction must be a non-empty string")
+            instruction = instruction.strip()
+            raw_stype = _pick("schedule_type", cur["schedule_type"])
+            if not isinstance(raw_stype, str):
+                raise ValueError("schedule_type must be a string")
+            stype = _normalize_schedule_type(raw_stype)
+            sval = _pick("schedule_value", cur["schedule_value"])
+            if not isinstance(sval, str) or not sval.strip():
+                raise ValueError("schedule_value must be a non-empty string")
+            sval = sval.strip()
+            auto_execute = _pick("auto_execute", bool(cur["auto_execute"]))
+            if not isinstance(auto_execute, bool):
+                raise ValueError("auto_execute must be a boolean")
+            action_type = _pick("action_type", cur["action_type"])
+            if not isinstance(action_type, str):
+                raise ValueError("action_type must be a string")
+            action_type = action_type.strip() or "agent"
+            action_target = _pick("action_target", cur["action_target"])
+            if not isinstance(action_target, str):
+                raise ValueError("action_target must be a string")
+            action_target = action_target.strip()
+            enabled = _pick("enabled", bool(cur["enabled"]))
+            if not isinstance(enabled, bool):
+                raise ValueError("enabled must be a boolean")
+            raw_window = _pick("active_hours", cur["active_hours"])
+            if raw_window is not None and not isinstance(raw_window, str):
+                raise ValueError("active_hours must be a string or null")
+            window = parse_active_hours(raw_window)
+            zone = normalize_timezone(_pick("timezone", cur["timezone"]))
+            raw_stagger = _pick("stagger_ms", cur["stagger_ms"])
+            stagger: Optional[int] = None
+            if raw_stagger is not None:
+                stagger = normalize_stagger_ms(raw_stagger)
+                if stagger is None:
+                    raise ValueError(
+                        "staggerMs must be a non-negative integer number of "
+                        "milliseconds (0 = exact, max 3600000)"
+                    )
+            # The merged schedule must still parse, and (like creation) a
+            # job with an active-hours window must still be able to reach
+            # it — otherwise the patch would build a job that never fires.
+            compute_next_run_ms(stype, sval, now_ms, timezone=zone)
+            if window is not None and not can_schedule_reach_active_hours(
+                stype, sval, window[0], window[1], now_ms, timezone=zone,
+                stagger_ms=stagger,
+            ):
+                raise ValueError(
+                    f"Schedule {sval!r} can never fire inside active hours "
+                    f"{format_active_hours(window[0], window[1])!r}"
+                )
+            stored_window = (
+                format_active_hours(window[0], window[1])
+                if window is not None else None
+            )
+
+            # --- what actually changes (API-style names, for the event) ---
+            new_values = {
+                "title": title,
+                "instruction": instruction,
+                "schedule_type": stype,
+                "schedule_value": sval,
+                "auto_execute": 1 if auto_execute else 0,
+                "action_type": action_type,
+                "action_target": action_target,
+                "active_hours": stored_window,
+                "timezone": zone,
+                "stagger_ms": stagger,
+                "enabled": 1 if enabled else 0,
+            }
+            api_names = {
+                "title": "title",
+                "instruction": "instruction",
+                "schedule_type": "scheduleType",
+                "schedule_value": "scheduleValue",
+                "auto_execute": "autoExecute",
+                "action_type": "actionType",
+                "action_target": "actionTarget",
+                "active_hours": "activeHours",
+                "timezone": "timezone",
+                "stagger_ms": "staggerMs",
+                "enabled": "enabled",
+            }
+            changed = [
+                api_names[col]
+                for col in (
+                    "title", "instruction", "schedule_type", "schedule_value",
+                    "auto_execute", "action_type", "action_target",
+                    "active_hours", "timezone", "stagger_ms", "enabled",
+                )
+                if new_values[col] != cur[col]
+            ]
+            schedule_changed = any(
+                c in changed
+                for c in ("scheduleType", "scheduleValue", "timezone", "staggerMs")
+            )
+            next_run = cur["next_run_at"]
+            if schedule_changed:
+                # Recompute with the job id, like creation's post-INSERT
+                # recompute — a recurring top-of-hour job keeps its
+                # deterministic stagger offset under the new schedule.
+                next_run = compute_next_run_ms(
+                    stype, sval, now_ms, timezone=zone,
+                    job_id=int(job_id), stagger_ms=stagger,
+                )
+                if next_run != cur["next_run_at"]:
+                    changed.append("nextRunAt")
+            resurrect = (
+                schedule_changed
+                and "enabled" not in fields
+                and cur["schedule_type"] == "once"
+                and not cur["enabled"]
+                and cur["next_run_at"] <= now_ms
+                and next_run > now_ms
+            )
+            if resurrect:
+                # A spent one-shot rescheduled to the future must be able
+                # to fire again; a paused recurring job is untouched.
+                new_values["enabled"] = 1
+                enabled = True
+                if "enabled" not in changed:
+                    changed.append("enabled")
+
+            if not changed:
+                # Nothing effective changed — return the current job, no
+                # write, no event. (A no-op patch is not an update.)
+                return {
+                    "ok": True,
+                    "id": cur["id"],
+                    "title": cur["title"],
+                    "nextRunAt": cur["next_run_at"],
+                    "nextRunFormatted": datetime.fromtimestamp(
+                        cur["next_run_at"] / 1000.0
+                    ).strftime("%Y-%m-%d %H:%M:%S"),
+                    "activeHours": cur["active_hours"],
+                    "timezone": cur["timezone"],
+                    "staggerMs": cur["stagger_ms"],
+                    "changed": [],
+                }
+
+            sets = ", ".join(f"{col} = ?" for col in new_values)
+            params = list(new_values.values())
+            if schedule_changed:
+                # The old retry belonged to the old schedule: a fresh
+                # schedule starts from a clean retry count.
+                sets += ", next_run_at = ?, retry_count = 0, retry_at = NULL"
+                params.append(next_run)
+            params.append(int(job_id))
+            conn.execute(
+                f"UPDATE cron_jobs SET {sets} WHERE id = ?", params
+            )
+            updated = dict(
+                conn.execute(
+                    "SELECT * FROM cron_jobs WHERE id = ?", (int(job_id),)
+                ).fetchone()
+            )
+        # The job now carries the new values (committed above) — tell
+        # the hooks. The payload carries the new schedule shape, never
+        # the instruction text (only "instruction" in ``changed``).
+        extra: Dict[str, Any] = {"changed": sorted(changed)}
+        if "scheduleValue" in changed:
+            extra["scheduleValue"] = sval
+        if "activeHours" in changed:
+            extra["activeHours"] = stored_window
+        if "timezone" in changed:
+            extra["timezone"] = zone
+        if "staggerMs" in changed:
+            extra["staggerMs"] = stagger
+        if "enabled" in changed:
+            extra["enabled"] = bool(enabled)
+        self._emit_cron_event(
+            CRON_JOB_UPDATED,
+            job_event_payload(updated, **extra),
+        )
+        return {
+            "ok": True,
+            "id": updated["id"],
+            "title": updated["title"],
+            "nextRunAt": updated["next_run_at"],
+            "nextRunFormatted": datetime.fromtimestamp(
+                updated["next_run_at"] / 1000.0
+            ).strftime("%Y-%m-%d %H:%M:%S"),
+            "activeHours": updated["active_hours"],
+            "timezone": updated["timezone"],
+            "staggerMs": updated["stagger_ms"],
+            "changed": sorted(changed),
+        }
+
     def record_cron_run(self, job_id: int, outcome: str) -> None:
         with self._lock, self._connect() as conn:
             conn.execute("INSERT INTO cron_runs(job_id, started_at, outcome) VALUES (?, ?, ?)",

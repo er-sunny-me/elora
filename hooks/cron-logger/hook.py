@@ -1,14 +1,14 @@
-"""Bundled hook: cron-logger (Run 85, extended Run 86, Run 87).
+"""Bundled hook: cron-logger (Run 85, extended Run 86, Run 87, Run 88).
 
 Elora's own cron lifecycle events — ``cron:job:triggered`` /
 ``cron:job:skipped`` / ``cron:job:retry`` / ``cron:job:failed`` (Run 85)
 plus the CRUD events ``cron:job:created`` / ``cron:job:updated`` /
 ``cron:job:deleted`` (Run 86) plus the outcome event
-``cron:job:completed`` (Run 87) — each become one JSON line in
-``<log_dir>/hooks.jsonl``. Only the event name, the job id, the
-schedule shape and the outcome fields are recorded — the instruction
-text is never written to the log (the privacy rule from the
-session-logger: a hook log is an audit trail, not a transcript).
+``cron:job:completed`` (Run 87) plus the update fields (Run 88) — each
+become one JSON line in ``<log_dir>/hooks.jsonl``. Only the event name,
+the job id, the schedule shape and the outcome fields are recorded —
+the instruction text is never written to the log (the privacy rule from
+the session-logger: a hook log is an audit trail, not a transcript).
 
 ``handle`` takes the 3-argument form so it receives the registry's
 context (``log_dir``). Without a ``log_dir`` in the context the hook
@@ -47,6 +47,13 @@ def handle(event, payload, context):
         # instruction text.
         "scheduleValue",
         "enabled",
+        # Run 88 — update fields: which fields an update changed
+        # (field names only) plus the new zone / stagger window.
+        # ``changed`` never carries a value, only names — the
+        # instruction text stays out of the log.
+        "changed",
+        "timezone",
+        "staggerMs",
         # Run 87 — outcome fields: whether the handoff succeeded and
         # the recorded outcome label. The label is a fixed status
         # string (e.g. "Macro executed"), never instruction text.

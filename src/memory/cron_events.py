@@ -30,9 +30,11 @@ from typing import Any, Dict
 #: macro scheduler all go through it).
 CRON_JOB_CREATED = "cron:job:created"
 #: A job was changed by its owner (store: toggle_cron_job — enable /
-#: disable). Scheduler-internal state changes (retry re-enable, poll
-#: advance, disable-on-final-failure) do NOT fire this; they are
-#: bookkeeping, and the outcome events already describe them.
+#: disable — or update_cron_job, Run 88, which carries ``changed``
+#: plus the new schedule shape). Scheduler-internal state changes
+#: (retry re-enable, poll advance, disable-on-final-failure) do NOT
+#: fire this; they are bookkeeping, and the outcome events already
+#: describe them.
 CRON_JOB_UPDATED = "cron:job:updated"
 #: A job was deleted (store: delete_cron_job).
 CRON_JOB_DELETED = "cron:job:deleted"

@@ -14,7 +14,9 @@ completed job becomes one JSON line in `<log_dir>/hooks.jsonl` (the
 registry's `log_dir`, passed via the hook context), next to the
 session-logger lines. A `completed` line carries `ok` (did the
 handoff succeed) and the recorded outcome label — `triggered` only
-says the job fired.
+says the job fired. An `updated` line carries `changed` (the field
+names an update touched — names only, never values) plus the new
+schedule shape when the schedule itself moved.
 
 **Privacy rule (the session-logger's, kept):** a job's instruction text
 is never logged — only the event name, the job id, the schedule shape,
