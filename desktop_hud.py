@@ -434,6 +434,7 @@ class DesktopHudController:
         self._shutdown = False
         self._state = "idle"
         self._muted = False
+        self._mic_amp = 0.0
         self._speaker_amp = 0.0
         self._active_workers = 0
         self._renderer: Optional[EloraPuppetRenderer] = None
@@ -450,6 +451,7 @@ class DesktopHudController:
         self,
         state: Optional[str] = None,
         muted: Optional[bool] = None,
+        mic_amp: Optional[float] = None,
         speaker_amp: Optional[float] = None,
         active_workers: Optional[int] = None,
     ) -> None:
@@ -457,6 +459,8 @@ class DesktopHudController:
             self._state = str(state)
         if muted is not None:
             self._muted = bool(muted)
+        if mic_amp is not None:
+            self._mic_amp = float(mic_amp)
         if speaker_amp is not None:
             self._speaker_amp = float(speaker_amp)
         if active_workers is not None:
@@ -522,7 +526,7 @@ class DesktopHudController:
             top_row.pack(fill="x", pady=(0, 5))
             status_lbl = tk.Label(
                 top_row,
-                text="● idle",
+                text="● Voice OFF",
                 fg="#bae6fd",
                 bg="#0f1524",
                 font=("Segoe UI", 8.5, "bold"),
@@ -532,7 +536,7 @@ class DesktopHudController:
 
             live_btn = tk.Button(
                 top_row,
-                text="Live",
+                text="Voice ON",
                 command=lambda: self._dispatch_action(self._on_toggle_live),
                 bg="#0284c7",
                 fg="#fff",
@@ -697,13 +701,23 @@ class DesktopHudController:
                     avatar_lbl.configure(image=tk_img)
 
                     is_live = st not in ("idle", "error")
+                    if self._active_workers > 0:
+                        st_txt = f"● {self._active_workers} agents"
+                    elif is_live:
+                        mic_pct = 0 if self._muted else min(100, int(round(self._mic_amp * 100)))
+                        st_txt = f"● {st} · {mic_pct}%" if st != "connecting" else "● connecting..."
+                    else:
+                        st_txt = "● Voice OFF"
                     status_lbl.configure(
-                        text=f"● {self._active_workers} agents" if self._active_workers > 0 else f"● {st}",
-                        fg="#34d399" if st == "speaking" else ("#f43f5e" if st == "acting" else "#bae6fd"),
+                        text=st_txt,
+                        fg="#34d399" if st == "speaking" else ("#38bdf8" if is_live else "#94a3b8"),
                     )
                     live_btn.configure(
-                        text="Stop" if is_live else "Live",
-                        bg="#be123c" if is_live else "#0284c7",
+                        text="Voice OFF" if is_live else "Voice ON",
+                        bg="#059669" if is_live else "#0284c7",
+                    )
+                    dock.configure(
+                        highlightbackground="#34d399" if st == "speaking" else ("#38bdf8" if is_live else "#475569")
                     )
                     mute_btn.configure(text="Unmute" if self._muted else "Mute")
 

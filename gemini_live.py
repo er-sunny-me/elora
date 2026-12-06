@@ -255,7 +255,7 @@ class PcSettings:
     telegram_enabled: bool = False
     telegram_bot_token: str = ""
     telegram_allowed_chat_ids: str = ""
-    floating_hud_on_start: bool = False
+    floating_hud_on_start: bool = True
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -308,7 +308,7 @@ class PcSettings:
             telegram_enabled=bool(data.get("telegram_enabled", False)),
             telegram_bot_token=str(data.get("telegram_bot_token", "") or ""),
             telegram_allowed_chat_ids=str(data.get("telegram_allowed_chat_ids", "") or ""),
-            floating_hud_on_start=bool(data.get("floating_hud_on_start", False)),
+            floating_hud_on_start=bool(data.get("floating_hud_on_start", True)),
         )
 
     def with_env_overrides(self, env_path: str = ENV_PATH) -> "PcSettings":

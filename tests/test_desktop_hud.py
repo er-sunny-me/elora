@@ -32,14 +32,39 @@ class TestDesktopHud(unittest.TestCase):
     def test_hud_controller_respects_disable_env_and_state_updates(self):
         with patch.dict(os.environ, {"ROSE_DISABLE_DESKTOP_HUD": "1"}):
             ctl = DesktopHudController(http_port=8765)
-            ctl.update_live_state(state="speaking", muted=True, speaker_amp=0.6, active_workers=2)
+            ctl.update_live_state(state="speaking", muted=True, mic_amp=0.35, speaker_amp=0.6, active_workers=2)
             self.assertEqual(ctl._state, "speaking")
             self.assertTrue(ctl._muted)
+            self.assertEqual(ctl._mic_amp, 0.35)
             self.assertEqual(ctl._active_workers, 2)
             res = ctl.show()
             self.assertTrue(res["ok"])
             self.assertTrue(res["disabled"])
             self.assertFalse(ctl.is_open())
+
+    def test_toggle_voice_from_hud_enables_pc_audio_when_headless(self):
+        from unittest.mock import AsyncMock
+        from app import RosePcBackend
+        import tempfile
+
+        with patch.dict(os.environ, {"ROSE_DISABLE_DESKTOP_HUD": "1", "ROSE_DISABLE_CLICK_OVERLAY": "1"}):
+            with tempfile.TemporaryDirectory() as tmp:
+                with patch.dict(os.environ, {"ROSE_WORKSPACE_ROOT": tmp}):
+                    b = RosePcBackend()
+                    try:
+                        b.settings.local_mic_input = False
+                        with patch.object(b.live_client, "run_session", new=AsyncMock()):
+                            with patch.object(b, "_start_audio_engine", return_value="pc_mic"):
+                                res = b.toggle_voice_from_hud()
+                                self.assertTrue(b.settings.local_mic_input)
+                                self.assertTrue(b.settings.local_speaker_playback)
+                                self.assertTrue(res["ok"], res)
+                                # Calling toggle again turns Voice Mode OFF cleanly
+                                res2 = b.toggle_voice_from_hud()
+                                self.assertTrue(res2["ok"], res2)
+                                self.assertEqual(b.state, "idle")
+                    finally:
+                        b.stop_all()
 
     def test_avatar_2d_files_present(self):
         root = Path(__file__).resolve().parents[1] / "avatar-2d"

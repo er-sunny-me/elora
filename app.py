@@ -525,7 +525,7 @@ class RosePcBackend:
         )
         self.desktop_hud = DesktopHudController(
             http_port=self.http_port,
-            on_toggle_live=lambda: self.stop_session() if self.state not in ("idle", "error") else self.start_session(),
+            on_toggle_live=self.toggle_voice_from_hud,
             on_toggle_mute=self.toggle_mute,
             on_ask=self.send_text,
         )
@@ -1677,7 +1677,12 @@ class RosePcBackend:
                 spk = round(self.speaker_amp if active else 0.0, 4)
                 self._broadcast({"type": "amplitude", "mic": mic, "speaker": spk})
                 if getattr(self, "desktop_hud", None):
-                    self.desktop_hud.update_live_state(state=self.state, muted=self.muted, speaker_amp=float(spk))
+                    self.desktop_hud.update_live_state(
+                        state=self.state,
+                        muted=self.muted,
+                        mic_amp=float(mic),
+                        speaker_amp=float(spk),
+                    )
                 last_sent_zero = not active
             time.sleep(0.05)
 
@@ -2115,16 +2120,16 @@ class RosePcBackend:
                 "cronJobs": self.memory_store.list_cron_jobs(include_disabled=True),
             }
 
-    def start_session(self, client_id=None) -> Dict[str, Any]:
+    def start_session(self, client_id=None, allow_pc_audio: bool = False) -> Dict[str, Any]:
         with self._lock:
-            return self._start_session_locked(client_id)
+            return self._start_session_locked(client_id, allow_pc_audio=allow_pc_audio)
 
-    def _start_session_locked(self, client_id) -> Dict[str, Any]:
+    def _start_session_locked(self, client_id, allow_pc_audio: bool = False) -> Dict[str, Any]:
         self._refresh_env_settings()
         clients = list(self._ws_clients)
         owner = (clients[-1] if client_id is None and clients else
                  next((ws for ws in clients if str(ws.id) == client_id), None))
-        if owner is None:
+        if owner is None and not allow_pc_audio:
             return {"ok": False, "error": "Start Live from a connected dashboard tab."}
         if self.state not in ("idle", "error") or (self._session_thread and self._session_thread.is_alive()):
             if self._audio_owner is owner and self.state not in ("idle", "error"):
@@ -2193,6 +2198,21 @@ class RosePcBackend:
         # (mic mode only). A mic that won't open just logs it.
         self._start_wake_listening()
         return {"ok": True}
+
+    def toggle_voice_from_hud(self) -> Dict[str, Any]:
+        """Toggle Voice Mode ON/OFF directly from the floating 2D Elora HUD.
+
+        If no browser dashboard tab is open, enables PC mic + local speaker
+        mode automatically so Voice Mode works standalone on desktop.
+        """
+        if self.state not in ("idle", "error"):
+            return self.stop_session()
+        with self._lock:
+            has_clients = bool(self._ws_clients)
+            if not has_clients:
+                self.settings.local_mic_input = True
+                self.settings.local_speaker_playback = True
+        return self.start_session(allow_pc_audio=True)
 
     def toggle_mute(self) -> Dict[str, Any]:
         # Same lock as _on_wake_trigger's re-check: a mute cannot
