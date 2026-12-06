@@ -9,10 +9,10 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app import RosePcBackend, public_settings
+from app import RosePcBackend, _annotate_tool_result, _format_command_preview, public_settings
 from desktop_provider import DesktopProvider
-from pc_controller import PcController
-from gemini_live import PcSettings
+from pc_controller import PcController, _check_unsafe_powershell
+from gemini_live import GeminiLivePcClient, PcSettings
 from memory_store import MemoryVectorStore
 from research_helper import research_brief
 
@@ -145,3 +145,112 @@ $form.Add_Shown({ [Console]::WriteLine($form.Handle.ToInt64()); [Console]::Out.F
                 if backend._session_thread:
                     backend._session_thread.join(timeout=2)
                 backend.stop_session()
+
+    def test_command_tracking_and_secret_redaction(self):
+        # Secret args and write/fill text payloads must never leak into web command previews
+        self.assertEqual(_format_command_preview("run_powershell", {"command": "Get-Process | Select -First 3"}), "Get-Process | Select -First 3")
+        vault_preview = _format_command_preview("vault_blind_autofill", {"siteOrUrl": "github.com", "password": "top-secret-password"})
+        self.assertIn("github.com", vault_preview)
+        self.assertNotIn("top-secret-password", vault_preview)
+        type_preview = _format_command_preview("type_text", {"text": "my-secret-pass", "pressEnter": True})
+        self.assertNotIn("my-secret-pass", type_preview)
+
+        backend = RosePcBackend.__new__(RosePcBackend)
+        backend._lock = threading.RLock()
+        backend._ws_loop = None
+        backend._ws_clients = set()
+        backend._logs = __import__("collections").deque(maxlen=50)
+        backend._log_seq = 0
+        backend.workspace_info = None
+        backend.controller = Mock()
+        backend.controller.execute.return_value = {
+            "ok": True,
+            "exitCode": 0,
+            "stdout": "hello from powershell\n",
+            "stderr": "",
+        }
+        broadcasts = []
+        backend._broadcast = lambda payload: broadcasts.append(payload)
+        backend._ws_loop = Mock(is_closed=lambda: False)
+
+        res, cmd_preview, duration_ms, stdout, stderr, exit_code = backend._run_tracked_tool(
+            "Mercury", "run_powershell", {"command": "echo hello"}
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(cmd_preview, "echo hello")
+        self.assertEqual(exit_code, 0)
+        self.assertIn("hello from powershell", stdout)
+        self.assertEqual(stderr, "")
+        self.assertGreaterEqual(duration_ms, 0)
+        self.assertEqual(len(backend._commands), 1)
+        self.assertEqual(backend._commands[0]["status"], "ok")
+        self.assertEqual(backend._commands[0]["source"], "Mercury")
+        self.assertTrue(any(b.get("type") == "command" and b["command"]["status"] == "ok" for b in broadcasts))
+
+        backend.clear_commands()
+        self.assertEqual(len(backend._commands), 0)
+        self.assertTrue(any(b.get("type") == "commands_cleared" for b in broadcasts))
+
+    def test_task_step_records_command_and_output(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            store = MemoryVectorStore(os.path.join(tmp, "db"))
+            tid = store.create_task("Check disk")
+            store.add_task_step(
+                tid,
+                "run_powershell",
+                "returned",
+                command="Get-PSDrive C",
+                output="Free 120GB",
+                exit_code=0,
+                duration_ms=45,
+            )
+            tasks = store.list_tasks()
+            self.assertEqual(len(tasks), 1)
+            step = tasks[0]["steps"][0]
+            self.assertEqual(step["tool"], "run_powershell")
+            self.assertEqual(step["command"], "Get-PSDrive C")
+            self.assertEqual(step["output"], "Free 120GB")
+            self.assertEqual(step["exitCode"], 0)
+            self.assertEqual(step["durationMs"], 45)
+
+    def test_powershell_guards_block_blind_recurse_and_guessed_hermes_npm(self):
+        # Exact failure modes from live log must fail fast without hanging 90s
+        err_rec = _check_unsafe_powershell('Get-ChildItem -Path "$env:LOCALAPPDATA\\hermes" -Recurse')
+        self.assertIsNotNone(err_rec)
+        self.assertIn("-Depth 2", err_rec)
+
+        err_npm = _check_unsafe_powershell("npm install -g @hermes/cli")
+        self.assertIsNotNone(err_npm)
+        self.assertIn("not an npm package", err_npm.lower())
+
+        # Shallow targeted queries pass
+        self.assertIsNone(_check_unsafe_powershell('Get-ChildItem -Path "$env:LOCALAPPDATA\\hermes" -Depth 2'))
+        self.assertIsNone(_check_unsafe_powershell('Test-Path "$env:LOCALAPPDATA\\hermes\\bin\\hermes.exe"'))
+
+        ctrl = PcController(lambda: False, lambda _: None)
+        res = ctrl.execute("run_powershell", {"command": 'Get-ChildItem -Path "$env:LOCALAPPDATA\\hermes" -Recurse'})
+        self.assertFalse(res["ok"])
+        self.assertTrue(res["blocked"])
+
+    def test_tool_result_annotations_prevent_false_completion_claims(self):
+        failed = _annotate_tool_result("run_powershell", {"command": "npm install x"}, {"ok": False, "exitCode": 1})
+        self.assertFalse(failed["actionCompleted"])
+        self.assertTrue(failed["doNotClaimDone"])
+
+        unverified_app = _annotate_tool_result("open_app", {"app": "Chrome"}, {"ok": True, "verified": False})
+        self.assertTrue(unverified_app["verificationRequired"])
+        self.assertTrue(unverified_app["doNotClaimDone"])
+
+        mut_ps = _annotate_tool_result("run_powershell", {"command": "pip install foo"}, {"ok": True, "exitCode": 0})
+        self.assertTrue(mut_ps["verificationRequired"])
+        self.assertIn("verificationHint", mut_ps)
+
+        readonly_ps = _annotate_tool_result("run_powershell", {"command": "Test-Path C:\\foo"}, {"ok": True, "exitCode": 0})
+        self.assertNotIn("verificationRequired", readonly_ps)
+
+    def test_prompts_enforce_gather_plan_verify_and_honesty(self):
+        prompt = GeminiLivePcClient()._build_system_prompt(PcSettings())
+        self.assertIn("GATHER INFO FIRST", prompt)
+        self.assertIn("PLAN BEFORE CHANGING ANYTHING", prompt)
+        self.assertIn("VERIFY EVERY CHANGE", prompt)
+        self.assertIn("ZERO HALLUCINATION", prompt)

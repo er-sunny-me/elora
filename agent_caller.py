@@ -91,9 +91,15 @@ AGENT_CATALOG: List[Dict[str, Any]] = [
         "aliases": ["hermes", "hermes-agent", "nous hermes"],
         "domains": ["research", "writing", "coding", "automation"],
         "cliNames": ["hermes", "hermes.exe"],
-        "extraPaths": [r"%LOCALAPPDATA%\hermes\bin\hermes.exe", r"~\.local\bin\hermes.exe",
-                       r"~\.hermes\hermes-agent\venv\Scripts\hermes.exe",
-                       r"~\.hermes\hermes-agent\.venv\Scripts\hermes.exe"],
+        "extraPaths": [
+            r"%LOCALAPPDATA%\hermes\bin\hermes.exe",
+            r"%LOCALAPPDATA%\hermes\bin\hermes.cmd",
+            r"%LOCALAPPDATA%\hermes\hermes-agent\venv\Scripts\hermes.exe",
+            r"%LOCALAPPDATA%\hermes\hermes-agent\.venv\Scripts\hermes.exe",
+            r"~\.local\bin\hermes.exe",
+            r"~\.hermes\hermes-agent\venv\Scripts\hermes.exe",
+            r"~\.hermes\hermes-agent\.venv\Scripts\hermes.exe",
+        ],
         "appNames": ["Hermes"],
         "headless": True,
         "priorityByDomain": {"research": 100, "writing": 100, "coding": 72, "automation": 90},
@@ -432,7 +438,17 @@ def discover_pc_agents(
     candidates.sort(key=lambda item: (item["domainScore"], int(item["headlessCapable"]), int(item["currentlyOpen"])), reverse=True)
 
     hermes_info = next((d for d in discovered if d["id"] == "hermes" and d["cliPath"]), None)
-    hermes_home_exists = os.path.isdir(os.path.expanduser("~/.hermes"))
+    hermes_candidates = [
+        os.path.expandvars(r"%LOCALAPPDATA%\hermes"),
+        os.path.expanduser("~/.hermes"),
+    ]
+    hermes_home_dir = next((p for p in hermes_candidates if p and os.path.isdir(p)), "")
+    hermes_home_exists = bool(hermes_home_dir)
+    hermes_agent_dir = (
+        os.path.join(hermes_home_dir, "hermes-agent")
+        if hermes_home_dir and os.path.isdir(os.path.join(hermes_home_dir, "hermes-agent"))
+        else ""
+    )
     hermes_sessions = _list_hermes_sessions(hermes_exe) if (include_sessions and hermes_exe) else []
 
     if domain in ("research", "writing"):
@@ -456,9 +472,17 @@ def discover_pc_agents(
         "ok": True,
         "taskType": domain,
         "hermesInstalled": bool(hermes_info),
-        "hermesDiagnostics": {"cliPath": hermes_exe, "homeDirectoryExists": hermes_home_exists,
-                              "state": "cli_found" if hermes_exe else
-                              ("folder_only_cli_unverified" if hermes_home_exists else "cli_not_found")},
+        "hermesDiagnostics": {
+            "cliPath": hermes_exe,
+            "homeDirectoryExists": hermes_home_exists,
+            "homeDirectoryPath": hermes_home_dir,
+            "agentDirectoryPath": hermes_agent_dir,
+            "state": "cli_found" if hermes_exe else (
+                "agent_repo_found_cli_missing" if hermes_agent_dir else (
+                    "folder_only_cli_unverified" if hermes_home_exists else "cli_not_found"
+                )
+            ),
+        },
         "recommendedPrimary": recommended,
         "recommendationReason": reason,
         "recommendedForDomain": candidates[:6],

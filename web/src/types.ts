@@ -9,13 +9,36 @@ export type AgentState =
 export type UiMode = "normal" | "jarvis";
 export type ActiveTab = "voice" | "tasks" | "memory" | "intelligence" | "vault" | "settings";
 
+export interface TaskStep {
+  tool: string;
+  outcome: "returned" | "verified" | "failed";
+  command?: string;
+  output?: string;
+  exitCode?: number;
+  durationMs?: number;
+}
+
 export interface TaskRun {
   id: number;
   title: string;
   started_at: number;
   state: "queued" | "running" | "answered" | "failed" | "cancelled" | "interrupted";
   summary: string;
-  steps: { tool: string; outcome: "returned" | "verified" | "failed" }[];
+  steps: TaskStep[];
+}
+
+export interface CommandEntry {
+  id: number;
+  ts: string;
+  source: string;
+  tool: string;
+  command: string;
+  status: "running" | "ok" | "failed" | "blocked";
+  exitCode: number | null;
+  durationMs: number | null;
+  stdout: string;
+  stderr: string;
+  summary: string;
 }
 
 export interface PcSettings {
@@ -349,6 +372,7 @@ export interface SnapshotPayload {
   activeInput?: string;
   activeOutput?: string;
   logs: LogEntry[];
+  commands?: CommandEntry[];
   telemetry: TelemetryData;
   memories: MemoryItem[];
   cronJobs: CronJobItem[];

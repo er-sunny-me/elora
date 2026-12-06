@@ -9,6 +9,7 @@ import type {
   AgentState,
   AudioDevicesCatalog,
   ChromeProfileInfo,
+  CommandEntry,
   CronJobItem,
   EnvSources,
   LogEntry,
@@ -134,6 +135,7 @@ export function useAgentSocket() {
   } | null>(null);
 
   const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [commands, setCommands] = useState<CommandEntry[]>([]);
   const [tasks, setTasks] = useState<TaskRun[]>([]);
   const [telemetry, setTelemetry] = useState<TelemetryData>(DEFAULT_TELEMETRY);
   const [memories, setMemories] = useState<MemoryItem[]>([]);
@@ -201,6 +203,7 @@ export function useAgentSocket() {
     if (snap.activeInput) setActiveInput(snap.activeInput);
     if (snap.activeOutput) setActiveOutput(snap.activeOutput);
     setLogs(snap.logs);
+    setCommands(snap.commands || []);
     setTasks(snap.tasks || []);
     setTelemetry(snap.telemetry);
     setMemories(snap.memories);
@@ -610,6 +613,22 @@ export function useAgentSocket() {
               });
               break;
             }
+            case "command": {
+              const cmd = msg.command as CommandEntry;
+              if (cmd && typeof cmd.id === "number") {
+                setCommands((prev) => {
+                  const idx = prev.findIndex((x) => x.id === cmd.id);
+                  if (idx === -1) return [...prev.slice(-119), cmd];
+                  const next = [...prev];
+                  next[idx] = cmd;
+                  return next;
+                });
+              }
+              break;
+            }
+            case "commands_cleared":
+              setCommands([]);
+              break;
             case "data_changed":
               void refreshData();
               break;
@@ -708,6 +727,7 @@ export function useAgentSocket() {
     stopLiveSession,
     testBrowserMic,
     logs,
+    commands,
     tasks,
     telemetry,
     memories,

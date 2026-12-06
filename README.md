@@ -14,7 +14,113 @@ Elora is an advanced personal AI agent that lives on your Windows PC. Talk to it
 - **Scheduler** — cron-style jobs that run tasks on a schedule
 - **Web research** — Tavily-powered research helper for up-to-date answers
 - **Approval + audit** — sensitive actions pause for your approval and every decision is logged
-- **Web dashboard** — chat, settings, memory, goal plans and live status in one UI
+- **Web dashboard + Live Commands** — chat, settings, memory, goal plans, and a real-time command stream showing every PowerShell/tool invocation, exit code, and output
+
+## How Elora Works (Architecture & Flow)
+
+### System Architecture
+
+```mermaid
+flowchart TB
+    User["User (Voice / Wake Word / Browser Dashboard)"]
+
+    subgraph WebUI["Web Dashboard (React + Vite, :8765 HTTP / :8766 WS)"]
+        Console["VoiceConsole & JARVIS HUD"]
+        CmdFeed["Live Commands & Tool Output"]
+        TasksUI["TaskPanel (Mercury Runs)"]
+        IntelUI["Intelligence, Memory, Cron & Vault Panels"]
+    end
+
+    subgraph Core["Backend Core (app.py — RosePcBackend)"]
+        HTTP["RoseHttpHandler (/api/*)"]
+        WS["WebSocket Hub (JSON + 16k/24k PCM)"]
+        Tracker["Tracked Tool Runner & Verifier"]
+        Cron["PcCronScheduler (cron_scheduler.py)"]
+    end
+
+    subgraph Voice["Voice & Wake Pipeline"]
+        Audio["PcAudioEngine (sounddevice)"]
+        Wake["WakeWordDetector (ONNX: Hey Rose / Hey Jarvis)"]
+        Live["GeminiLivePcClient (gemini_live.py)"]
+    end
+
+    subgraph NonVoice["Non-Voice Brain"]
+        Mercury["InceptionPcClient (Mercury LLM)"]
+    end
+
+    subgraph Control["PC Control, Safety & Providers (pc_controller.py)"]
+        Gate["Approval Gate & JSONL Audit (approval.py)"]
+        Desktop["Desktop UIA / OCR / PyAutoGUI / agent-desktop"]
+        Browser["BrowserProvider (agent-browser / Chrome CDP)"]
+        Shell["PowerShell Runner (with safety & timeout guards)"]
+        Agents["AgentCaller (Hermes, Claude, OpenCode, Antigravity)"]
+        Research["ResearchHelper (Tavily, Search, Web Fetch)"]
+        Vault["BlindPasswordVault (Windows DPAPI)"]
+    end
+
+    subgraph Memory["Long-Term Memory & Intelligence"]
+        MemDB["MemoryVectorStore (SQLite + Local/Gemini Vectors)"]
+        Engine["UserIntelligenceEngine (KG, User Model, Goals, Temporal)"]
+        Planner["GoalDecomposer -> TaskPlanner -> StepHandlers"]
+    end
+
+    User -->|"Voice / Hotkey"| Audio
+    User -->|"UI / Mic / Chat"| WebUI
+    WebUI <-->|"REST + WebSocket"| Core
+
+    Audio -->|"16k PCM (idle)"| Wake
+    Wake -->|"Wake Trigger"| Core
+    Audio <-->|"16k Mic / 24k Speaker"| Live
+    WS <-->|"Browser PCM & Events"| Live
+    WS -->|"Live Commands & Logs"| CmdFeed
+
+    HTTP --> Mercury
+    Cron -->|"Scheduled Trigger"| Core
+    Live -->|"Tool Calls"| Tracker
+    Mercury -->|"Tool Calls"| Tracker
+
+    Tracker --> Gate
+    Gate --> Desktop
+    Gate --> Browser
+    Gate --> Shell
+    Gate --> Agents
+    Gate --> Research
+    Gate --> Vault
+
+    Core --> MemDB
+    MemDB --> Engine
+    HTTP --> Planner
+    Planner --> Engine
+```
+
+### Command Execution, Safety & Verification Flow
+
+```mermaid
+sequenceDiagram
+    participant U as User / Cron
+    participant AI as Gemini Live or Mercury
+    participant B as RosePcBackend (app.py)
+    participant A as Approval Gate (approval.py)
+    participant PC as PcController (pc_controller.py)
+    participant UI as Web Dashboard (Live Commands)
+
+    U->>AI: Request task ("Configure Hermes" / "Run check")
+    Note over AI: 1. Gather local state first (no blind guessing)<br/>2. Form step-by-step plan
+    AI->>B: Invoke tool (e.g. discover_pc_agents / run_powershell)
+    B->>UI: WS broadcast command (status: running)
+    B->>A: Check approval_level & destructive/shell guards
+    alt Needs user approval
+        A-->>U: Win32 Topmost Approval Dialog
+        U-->>A: Approve / Decline
+    end
+    A->>PC: Execute tool (with retry & safety bounds)
+    PC-->>B: Result (ok, exitCode, stdout/stderr, verified)
+    B->>B: _annotate_tool_result() adds doNotClaimDone / verificationHint if failed or unverified
+    B->>UI: WS broadcast command update (EXIT code, duration, stdout/stderr)
+    B-->>AI: Annotated tool result
+    Note over AI: 3. Verify change took effect before claiming done<br/>4. Report exact observed outcome only
+    AI-->>U: Honest verified response
+```
 
 ## Requirements
 
@@ -100,7 +206,7 @@ python app.py [--port 8765] [--ws-port 8766] [--no-browser]
 ## Tests
 
 ```bat
-python -m pytest tests/ -q
+python -m unittest discover -s tests -p "test_*.py"
 ```
 
 ## Notes

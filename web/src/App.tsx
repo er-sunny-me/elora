@@ -59,6 +59,7 @@ export function App() {
     stopLiveSession,
     testBrowserMic,
     logs,
+    commands,
     tasks,
     telemetry,
     memories,
@@ -259,6 +260,7 @@ export function App() {
             onStartLive={startLiveSession}
             onStopLive={stopLiveSession}
             logs={logs}
+            commands={commands}
             telemetry={telemetry}
             onToast={pushToast}
           />

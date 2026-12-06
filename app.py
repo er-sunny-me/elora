@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 from collections import deque
+from contextlib import nullcontext
 from datetime import datetime
 import hashlib
 from http import HTTPStatus
@@ -16,7 +17,7 @@ import urllib.parse
 import urllib.request
 import uuid
 import webbrowser
-from typing import Any, Deque, Dict, List, Optional, Set
+from typing import Any, Deque, Dict, List, Optional, Set, Tuple
 
 import psutil
 import pyautogui
@@ -24,7 +25,7 @@ from pynput import keyboard
 import websockets
 
 import agent_caller
-from approval import needs_approval
+from approval import needs_approval, sanitize_args
 from audio_engine import PcAudioEngine, list_audio_devices
 from browser_provider import BrowserProvider
 from cron_scheduler import PcCronScheduler
@@ -67,6 +68,120 @@ DEFAULT_WS_PORT = 8766
 
 def _now_label() -> str:
     return datetime.now().strftime("%H:%M:%S")
+
+
+def _format_command_preview(name: str, args: Optional[Dict[str, Any]]) -> str:
+    """Build a human-readable, secret-safe command/tool preview for logs and Web UI."""
+    safe = sanitize_args(name, args or {})
+    if name == "run_powershell":
+        return str(safe.get("command") or "").strip()[:500]
+    if name == "call_pc_agent":
+        agent = str(safe.get("agent") or "auto").strip()
+        task_type = str(safe.get("taskType") or "").strip()
+        prompt = str(safe.get("prompt") or "").strip()
+        head = f"{agent} ({task_type})" if task_type else agent
+        return f"{head}: {prompt[:320]}" if prompt else head
+    if name == "open_app":
+        return str(safe.get("app") or "").strip()[:240]
+    if name in ("open_url", "browser_open", "fetch_webpage"):
+        return str(safe.get("url") or "").strip()[:320]
+    if name in ("web_search", "research_brief"):
+        return str(safe.get("query") or safe.get("topic") or "").strip()[:240]
+    if name in ("write_file", "read_file", "list_directory"):
+        return str(safe.get("path") or ".").strip()[:320]
+    if name == "press_hotkey":
+        keys = safe.get("keys")
+        if isinstance(keys, list):
+            return "+".join(str(k) for k in keys[:6])
+    parts: List[str] = []
+    for k, v in safe.items():
+        if v in (None, "", []):
+            continue
+        text_v = json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else str(v)
+        if len(text_v) > 90:
+            text_v = text_v[:87] + "..."
+        parts.append(f"{k}={text_v}")
+    return ", ".join(parts)[:320]
+
+
+def _extract_command_output(name: str, res: Optional[Dict[str, Any]]) -> Tuple[str, str, Optional[int], str]:
+    """Return (stdout, stderr, exit_code, summary) from a controller tool result."""
+    if not isinstance(res, dict):
+        return "", "", None, ""
+    exit_raw = res.get("exitCode")
+    exit_code = int(exit_raw) if isinstance(exit_raw, (int, float)) and not isinstance(exit_raw, bool) else None
+    stdout = str(res.get("stdout") or "")[:4000]
+    stderr = str(res.get("stderr") or "")[:2000]
+    if not stdout and name == "call_pc_agent":
+        inner = res.get("result")
+        if isinstance(inner, dict):
+            stdout = str(inner.get("output") or inner.get("answer") or "")[:4000]
+            stderr = str(inner.get("stderr") or inner.get("error") or "")[:2000]
+        elif res.get("output"):
+            stdout = str(res.get("output") or "")[:4000]
+    summary = str(
+        res.get("failureReason")
+        or res.get("error")
+        or res.get("verificationNote")
+        or res.get("message")
+        or ("verified" if res.get("verified") else "")
+    )[:320]
+    if not summary and res.get("ok") and name == "run_powershell":
+        summary = f"Exit {exit_code if exit_code is not None else 0}"
+    return stdout, stderr, exit_code, summary
+
+
+_MUTATING_PS_RE = None
+
+
+def _looks_like_mutating_powershell(cmd: str) -> bool:
+    import re as _re
+    global _MUTATING_PS_RE
+    if _MUTATING_PS_RE is None:
+        _MUTATING_PS_RE = _re.compile(
+            r"\b(?:install|uninstall|set-|new-|remove-|copy-|move-|rename-|out-file|add-content|set-content|"
+            r"mkdir|rmdir|del|rm|mv|cp|pip|npm|pnpm|uv|winget|choco|git\s+(?:clone|checkout|pull|commit|push|reset)|"
+            r"reg\s+(?:add|delete)|sc\s+|schtasks|netsh|icacls|mklink)\b|(?<![<>])>(?![>=])",
+            _re.IGNORECASE,
+        )
+    return bool(_MUTATING_PS_RE.search(cmd or ""))
+
+
+_UNVERIFIED_UI_TOOLS = frozenset({
+    "type_text", "press_hotkey", "click_coordinates", "click_screen_text",
+    "browser_click", "browser_fill", "browser_press", "open_app", "open_url",
+    "call_pc_agent", "vault_blind_autofill",
+})
+
+
+def _annotate_tool_result(name: str, args: Optional[Dict[str, Any]], res: Dict[str, Any]) -> Dict[str, Any]:
+    """Attach explicit completion & verification signals so the LLM never hallucinates undone work."""
+    if not isinstance(res, dict):
+        return res
+    if not res.get("ok"):
+        res.setdefault("actionCompleted", False)
+        res["doNotClaimDone"] = True
+        res.setdefault(
+            "verificationNote",
+            "THIS ACTION FAILED OR DID NOT COMPLETE. Do NOT tell the user it succeeded; explain the failure or recover cleanly.",
+        )
+        return res
+    if res.get("verified") is False and name in _UNVERIFIED_UI_TOOLS:
+        res["verificationRequired"] = True
+        res["doNotClaimDone"] = True
+        res.setdefault(
+            "verificationNote",
+            "Action was dispatched but NOT yet verified. Run a verification check (get_screen_state / browser_snapshot / Test-Path) before telling the user it succeeded.",
+        )
+    elif name == "run_powershell" and res.get("verified") is not True:
+        cmd = str((args or {}).get("command") or "")
+        if _looks_like_mutating_powershell(cmd):
+            res["verificationRequired"] = True
+            res.setdefault(
+                "verificationHint",
+                "PowerShell mutation ran; verify the change actually took effect (e.g. Test-Path, Get-Content, or --version) before claiming completion.",
+            )
+    return res
 
 
 SECRET_FIELDS = ("api_key", "inception_api_key", "tavily_api_key")
@@ -122,6 +237,8 @@ class RosePcBackend:
         self._goal_plans_lock = threading.Lock()
         self._log_seq = 0
         self._logs: Deque[Dict[str, Any]] = deque(maxlen=300)
+        self._command_seq = 0
+        self._commands: Deque[Dict[str, Any]] = deque(maxlen=120)
         self._active_in_log_id: Optional[int] = None
         self._active_out_log_id: Optional[int] = None
         self._text_history: List[Dict[str, str]] = []
@@ -794,8 +911,7 @@ class RosePcBackend:
                 return {"ok": False, "blocked": True, "error": self._voice_blocker}
             self._reset_stream_logs()
             self._set_state("acting", f"Executing {name}...")
-            self._append_log("Action", f"▶ {name}", kind="action")
-            res = self.controller.execute(name, args)
+            res, cmd_preview, duration_ms, stdout, stderr, exit_code = self._run_tracked_tool("Voice", name, args)
             status = "✓" if res.get("ok") else "✗"
             reason = ""
             cur_level = getattr(getattr(self, "settings", None), "approval_level", "balanced")
@@ -814,7 +930,13 @@ class RosePcBackend:
                 self._voice_shell_failures = 0
             if self._voice_blocker:
                 res.update(blocked=True, nextStep=self._voice_blocker)
-            self._append_log("Action", f"{status} {name} {self._voice_blocker or reason}".strip(), kind="action")
+            detail_msg = self._voice_blocker or reason
+            if not detail_msg and stdout and name == "run_powershell":
+                first_line = stdout.strip().splitlines()[0][:140]
+                detail_msg = f"(exit {exit_code if exit_code is not None else 0}) {first_line}"
+            elif not detail_msg and duration_ms is not None and name == "run_powershell":
+                detail_msg = f"(exit {exit_code if exit_code is not None else 0}, {duration_ms}ms)"
+            self._append_log("Action", f"{status} {name} {detail_msg}".strip(), kind="action")
             if name not in ("vault_list_sites", "vault_blind_autofill"):
                 self.intelligence.observe(
                     source="voice_tool",
@@ -825,7 +947,7 @@ class RosePcBackend:
                 )
             else:
                 self._broadcast({"type": "vault_changed"})
-            if name in ("save_memory", "delete_memory", "create_reminder_or_cron", "delete_cron_job", "set_user_profile"):
+            if name in ("save_memory", "delete_memory", "create_reminder_or_cron", "delete_reminder", "delete_cron_job", "set_user_profile"):
                 self._broadcast({"type": "data_changed"})
             if self._audio_owner is not None:
                 self._set_state("listening", self._voice_blocker or "Listening...")
@@ -1406,6 +1528,97 @@ class RosePcBackend:
                         break
         self._broadcast({"type": event_type, "entry": target_entry})
 
+    def _ensure_commands(self) -> None:
+        if not hasattr(self, "_commands"):
+            self._commands = deque(maxlen=120)
+        if not hasattr(self, "_command_seq"):
+            self._command_seq = 0
+
+    def _record_command_start(self, source: str, name: str, command: str) -> Dict[str, Any]:
+        self._ensure_commands()
+        lock = getattr(self, "_lock", None) or nullcontext()
+        with lock:
+            self._command_seq += 1
+            entry: Dict[str, Any] = {
+                "id": self._command_seq,
+                "ts": _now_label(),
+                "source": source,
+                "tool": name,
+                "command": command,
+                "status": "running",
+                "exitCode": None,
+                "durationMs": None,
+                "stdout": "",
+                "stderr": "",
+                "summary": "",
+            }
+            self._commands.append(entry)
+            snapshot = dict(entry)
+        if getattr(self, "_ws_loop", None) is not None:
+            self._broadcast({"type": "command", "command": snapshot})
+        return snapshot
+
+    def _record_command_finish(
+        self,
+        entry_id: int,
+        res: Optional[Dict[str, Any]],
+        duration_ms: int,
+    ) -> Tuple[str, str, Optional[int], str]:
+        self._ensure_commands()
+        stdout, stderr, exit_code, summary = _extract_command_output(
+            next((c["tool"] for c in reversed(self._commands) if c["id"] == entry_id), ""),
+            res,
+        )
+        if isinstance(res, dict) and (res.get("declined") or res.get("blocked")):
+            status = "blocked"
+        elif isinstance(res, dict) and res.get("ok"):
+            status = "ok"
+        else:
+            status = "failed"
+        lock = getattr(self, "_lock", None) or nullcontext()
+        updated: Optional[Dict[str, Any]] = None
+        with lock:
+            for item in reversed(self._commands):
+                if item["id"] == entry_id:
+                    item["status"] = status
+                    item["exitCode"] = exit_code
+                    item["durationMs"] = duration_ms
+                    item["stdout"] = stdout
+                    item["stderr"] = stderr
+                    item["summary"] = summary
+                    updated = dict(item)
+                    break
+        if updated is not None and getattr(self, "_ws_loop", None) is not None:
+            self._broadcast({"type": "command", "command": updated})
+        return stdout, stderr, exit_code, summary
+
+    def _run_tracked_tool(
+        self,
+        source: str,
+        name: str,
+        args: Optional[Dict[str, Any]],
+    ) -> Tuple[Dict[str, Any], str, int, str, str, Optional[int]]:
+        cmd_preview = _format_command_preview(name, args)
+        short_preview = (cmd_preview[:140] + "...") if len(cmd_preview) > 140 else cmd_preview
+        src_tag = f" ({source})" if source and source != "Voice" else ""
+        if short_preview:
+            self._append_log("Action", f"▶ {name}: {short_preview}{src_tag}", kind="action")
+        else:
+            self._append_log("Action", f"▶ {name}{src_tag}", kind="action")
+        cmd_entry = self._record_command_start(source, name, cmd_preview)
+        started = time.monotonic()
+        res = self.controller.execute(name, args or {})
+        res = _annotate_tool_result(name, args, res)
+        duration_ms = max(0, int((time.monotonic() - started) * 1000))
+        stdout, stderr, exit_code, _ = self._record_command_finish(cmd_entry["id"], res, duration_ms)
+        return res, cmd_preview, duration_ms, stdout, stderr, exit_code
+
+    def clear_commands(self) -> None:
+        self._ensure_commands()
+        with self._lock:
+            self._commands.clear()
+        self._broadcast({"type": "commands_cleared"})
+
     def _append_log(self, who: str, text: str, kind: str = "chat") -> None:
         with self._lock:
             self._log_seq += 1
@@ -1467,6 +1680,7 @@ class RosePcBackend:
                 "activeInput": self.audio_engine.active_input_label,
                 "activeOutput": self.audio_engine.active_output_label,
                 "logs": list(self._logs),
+                "commands": list(getattr(self, "_commands", ())),
                 "tasks": self.memory_store.list_tasks(),
                 "telemetry": self.get_telemetry(),
                 "memories": self.memory_store.list_recent_memories(40),
@@ -1627,16 +1841,29 @@ class RosePcBackend:
                     if cancel.is_set():
                         raise InterruptedError("Task stopped")
                     self._set_state("acting", f"Running {name}")
-                    self._append_log("Action", f"▶ {name} (Mercury)", kind="action")
-                    res = self.controller.execute(name, args)
+                    res, cmd_preview, duration_ms, stdout, stderr, exit_code = self._run_tracked_tool("Mercury", name, args)
                     outcome = "failed" if not res.get("ok") else ("verified" if res.get("verified") else "returned")
-                    self.memory_store.add_task_step(run_id, name, outcome)
+                    step_output = (stdout or stderr or res.get("failureReason") or res.get("error") or "").strip()
+                    self.memory_store.add_task_step(
+                        run_id,
+                        name,
+                        outcome,
+                        command=cmd_preview or None,
+                        output=step_output or None,
+                        exit_code=exit_code,
+                        duration_ms=duration_ms,
+                    )
                     self._publish_tasks()
                     if res.get("declined"):
                         raise InterruptedError(res.get("error", "Action was not approved"))
                     status = "✓" if res.get("ok") else "✗"
-                    self._append_log("Action", f"{status} {name}", kind="action")
-                    if name in ("save_memory", "delete_memory", "create_reminder_or_cron", "delete_cron_job", "set_user_profile"):
+                    detail = ""
+                    if name == "run_powershell":
+                        detail = f" (exit {exit_code if exit_code is not None else '?'}, {duration_ms}ms)"
+                    elif not res.get("ok") and res.get("error"):
+                        detail = f" {res.get('error')}"
+                    self._append_log("Action", f"{status} {name}{detail}", kind="action")
+                    if name in ("save_memory", "delete_memory", "create_reminder_or_cron", "delete_reminder", "delete_cron_job", "set_user_profile"):
                         self._broadcast({"type": "data_changed"})
                     return res
 
@@ -1701,7 +1928,10 @@ class RosePcBackend:
                 arg_key = "url"
             else:
                 arg_key = "action"
-            result = self.controller.execute(action_type, {arg_key: action_target}) if action_target else {}
+            if action_target:
+                result, _, _, _, _, _ = self._run_tracked_tool("Cron", action_type, {arg_key: action_target})
+            else:
+                result = {}
             outcome = "Action executed" if result.get("ok") else "Action failed"
         elif self.live_client.is_connected:
             self.live_client.send_text_prompt_threadsafe(f"[Scheduled task] {title}: {instr}")
@@ -1863,6 +2093,11 @@ def make_http_handler(backend: RosePcBackend):
                 qs = urllib.parse.parse_qs(parsed.query)
                 q = (qs.get("q") or [""])[0]
                 self._send_json(200, {"entries": backend.vault.list_entries_blind(q)})
+                return
+            if path == "/api/commands":
+                backend._ensure_commands()
+                with backend._lock:
+                    self._send_json(200, {"commands": list(backend._commands)})
                 return
 
             self._serve_static(path)
@@ -2239,6 +2474,10 @@ def make_http_handler(backend: RosePcBackend):
                 with backend._lock:
                     backend.memory_store.clear_finished_tasks()
                     backend._publish_tasks()
+                self._send_json(200, {"ok": True})
+                return
+            if path == "/api/commands":
+                backend.clear_commands()
                 self._send_json(200, {"ok": True})
                 return
 

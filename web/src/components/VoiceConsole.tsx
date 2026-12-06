@@ -16,7 +16,7 @@ import {
   Volume2,
 } from "lucide-react";
 import { api } from "../api";
-import type { AgentState, LogEntry, TelemetryData, UiMode } from "../types";
+import type { AgentState, CommandEntry, LogEntry, TelemetryData, UiMode } from "../types";
 import { JarvisOrb } from "./JarvisOrb";
 
 interface VoiceConsoleProps {
@@ -36,6 +36,7 @@ interface VoiceConsoleProps {
   onStartLive: () => Promise<void>;
   onStopLive: () => Promise<void>;
   logs: LogEntry[];
+  commands: CommandEntry[];
   telemetry: TelemetryData;
   onToast: (level: "info" | "warn" | "error", msg: string) => void;
 }
@@ -64,6 +65,7 @@ export function VoiceConsole({
   onStartLive,
   onStopLive,
   logs,
+  commands,
   telemetry,
   onToast,
 }: VoiceConsoleProps) {
@@ -72,7 +74,9 @@ export function VoiceConsole({
   const [previewB64, setPreviewB64] = useState<string | null>(null);
   const [capturing, setCapturing] = useState(false);
   const [clearedBeforeId, setClearedBeforeId] = useState(0);
+  const [rightFeedTab, setRightFeedTab] = useState<"commands" | "logs">("commands");
   const logEndRef = useRef<HTMLDivElement | null>(null);
+  const cmdEndRef = useRef<HTMLDivElement | null>(null);
 
   const isActive = state !== "idle" && state !== "error";
   const visibleLogs = logs.filter((l) => l.id > clearedBeforeId);
@@ -87,6 +91,18 @@ export function VoiceConsole({
   useEffect(() => {
     logEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [logs]);
+
+  useEffect(() => {
+    cmdEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [commands]);
+
+  const handleClearCommands = async () => {
+    try {
+      await api.clearCommands();
+    } catch (e) {
+      onToast("error", e instanceof Error ? e.message : String(e));
+    }
+  };
 
   const handleToggleSession = async () => {
     try {
@@ -280,6 +296,63 @@ export function VoiceConsole({
     </div>
   );
 
+  const renderCommandFeed = (emptyText: string, maxHeight = 280) => (
+    <div className="cmd-scroll" style={{ maxHeight }}>
+      {commands.length === 0 ? (
+        <div style={{ color: "var(--text-muted)", fontSize: 13, padding: "10px 4px" }}>
+          {emptyText}
+        </div>
+      ) : (
+        commands.map((cmd) => {
+          const hasOutput = Boolean(cmd.stdout || cmd.stderr || cmd.summary);
+          const autoOpen = cmd.status === "failed" || cmd.status === "blocked" || cmd.tool === "run_powershell";
+          return (
+            <div key={cmd.id} className={`cmd-card cmd-status-${cmd.status}`}>
+              <div className="cmd-head">
+                <div className="cmd-head-left">
+                  <span className={`cmd-badge cmd-badge-${cmd.status}`}>
+                    {cmd.status === "running"
+                      ? "RUNNING"
+                      : cmd.exitCode !== null
+                      ? `EXIT ${cmd.exitCode}`
+                      : cmd.status.toUpperCase()}
+                  </span>
+                  <span className="cmd-tool">{cmd.tool}</span>
+                  <span className="cmd-source">{cmd.source}</span>
+                </div>
+                <div className="cmd-head-right">
+                  {cmd.durationMs !== null && <span>{cmd.durationMs}ms</span>}
+                  <span>{cmd.ts}</span>
+                </div>
+              </div>
+              {cmd.command && (
+                <pre className="cmd-code">
+                  {cmd.tool === "run_powershell" ? `PS> ${cmd.command}` : cmd.command}
+                </pre>
+              )}
+              {hasOutput && (
+                <details className="cmd-details" open={autoOpen}>
+                  <summary>
+                    {cmd.stderr ? "Stderr / Output" : cmd.stdout ? "Output" : "Result"}
+                    {cmd.summary && !cmd.stdout && !cmd.stderr ? ` · ${cmd.summary}` : ""}
+                  </summary>
+                  {(cmd.stdout || cmd.stderr || cmd.summary) && (
+                    <pre className="cmd-output">
+                      {[cmd.stdout, cmd.stderr ? `[stderr]\n${cmd.stderr}` : "", !cmd.stdout && !cmd.stderr ? cmd.summary : ""]
+                        .filter(Boolean)
+                        .join("\n")}
+                    </pre>
+                  )}
+                </details>
+              )}
+            </div>
+          );
+        })
+      )}
+      <div ref={cmdEndRef} />
+    </div>
+  );
+
   const renderInputBar = () => (
     <form
       className="input-row"
@@ -317,32 +390,62 @@ export function VoiceConsole({
           {renderControls()}
         </div>
 
-        <div className="panel" style={{ display: "flex", flexDirection: "column", flex: 1 }}>
-          <div className="panel-header">
-            <div className="panel-title">
-              <Sparkles size={14} />
-              Voice & Action Log
+        <div style={{ display: "flex", flexDirection: "column", gap: 14, flex: 1, minWidth: 0 }}>
+          <div className="panel" style={{ display: "flex", flexDirection: "column", flex: 1 }}>
+            <div className="panel-header">
+              <div className="panel-title">
+                <Sparkles size={14} />
+                Voice & Action Log
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <span style={{ fontSize: 11, color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
+                  Ctrl+Alt+G
+                </span>
+                {visibleLogs.length > 0 && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    style={{ padding: "4px 9px", fontSize: 11 }}
+                    onClick={() => setClearedBeforeId(logs[logs.length - 1]?.id ?? 0)}
+                    title="Clear log view"
+                  >
+                    <Trash2 size={12} />
+                    Clear
+                  </button>
+                )}
+              </div>
             </div>
-            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-              <span style={{ fontSize: 11, color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
-                Ctrl+Alt+G
-              </span>
-              {visibleLogs.length > 0 && (
-                <button
-                  type="button"
-                  className="btn btn-ghost"
-                  style={{ padding: "4px 9px", fontSize: 11 }}
-                  onClick={() => setClearedBeforeId(logs[logs.length - 1]?.id ?? 0)}
-                  title="Clear log view"
-                >
-                  <Trash2 size={12} />
-                  Clear
-                </button>
-              )}
-            </div>
+            {renderLogList(visibleLogs, "Koi activity nahi hai abhi. Start Live dabaein ya neeche command likhein.")}
+            {renderInputBar()}
           </div>
-          {renderLogList(visibleLogs, "Koi activity nahi hai abhi. Start Live dabaein ya neeche command likhein.")}
-          {renderInputBar()}
+
+          <div className="panel" style={{ display: "flex", flexDirection: "column" }}>
+            <div className="panel-header" style={{ marginBottom: 8 }}>
+              <div className="panel-title">
+                <Terminal size={14} />
+                Live Commands & Tool Output
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <span className="pill-badge">{commands.length}</span>
+                {commands.length > 0 && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    style={{ padding: "4px 9px", fontSize: 11 }}
+                    onClick={() => void handleClearCommands()}
+                    title="Clear command history"
+                  >
+                    <Trash2 size={12} />
+                    Clear
+                  </button>
+                )}
+              </div>
+            </div>
+            {renderCommandFeed(
+              "Abhi koi command run nahi hui hai. Jab Elora PowerShell, apps ya tools chalayegi to yahan live dikhega.",
+              230
+            )}
+          </div>
         </div>
       </div>
     );
@@ -485,18 +588,51 @@ export function VoiceConsole({
       </div>
 
       {/* Right HUD: Autonomous Execution Feed */}
-      <div className="panel hud-corners" style={{ display: "flex", flexDirection: "column" }}>
-        <div className="panel-header">
+      <div className="panel hud-corners" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+        <div className="panel-header" style={{ marginBottom: 2 }}>
           <div className="panel-title">
             <Terminal size={14} />
-            EXECUTION TELEMETRY
+            {rightFeedTab === "commands" ? "LIVE COMMANDS" : "EXECUTION TELEMETRY"}
           </div>
-          <span className="pill-badge">{actionLogs.length}</span>
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <button
+              type="button"
+              className={`btn ${rightFeedTab === "commands" ? "btn-cyan" : "btn-ghost"}`}
+              style={{ padding: "3px 8px", fontSize: 11 }}
+              onClick={() => setRightFeedTab("commands")}
+            >
+              Commands ({commands.length})
+            </button>
+            <button
+              type="button"
+              className={`btn ${rightFeedTab === "logs" ? "btn-cyan" : "btn-ghost"}`}
+              style={{ padding: "3px 8px", fontSize: 11 }}
+              onClick={() => setRightFeedTab("logs")}
+            >
+              Logs ({actionLogs.length})
+            </button>
+            {rightFeedTab === "commands" && commands.length > 0 && (
+              <button
+                type="button"
+                className="btn btn-ghost"
+                style={{ padding: "3px 7px", fontSize: 11 }}
+                onClick={() => void handleClearCommands()}
+                title="Clear command history"
+              >
+                <Trash2 size={11} />
+              </button>
+            )}
+          </div>
         </div>
-        {renderLogList(
-          actionLogs,
-          "No tool calls yet. Autonomous PC actions will stream here in real time."
-        )}
+        {rightFeedTab === "commands"
+          ? renderCommandFeed(
+              "No commands executed yet. PowerShell, agent & tool runs stream here live.",
+              520
+            )
+          : renderLogList(
+              actionLogs,
+              "No tool calls yet. Autonomous PC actions will stream here in real time."
+            )}
       </div>
     </div>
   );

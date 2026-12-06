@@ -171,20 +171,40 @@ export function TaskPanel({ mode, tasks, onToast }: TaskPanelProps) {
                         }}
                       >
                         {t.steps.map((s, i) => (
-                          <li key={i}>
-                            {s.tool} ·{" "}
-                            <span
-                              style={{
-                                color:
-                                  s.outcome === "verified"
-                                    ? "#6ee7b7"
-                                    : s.outcome === "failed"
-                                    ? "#fca5a5"
-                                    : "#cbd5e1",
-                              }}
-                            >
-                              {s.outcome}
-                            </span>
+                          <li key={i} style={{ marginBottom: 4 }}>
+                            <div>
+                              <strong>{s.tool}</strong> ·{" "}
+                              <span
+                                style={{
+                                  color:
+                                    s.outcome === "verified"
+                                      ? "#6ee7b7"
+                                      : s.outcome === "failed"
+                                      ? "#fca5a5"
+                                      : "#cbd5e1",
+                                }}
+                              >
+                                {s.outcome}
+                              </span>
+                              {typeof s.exitCode === "number" && (
+                                <span style={{ color: s.exitCode === 0 ? "#6ee7b7" : "#fca5a5" }}>
+                                  {" "}· exit {s.exitCode}
+                                </span>
+                              )}
+                              {typeof s.durationMs === "number" && (
+                                <span style={{ color: "var(--text-muted)" }}> · {s.durationMs}ms</span>
+                              )}
+                            </div>
+                            {s.command && (
+                              <pre className="cmd-code" style={{ marginTop: 3 }}>
+                                {s.tool === "run_powershell" ? `PS> ${s.command}` : s.command}
+                              </pre>
+                            )}
+                            {s.output && (
+                              <pre className="cmd-output" style={{ marginTop: 3, maxHeight: 110 }}>
+                                {s.output}
+                              </pre>
+                            )}
                           </li>
                         ))}
                       </ol>

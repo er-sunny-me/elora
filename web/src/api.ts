@@ -18,6 +18,7 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
 export const api = {
   cancelQueuedTask: (id: number) => requestJson("/api/tasks/cancel", { method: "POST", body: JSON.stringify({ id }) }),
   clearTaskHistory: () => requestJson("/api/tasks/history", { method: "DELETE" }),
+  clearCommands: () => requestJson<{ ok: boolean }>("/api/commands", { method: "DELETE" }),
   getSnapshot: () => requestJson<SnapshotPayload>("/api/state"),
   saveSettings: (settings: PcSettings) =>
     requestJson<{ ok: boolean; settings: PcSettings }>("/api/settings", {

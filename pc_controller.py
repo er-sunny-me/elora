@@ -43,6 +43,30 @@ UI_RETRY_ATTEMPTS = 3          # tries per pyautogui action before giving up
 UI_RETRY_DELAY = 0.3           # first backoff pause; doubles after each retry
 APP_VERIFY_TIMEOUT = 3.0       # how long to wait for a launched app's window
 APP_VERIFY_POLL = 0.3          # poll interval while waiting for that window
+
+_BROAD_SCAN_ROOT_RE = re.compile(
+    r"(?:localappdata|appdata|userprofile|program\s*files|c:\\|windows|\\hermes|\$home|\b~[/\\]?)",
+    re.IGNORECASE,
+)
+
+
+def _check_unsafe_powershell(cmd: str) -> Optional[str]:
+    """Fail fast on known blind/hanging PowerShell patterns before spawning a 90s shell."""
+    low = (cmd or "").lower()
+    if re.search(r"@hermes/(?:cli|agent)\b", low) and "npm" in low:
+        return (
+            "Blocked guessed npm install '@hermes/cli' (Hermes is NOT an npm package). "
+            "Gather real info first: inspect %LOCALAPPDATA%\\hermes (with -Depth 2) or use web_search."
+        )
+    has_gci = bool(re.search(r"\b(?:get-childitem|gci|dir|ls)\b", low))
+    has_recurse = bool(re.search(r"(?:^|\s)-(?:recurse|rec)\b", low))
+    has_depth = bool(re.search(r"(?:^|\s)-depth\b", low))
+    if has_gci and has_recurse and not has_depth and _BROAD_SCAN_ROOT_RE.search(low):
+        return (
+            "Blocked unbounded recursive directory scan (likely 90s timeout). "
+            "Use `Get-ChildItem -Depth 2` first to gather structure, or narrow to a specific subfolder."
+        )
+    return None
 OCR_RESCAN_ATTEMPTS = 2        # OCR scans before "text not found" is final
 OCR_RESCAN_DELAY = 0.5         # pause between OCR re-scans (UI still rendering)
 
@@ -236,10 +260,17 @@ PC_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "run_powershell",
-        "description": "Execute a PowerShell command on Windows PC and return stdout/stderr.",
+        "description": (
+            "Execute a PowerShell command on Windows PC and return stdout/stderr. "
+            "Gather info with shallow `-Depth 2` checks first (never unbounded `-Recurse` on AppData/UserProfile), "
+            "never guess unknown package names (use `web_search` first), and ALWAYS verify changes afterward."
+        ),
         "parameters": {
             "type": "OBJECT",
-            "properties": {"command": {"type": "STRING"}},
+            "properties": {
+                "command": {"type": "STRING"},
+                "timeoutSec": {"type": "INTEGER"},
+            },
             "required": ["command"],
         },
     },
@@ -1393,13 +1424,28 @@ class PcController:
                     if res.get("ok"):
                         self._push_screen_frame()
                         return res
+                before_windows = self._safe_list_windows()
                 webbrowser.open(url)
                 time.sleep(0.8)
                 self._push_screen_frame()
-                return {"ok": True, "url": url}
+                v = self._verify_app_window("browser", url, before_windows)
+                if not v.get("verified") and before_windows is not None:
+                    # Also check if a browser window already existed in foreground
+                    active_title = (self.get_active_window_title() or "").lower()
+                    if any(b in active_title for b in ("chrome", "edge", "firefox", "brave")):
+                        v = {"verified": True, "observedWindow": self.get_active_window_title()}
+                return {"ok": True, "url": url, **v}
 
             if name == "run_powershell":
                 cmd = str(args.get("command", ""))
+                guard_err = _check_unsafe_powershell(cmd)
+                if guard_err:
+                    return {
+                        "ok": False,
+                        "blocked": True,
+                        "failureReason": guard_err,
+                        "error": guard_err,
+                    }
                 timeout_sec = max(30, min(180, int(args.get("timeoutSec", 90) or 90)))
                 wrapped_cmd = (
                     "$ProgressPreference = 'SilentlyContinue'; "

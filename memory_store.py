@@ -343,11 +343,31 @@ class MemoryVectorStore:
             conn.execute("UPDATE task_runs SET state=?, summary=? WHERE id=?",
                          (state, summary[:1200], task_id))
 
-    def add_task_step(self, task_id: int, name: str, outcome: str) -> None:
+    def add_task_step(
+        self,
+        task_id: int,
+        name: str,
+        outcome: str,
+        command: Optional[str] = None,
+        output: Optional[str] = None,
+        exit_code: Optional[int] = None,
+        duration_ms: Optional[int] = None,
+    ) -> None:
+        step: Dict[str, Any] = {"tool": name, "outcome": outcome}
+        if command:
+            step["command"] = str(command)[:500]
+        if output:
+            step["output"] = str(output)[:1500]
+        if exit_code is not None:
+            step["exitCode"] = int(exit_code)
+        if duration_ms is not None:
+            step["durationMs"] = int(duration_ms)
         with self._lock, self._connect() as conn:
             row = conn.execute("SELECT steps FROM task_runs WHERE id=?", (task_id,)).fetchone()
+            if row is None:
+                return
             steps = json.loads(row["steps"])
-            steps.append({"tool": name, "outcome": outcome})
+            steps.append(step)
             conn.execute("UPDATE task_runs SET steps=? WHERE id=?", (json.dumps(steps[-60:]), task_id))
 
     def list_tasks(self):
