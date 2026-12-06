@@ -77,6 +77,12 @@ class Service:
                     return backend.settings.api_key
                 if name == "INCEPTION_API_KEY":
                     return backend.settings.inception_api_key
+                if name == "OPENROUTER_API_KEY":
+                    return getattr(backend.settings, "openrouter_api_key", "")
+                if name == "OPENCODE_API_KEY":
+                    return getattr(backend.settings, "opencode_api_key", "")
+                if name == "OPENAI_API_KEY":
+                    return getattr(backend.settings, "openai_api_key", "")
                 return self.env.get(name, "")
 
             models = Models(entries, free, limits, key)

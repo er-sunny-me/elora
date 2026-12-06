@@ -34,6 +34,15 @@ const DEFAULT_SETTINGS: PcSettings = {
   inception_model_id: "mercury-3",
   use_inception_for_non_voice: true,
   tavily_api_key: "",
+  openrouter_api_key: "",
+  openai_api_key: "",
+  opencode_api_key: "",
+  judge_model: "auto",
+  openrouter_model: "openai/gpt-5-mini",
+  openai_model: "gpt-5-mini",
+  opencode_model: "gpt-5-codex",
+  opencode_cli_model: "",
+  codex_cli_model: "",
   mercury_reasoning_effort: "high",
   input_device: "auto",
   output_device: "auto",
@@ -88,7 +97,11 @@ export function useAgentSocket() {
     api_key: false,
     inception_api_key: false,
     tavily_api_key: false,
+    openrouter_api_key: false,
+    openai_api_key: false,
+    opencode_api_key: false,
   });
+  const [providerStatus, setProviderStatus] = useState<import("../types").ProviderModelsStatus | null>(null);
   const [availableVoices, setAvailableVoices] = useState<string[]>([
     "Aoede",
     "Charon",
@@ -201,6 +214,7 @@ export function useAgentSocket() {
     if (snap.workspaceRoot) setWorkspaceRoot(snap.workspaceRoot);
     if (snap.intelligenceOverview) setIntelligenceOverview(snap.intelligenceOverview);
     if (snap.multiAgent) setMultiAgent(snap.multiAgent);
+    if (snap.providerStatus) setProviderStatus(snap.providerStatus);
     if (snap.vaultEntries) setVaultEntries(snap.vaultEntries);
     if (snap.activeInput) setActiveInput(snap.activeInput);
     if (snap.activeOutput) setActiveOutput(snap.activeOutput);
@@ -667,6 +681,20 @@ export function useAgentSocket() {
               }
               break;
             }
+            case "multi_agent_overview": {
+              const ov = msg.overview as import("../types").MultiAgentOverview;
+              if (ov && ov.config) {
+                setMultiAgent(ov);
+              }
+              break;
+            }
+            case "provider_status": {
+              const ps = msg.providerStatus as import("../types").ProviderModelsStatus;
+              if (ps) {
+                setProviderStatus(ps);
+              }
+              break;
+            }
             case "data_changed":
               void refreshData();
               break;
@@ -752,6 +780,8 @@ export function useAgentSocket() {
     workspaceRoot,
     intelligenceOverview,
     multiAgent,
+    providerStatus,
+    setProviderStatus,
     refreshIntelligence,
     goalPlans,
     refreshGoalPlans,

@@ -359,6 +359,25 @@ class ModelManager:
         with self._lock:
             self.registry[key] = dict(spec)
 
+    def _resolved_model_id(self, key: str, spec: Dict[str, Any]) -> str:
+        base_id = str(spec.get("modelId", key))
+        keys: Dict[str, Any] = {}
+        if self.orchestrator is not None and hasattr(self.orchestrator, "_get_keys"):
+            try:
+                keys = self.orchestrator._get_keys() or {}
+            except Exception:
+                keys = {}
+        key_map = {
+            "mercury": keys.get("mercury_model"),
+            "openrouter": keys.get("openrouter_model") or os.environ.get("ELORA_OPENROUTER_MODEL", "").strip(),
+            "opencode": keys.get("opencode_model") or os.environ.get("ELORA_OPENCODE_MODEL", "").strip(),
+            "openai": keys.get("openai_model") or os.environ.get("ELORA_OPENAI_MODEL", "").strip(),
+            "opencode_cli": keys.get("opencode_cli_model") or os.environ.get("ELORA_OPENCODE_CLI_MODEL", "").strip(),
+            "codex_cli": keys.get("codex_cli_model") or os.environ.get("ELORA_CODEX_CLI_MODEL", "").strip(),
+        }
+        chosen = str(key_map.get(key) or "").strip()
+        return chosen or base_id
+
     def available_models(self, free_only: bool = True) -> List[Dict[str, Any]]:
         matrix = self.orchestrator.get_routing_matrix() if self.orchestrator else {}
         avail_map = matrix.get("availableProviders", {"local_heuristic": True})
@@ -376,7 +395,7 @@ class ModelManager:
                     # availability when they were never reported available).
                     is_up = is_up and bool(avail_map.get(prov, prov in ("gemini", "mercury", "hermes")))
                 if is_up:
-                    out.append({**spec, "key": key})
+                    out.append({**spec, "key": key, "modelId": self._resolved_model_id(key, spec)})
         return out
 
     def _judge_external_pool(self) -> Optional[Dict[str, Any]]:
@@ -408,6 +427,8 @@ class ModelManager:
                     forced = fm
             except Exception:
                 pass
+        if forced in ("gemini_flash", "local_heuristic", "mercury"):
+            return None
         pool: List[Dict[str, Any]] = []
         with self._lock:
             for key in order:
@@ -422,10 +443,7 @@ class ModelManager:
                     up = bool(avail.get(key, False))
                 if not up:
                     continue
-                entry = {**spec, "key": key}
-                override = os.environ.get(env_models.get(key, ""), "").strip() if env_models.get(key) else ""
-                if override:
-                    entry["modelId"] = override
+                entry = {**spec, "key": key, "modelId": self._resolved_model_id(key, spec)}
                 pool.append(entry)
         if not pool:
             return None
@@ -449,7 +467,7 @@ class ModelManager:
                     raise PermissionError(
                         f"FREE_ONLY mode blocked model '{requested}' (pricing={pricing})."
                     )
-                return {**spec, "key": requested}
+                return {**spec, "key": requested, "modelId": self._resolved_model_id(requested, spec)}
 
         if role == "judge":
             ext = self._judge_external_pool()
@@ -1124,12 +1142,14 @@ class MultiAgentCoordinator:
             # Model-driven coding analysis/plan over actual directory facts
             dir_items = [i.get("name") for i in (listing.get("items") or [])[:25] if isinstance(i, dict)]
             if self.orchestrator is not None and model_key != "local_heuristic":
+                pref = "gemini" if model_key == "gemini_flash" else model_key
                 sub = self.orchestrator.run_subtask(
                     "deep_analysis",
                     f"{prompt_text}\n\nDirectory items: {', '.join(dir_items)}",
                     lambda txt: {"summary": f"[coding] inspected {len(dir_items)} workspace items", "confidence": 0.75},
                     use_llm=(model_key in ("mercury", "gemini_flash", "hermes", "openrouter", "opencode", "openai", "opencode_cli", "codex_cli")),
                     retries=min(1, self.config.max_retries_per_task),
+                    preferred_provider=pref,
                 )
                 return {
                     "ok": bool(sub.get("ok", True)),
@@ -1250,12 +1270,14 @@ class MultiAgentCoordinator:
 
         if self.orchestrator is not None and model_key != "local_heuristic":
             capability = "deep_analysis" if role in ("research", "coding", "review") else "context_analysis"
+            pref = "gemini" if model_key == "gemini_flash" else model_key
             sub = self.orchestrator.run_subtask(
                 capability,
                 prompt_text,
                 lambda txt: {"summary": f"[{role}] analyzed: {txt[:140]}", "confidence": 0.75},
                 use_llm=(model_key in ("mercury", "gemini_flash", "hermes", "openrouter", "opencode", "openai", "opencode_cli", "codex_cli")),
                 retries=min(1, self.config.max_retries_per_task),
+                preferred_provider=pref,
             )
             return {
                 "ok": bool(sub.get("ok", True)),
@@ -1288,6 +1310,10 @@ class MultiAgentCoordinator:
             for t in tasks:
                 if isinstance(t.get("input"), dict):
                     t["input"].setdefault("workingDir", work_dir)
+        for t in tasks:
+            mkey = t.get("assignedModel", "")
+            spec = self.model_manager.registry.get(mkey, {})
+            t["assignedModelId"] = self.model_manager._resolved_model_id(mkey, spec) if mkey else ""
         validate_dag(tasks)
 
         now_ms = int(time.time() * 1000)
@@ -1596,6 +1622,7 @@ class MultiAgentCoordinator:
                 runs = self.memory_store.list_multi_agent_runs(15)
             except Exception:
                 pass
+        matrix = self.orchestrator.get_routing_matrix() if (self.orchestrator and hasattr(self.orchestrator, "get_routing_matrix")) else {}
         return {
             "config": self.config.to_dict(),
             "roles": {
@@ -1603,6 +1630,9 @@ class MultiAgentCoordinator:
                 for k, v in AGENT_ROLES.items()
             },
             "availableModels": self.model_manager.available_models(free_only=self.config.free_only),
+            "judgeModel": matrix.get("judgeModel", "auto"),
+            "configuredModels": matrix.get("configuredModels", {}),
+            "availableProviders": matrix.get("availableProviders", {}),
             "modelUsage": self.model_manager.get_usage(),
             "circuitBreakers": self.orchestrator.circuit_breaker.snapshot() if self.orchestrator and hasattr(self.orchestrator, "circuit_breaker") else {},
             "recentMessages": self.event_bus.recent(30),

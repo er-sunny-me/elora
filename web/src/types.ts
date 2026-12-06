@@ -34,6 +34,7 @@ export interface MultiAgentTask {
   objective: string;
   assignedAgent: string;
   assignedModel: string;
+  assignedModelId?: string;
   dependencies: string[];
   status: string;
   progress: number;
@@ -67,8 +68,44 @@ export interface MultiAgentConfig {
 export interface MultiAgentOverview {
   config: MultiAgentConfig;
   runs: MultiAgentRun[];
+  judgeModel?: string;
+  configuredModels?: Record<string, string>;
+  availableProviders?: Record<string, boolean>;
   modelUsage?: Record<string, { calls: number; failures: number; avgLatencyMs: number }>;
   circuitBreakers?: Record<string, { failures: number; open: boolean; cooldownRemainingSec: number }>;
+}
+
+export interface ProviderModelsStatus {
+  judgeModel?: string;
+  opencode_cli?: {
+    installed: boolean;
+    cliPath?: string | null;
+    configuredModel: string;
+    models: string[];
+  };
+  codex_cli?: {
+    installed: boolean;
+    cliPath?: string | null;
+    authFound: boolean;
+    defaultModel: string;
+    configuredModel: string;
+    models: string[];
+  };
+  openrouter?: {
+    hasKey: boolean;
+    configuredModel: string;
+    models: string[];
+  };
+  opencode?: {
+    hasKey: boolean;
+    configuredModel: string;
+    models: string[];
+  };
+  openai?: {
+    hasKey: boolean;
+    configuredModel: string;
+    models: string[];
+  };
 }
 
 export interface CommandEntry {
@@ -99,6 +136,15 @@ export interface PcSettings {
   inception_model_id: string;
   use_inception_for_non_voice: boolean;
   tavily_api_key: string;
+  openrouter_api_key?: string;
+  openai_api_key?: string;
+  opencode_api_key?: string;
+  judge_model?: string;
+  openrouter_model?: string;
+  openai_model?: string;
+  opencode_model?: string;
+  opencode_cli_model?: string;
+  codex_cli_model?: string;
   mercury_reasoning_effort: string;
   input_device: string;
   output_device: string;
@@ -198,6 +244,9 @@ export interface EnvSources {
   api_key: boolean;
   inception_api_key: boolean;
   tavily_api_key: boolean;
+  openrouter_api_key?: boolean;
+  openai_api_key?: boolean;
+  opencode_api_key?: boolean;
 }
 
 export interface IntelligenceOverview {
@@ -416,6 +465,7 @@ export interface SnapshotPayload {
   vaultEntries?: VaultEntryMeta[];
   intelligenceOverview?: IntelligenceOverview;
   multiAgent?: MultiAgentOverview;
+  providerStatus?: ProviderModelsStatus;
   activeInput?: string;
   activeOutput?: string;
   logs: LogEntry[];

@@ -46,7 +46,7 @@ from inception_client import (
 )
 from memory_store import MemoryVectorStore
 from pc_controller import PcController
-from vault_manager import BlindPasswordVault
+from vault_manager import BlindPasswordVault, decrypt_secret_at_rest, encrypt_secret_at_rest
 from wake_word import WakeWordDetector
 from workspace_manager import (
     append_agent_log_file,
@@ -64,6 +64,10 @@ WEB_DIST_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web", "
 
 DEFAULT_HTTP_PORT = 8765
 DEFAULT_WS_PORT = 8766
+# Upper bound for any JSON request body. The execution API enforces a
+# stricter 128 KiB limit of its own; every other POST route previously
+# read Content-Length bytes with no cap at all.
+MAX_HTTP_BODY_BYTES = 1_048_576
 
 
 def _now_label() -> str:
@@ -338,9 +342,37 @@ SAVED_KEY = "••••••••"
 def public_settings(settings):
     data = settings.to_dict()
     for field in SECRET_FIELDS:
-        if data[field]:
+        # .get, not []: a settings object whose to_dict() predates a
+        # SECRET_FIELDS entry must mask what exists, not KeyError the
+        # whole settings response (observed live during this review).
+        if data.get(field):
             data[field] = SAVED_KEY
     return data
+
+
+def _encrypt_settings_secrets(data):
+    """Copy of a settings dict with API keys sealed at rest (DPAPI).
+
+    settings.json lives in the user-facing workspace (01_Config), where
+    any local tool, sync client or backup could previously read the keys
+    in plaintext. Values already stripped/falsy are left alone.
+    """
+    out = dict(data)
+    for field in SECRET_FIELDS:
+        value = out.get(field)
+        if isinstance(value, str) and value:
+            out[field] = encrypt_secret_at_rest(value)
+    return out
+
+
+def _decrypt_settings_secrets(data):
+    """Inverse of _encrypt_settings_secrets; legacy plaintext passes through."""
+    out = dict(data)
+    for field in SECRET_FIELDS:
+        value = out.get(field)
+        if isinstance(value, str) and value:
+            out[field] = decrypt_secret_at_rest(value)
+    return out
 
 
 def dashboard_origins(port):
@@ -361,6 +393,17 @@ class RosePcBackend:
         self.discovered_inception_models: List[str] = list(DEFAULT_INCEPTION_MODELS)
         if self.settings.inception_model_id not in self.discovered_inception_models:
             self.discovered_inception_models.insert(0, self.settings.inception_model_id)
+        self.discovered_openrouter_models: List[str] = [
+            "openai/gpt-5-mini",
+            "openai/gpt-5",
+            "openai/gpt-5-codex",
+            "anthropic/claude-sonnet-4.5",
+            "deepseek/deepseek-chat-v3-0324:free",
+            "qwen/qwen3-coder:free",
+            "google/gemini-2.5-flash",
+        ]
+        if self.settings.openrouter_model and self.settings.openrouter_model not in self.discovered_openrouter_models:
+            self.discovered_openrouter_models.insert(0, self.settings.openrouter_model)
 
         self.state = "idle"  # idle, connecting, listening, speaking, acting, error
         self.status_text = "Tap arc core or press Ctrl+Alt+G to start"
@@ -497,7 +540,7 @@ class RosePcBackend:
                         break
             if os.path.isfile(settings_path):
                 with open(settings_path, "r", encoding="utf-8") as f:
-                    base = PcSettings.from_dict(json.load(f))
+                    base = PcSettings.from_dict(_decrypt_settings_secrets(json.load(f)))
         except Exception:
             pass
         return base.with_env_overrides()
@@ -514,6 +557,9 @@ class RosePcBackend:
         for field in SECRET_FIELDS:
             if field in get_env_overrides():
                 data.pop(field, None)
+        # Seal any remaining API keys before they touch disk (see
+        # _encrypt_settings_secrets); env-sourced keys were popped above.
+        data = _encrypt_settings_secrets(data)
         temp_name = None
         try:
             with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=folder, delete=False) as f:
@@ -579,6 +625,64 @@ class RosePcBackend:
             self.browser_provider.close_all_sessions()
         self._broadcast_state()
         self._broadcast({"type": "settings", "settings": public_settings(effective)})
+        try:
+            self._broadcast({"type": "multi_agent_overview", "overview": self.multi_agent.get_overview()})
+            self._broadcast({"type": "provider_status", "providerStatus": self.get_provider_models_status(force=False)})
+        except Exception:
+            pass
+
+    def get_provider_models_status(self, force: bool = False) -> Dict[str, Any]:
+        self._refresh_env_settings()
+        oc_cli = agent_caller._find_cli(
+            ["opencode.cmd", "opencode", "opencode.ps1"],
+            [r"%APPDATA%\npm\opencode.cmd", r"%APPDATA%\npm\opencode.ps1", r"%LOCALAPPDATA%\Programs\ai.opencode.desktop\OpenCode.exe"],
+        )
+        oc_models = agent_caller.discover_opencode_models(force=force) if oc_cli else []
+        if self.settings.opencode_cli_model and self.settings.opencode_cli_model not in oc_models:
+            oc_models = [self.settings.opencode_cli_model, *oc_models]
+        cx_info = agent_caller.discover_codex_info()
+        cx_models = list(cx_info.get("models") or [])
+        if self.settings.codex_cli_model and self.settings.codex_cli_model not in cx_models:
+            cx_models = [self.settings.codex_cli_model, *cx_models]
+        or_models = list(self.discovered_openrouter_models)
+        if self.settings.openrouter_model and self.settings.openrouter_model not in or_models:
+            or_models.insert(0, self.settings.openrouter_model)
+        return {
+            "judgeModel": self.settings.judge_model,
+            "opencode_cli": {
+                "installed": bool(oc_cli),
+                "cliPath": oc_cli,
+                "configuredModel": self.settings.opencode_cli_model or (oc_models[0] if oc_models else ""),
+                "models": oc_models,
+            },
+            "codex_cli": {
+                "installed": bool(cx_info.get("cliFound")),
+                "cliPath": cx_info.get("cliPath"),
+                "authFound": bool(cx_info.get("authFound")),
+                "defaultModel": cx_info.get("defaultModel", ""),
+                "configuredModel": self.settings.codex_cli_model or cx_info.get("defaultModel", ""),
+                "models": cx_models,
+            },
+            "openrouter": {
+                "hasKey": bool(self.settings.openrouter_api_key.strip()),
+                "configuredModel": self.settings.openrouter_model,
+                "models": or_models,
+            },
+            "opencode": {
+                "hasKey": bool(self.settings.opencode_api_key.strip()),
+                "configuredModel": self.settings.opencode_model,
+                "models": [
+                    m for m in dict.fromkeys([self.settings.opencode_model, "gpt-5-codex", "gpt-5-mini", "claude-sonnet-4-5"]) if m
+                ],
+            },
+            "openai": {
+                "hasKey": bool(self.settings.openai_api_key.strip()),
+                "configuredModel": self.settings.openai_model,
+                "models": [
+                    m for m in dict.fromkeys([self.settings.openai_model, "gpt-5-mini", "gpt-5", "gpt-4.1"]) if m
+                ],
+            },
+        }
 
     def set_chrome_profile(self, profile_id: str) -> None:
         clean = self.browser_provider.resolve_profile(profile_id)
@@ -1909,7 +2013,11 @@ class RosePcBackend:
                     "api_key": "api_key" in env_ov,
                     "inception_api_key": "inception_api_key" in env_ov,
                     "tavily_api_key": "tavily_api_key" in env_ov,
+                    "openrouter_api_key": "openrouter_api_key" in env_ov,
+                    "openai_api_key": "openai_api_key" in env_ov,
+                    "opencode_api_key": "opencode_api_key" in env_ov,
                 },
+                "providerStatus": self.get_provider_models_status(force=False),
                 "availableVoices": AVAILABLE_VOICES,
                 "languageModes": LANGUAGE_MODES,
                 "discoveredModels": list(self.discovered_models),
@@ -2229,7 +2337,15 @@ def make_http_handler(backend: RosePcBackend):
             self.wfile.write(body)
 
         def _read_json_body(self) -> Dict[str, Any]:
-            length = int(self.headers.get("Content-Length", "0") or 0)
+            raw_length = self.headers.get("Content-Length", "0") or "0"
+            try:
+                length = int(raw_length)
+            except ValueError:
+                raise ValueError("Invalid Content-Length")
+            if length < 0:
+                raise ValueError("Invalid Content-Length")
+            if length > MAX_HTTP_BODY_BYTES:
+                raise ValueError("Request body too large")
             if length <= 0:
                 return {}
             raw = self.rfile.read(length)
@@ -2373,6 +2489,11 @@ def make_http_handler(backend: RosePcBackend):
             if path == "/api/multi-agent":
                 self._send_json(200, backend.multi_agent.get_overview())
                 return
+            if path == "/api/models/providers":
+                qs = urllib.parse.parse_qs(parsed.query)
+                force = (qs.get("refresh") or ["0"])[0] in ("1", "true", "yes")
+                self._send_json(200, {"ok": True, **backend.get_provider_models_status(force=force)})
+                return
 
             self._serve_static(path)
 
@@ -2385,7 +2506,10 @@ def make_http_handler(backend: RosePcBackend):
                     return
                 body = self._read_json_body()
             except Exception as e:
-                self._send_json(400, {"ok": False, "error": f"Invalid JSON: {e}"})
+                if "too large" in str(e):
+                    self._send_json(413, {"ok": False, "error": "Request body too large"})
+                else:
+                    self._send_json(400, {"ok": False, "error": f"Invalid JSON: {e}"})
                 return
 
             if path in {"/api/execution", "/api/execution/control", "/api/execution/tasks"}:
@@ -2434,6 +2558,33 @@ def make_http_handler(backend: RosePcBackend):
                     models = fetch_inception_models(key)
                     backend.discovered_inception_models = models
                     self._send_json(200, {"ok": True, "models": models})
+                except Exception as e:
+                    self._send_json(502, {"ok": False, "error": str(e)})
+                return
+
+            if path == "/api/models/openrouter":
+                key = str(body.get("apiKey", backend.settings.openrouter_api_key)).strip()
+                if key == SAVED_KEY:
+                    key = backend.settings.openrouter_api_key
+                try:
+                    import urllib.request as _ureq
+                    headers = {"Accept": "application/json"}
+                    if key:
+                        headers["Authorization"] = f"Bearer {key}"
+                    req = _ureq.Request("https://openrouter.ai/api/v1/models", headers=headers, method="GET")
+                    with _ureq.urlopen(req, timeout=15) as resp:
+                        raw = json.loads(resp.read().decode("utf-8"))
+                    ids = [str(m.get("id", "")).strip() for m in (raw.get("data") or []) if isinstance(m, dict) and m.get("id")]
+                    priority = [
+                        "openai/gpt-5-mini", "openai/gpt-5", "openai/gpt-5-codex",
+                        "anthropic/claude-sonnet-4.5", "deepseek/deepseek-chat-v3-0324:free",
+                        "qwen/qwen3-coder:free", "google/gemini-2.5-flash",
+                    ]
+                    free_ids = [i for i in ids if i.endswith(":free")][:25]
+                    ordered = list(dict.fromkeys([m for m in priority if m in ids] + free_ids + ids[:60]))
+                    if ordered:
+                        backend.discovered_openrouter_models = ordered
+                    self._send_json(200, {"ok": True, "models": backend.discovered_openrouter_models})
                 except Exception as e:
                     self._send_json(502, {"ok": False, "error": str(e)})
                 return
@@ -2912,7 +3063,13 @@ def make_http_handler(backend: RosePcBackend):
             rel = urllib.parse.unquote(req_path.lstrip("/")) or "index.html"
             candidate = os.path.abspath(os.path.join(WEB_DIST_DIR, rel))
             dist_abs = os.path.abspath(WEB_DIST_DIR)
-            if not candidate.startswith(dist_abs) or not os.path.isfile(candidate):
+            # Segment-aware containment: a plain startswith(dist_abs) also
+            # admits siblings like web/dist_evil/ when rel contains "..".
+            try:
+                inside_dist = os.path.commonpath([candidate, dist_abs]) == dist_abs
+            except ValueError:
+                inside_dist = False
+            if not inside_dist or not os.path.isfile(candidate):
                 candidate = os.path.join(dist_abs, "index.html")
 
             ctype, _ = mimetypes.guess_type(candidate)
@@ -2947,7 +3104,12 @@ async def _run_ws_server(backend: RosePcBackend) -> None:
         with backend._lock:
             backend._ws_clients.add(ws)
         try:
-            await ws.send(json.dumps({"type": "snapshot", "clientId": str(ws.id), "snapshot": backend.get_snapshot()}))
+            # get_snapshot() does DB queries, profile/audio-device
+            # enumeration and socket probes — far too heavy to run inline
+            # on the event-loop thread, where it would stall audio and
+            # telemetry for every connected client.
+            snapshot = await asyncio.to_thread(backend.get_snapshot)
+            await ws.send(json.dumps({"type": "snapshot", "clientId": str(ws.id), "snapshot": snapshot}))
             async for raw in ws:
                 if isinstance(raw, (bytes, bytearray)):
                     if backend._browser_audio_allowed(ws):

@@ -3,13 +3,24 @@ import { Cpu, GitBranch, Layers, ListChecks, Play, ShieldCheck, Square, Trash2 }
 import { api } from "../api";
 import { ExecutionPanel } from "./ExecutionPanel";
 import { AgentRunCard, MODE_LABELS, SpawnedWorkerStrip } from "./AgentSwarmView";
-import type { MultiAgentMode, MultiAgentOverview, PcAgentInfo, TaskRun, UiMode } from "../types";
+import type {
+  MultiAgentMode,
+  MultiAgentOverview,
+  PcAgentInfo,
+  PcSettings,
+  ProviderModelsStatus,
+  TaskRun,
+  UiMode,
+} from "../types";
 
 interface TaskPanelProps {
   mode: UiMode;
   tasks: TaskRun[];
   multiAgent?: MultiAgentOverview | null;
   pcAgents?: PcAgentInfo[];
+  settings?: PcSettings;
+  providerStatus?: ProviderModelsStatus | null;
+  onSettingsSaved?: (s: PcSettings) => void;
   onToast?: (level: "info" | "warn" | "error", msg: string) => void;
 }
 
@@ -22,7 +33,16 @@ const STATE_BADGE_STYLE: Record<TaskRun["state"], { border: string; color: strin
   interrupted: { border: "rgba(167, 139, 250, 0.45)", color: "#ddd6fe" },
 };
 
-export function TaskPanel({ mode, tasks, multiAgent, pcAgents, onToast }: TaskPanelProps) {
+export function TaskPanel({
+  mode,
+  tasks,
+  multiAgent,
+  pcAgents,
+  settings,
+  providerStatus,
+  onSettingsSaved,
+  onToast,
+}: TaskPanelProps) {
   const [prompt, setPrompt] = useState("");
   const [maObjective, setMaObjective] = useState("");
   const [maRunning, setMaRunning] = useState(false);
@@ -173,6 +193,46 @@ export function TaskPanel({ mode, tasks, multiAgent, pcAgents, onToast }: TaskPa
               {a.currentlyOpen ? " (Open)" : ""}
             </span>
           ))}
+        </div>
+      )}
+
+      {settings && (
+        <div className="mode-hint-bar" style={{ gap: 8 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <strong style={{ color: "#e4e4e7" }}>Judge / Brain:</strong>
+            <select
+              className="select-field"
+              style={{ width: "auto", padding: "3px 8px", fontSize: 12 }}
+              value={settings.judge_model || "auto"}
+              aria-label="Judge Provider"
+              onChange={(e) => {
+                const next = { ...settings, judge_model: e.target.value };
+                void change(async () => {
+                  const res = await api.saveSettings(next);
+                  onSettingsSaved?.(res.settings);
+                  onToast?.("info", `Switched Judge provider to ${e.target.value}.`);
+                });
+              }}
+            >
+              <option value="auto">Auto (Best Authed)</option>
+              <option value="openrouter">OpenRouter ({settings.openrouter_model || "openai/gpt-5-mini"})</option>
+              <option value="opencode_cli">OpenCode CLI ({settings.opencode_cli_model || "CLI default"})</option>
+              <option value="codex_cli">Codex Auth CLI ({settings.codex_cli_model || providerStatus?.codex_cli?.defaultModel || "Auto"})</option>
+              <option value="opencode">OpenCode Zen ({settings.opencode_model || "gpt-5-codex"})</option>
+              <option value="openai">OpenAI ({settings.openai_model || "gpt-5-mini"})</option>
+              <option value="gemini_flash">Gemini Flash</option>
+              <option value="local_heuristic">Local Heuristic</option>
+            </select>
+            <span className="pill-badge" style={{ fontSize: 10 }}>
+              OpenCode CLI: {providerStatus?.opencode_cli?.installed ? "Ready" : "Off"}
+            </span>
+            <span className="pill-badge" style={{ fontSize: 10 }}>
+              Codex Auth: {providerStatus?.codex_cli?.installed && providerStatus?.codex_cli?.authFound ? "Ready" : "Off"}
+            </span>
+            <span className="pill-badge" style={{ fontSize: 10 }}>
+              OpenRouter: {providerStatus?.openrouter?.hasKey ? settings.openrouter_model || "Ready" : "No Key"}
+            </span>
+          </div>
         </div>
       )}
 

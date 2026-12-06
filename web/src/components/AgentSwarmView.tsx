@@ -127,11 +127,11 @@ export function SpawnedWorkerStrip({ runs, onOpenTasks, compact = false }: Spawn
             <div
               key={t.taskId}
               className={`swarm-worker-pill ${sm.cls}`}
-              title={`${rm.title} (${t.assignedModel}) — ${sm.label}${t.output?.summary ? `: ${t.output.summary}` : ""}`}
+              title={`${rm.title} (${t.assignedModelId || t.assignedModel}) — ${sm.label}${t.output?.summary ? `: ${t.output.summary}` : ""}`}
             >
               <RoleIcon size={12} />
               <span>{rm.title}</span>
-              {!compact && <span className="swarm-worker-sub">{t.assignedModel}</span>}
+              {!compact && <span className="swarm-worker-sub">{t.assignedModelId || t.assignedModel}</span>}
               <StatusIcon size={11} className={t.status === "RUNNING" ? "spin-icon" : ""} />
             </div>
           );
@@ -231,7 +231,11 @@ function SpawnedWorkerTile({ task, compact }: { task: MultiAgentTask; compact?: 
           </span>
           <div>
             <div className="worker-role-name">{rm.title}</div>
-            <div className="worker-model-name">{task.assignedModel}</div>
+            <div className="worker-model-name">
+              {task.assignedModelId && task.assignedModelId !== task.assignedModel
+                ? `${task.assignedModel} · ${task.assignedModelId}`
+                : task.assignedModel}
+            </div>
           </div>
         </div>
         <span className={`worker-status-pill ${sm.cls}`}>

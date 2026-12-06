@@ -186,6 +186,10 @@ class IntelligenceModelOrchestrator:
                 model = os.environ.get(env_model, "").strip()
             base[provider] = key
             base[f"{provider}_model"] = model or default_model
+        oc_cli_m = str(getattr(s, "opencode_cli_model", "") or "").strip() if s is not None else ""
+        base["opencode_cli_model"] = oc_cli_m or os.environ.get("ELORA_OPENCODE_CLI_MODEL", "").strip()
+        cx_cli_m = str(getattr(s, "codex_cli_model", "") or "").strip() if s is not None else ""
+        base["codex_cli_model"] = cx_cli_m or os.environ.get("ELORA_CODEX_CLI_MODEL", "").strip()
         return base
 
     def get_routing_matrix(self) -> Dict[str, Any]:
@@ -215,6 +219,15 @@ class IntelligenceModelOrchestrator:
         }
         return {
             "availableProviders": available,
+            "judgeModel": keys.get("judge_model", "auto"),
+            "configuredModels": {
+                "mercury": keys.get("mercury_model", "mercury-3"),
+                "openrouter": keys.get("openrouter_model", "openai/gpt-5-mini"),
+                "opencode": keys.get("opencode_model", "gpt-5-codex"),
+                "openai": keys.get("openai_model", "gpt-5-mini"),
+                "opencode_cli": keys.get("opencode_cli_model", ""),
+                "codex_cli": keys.get("codex_cli_model", ""),
+            },
             "taskRoutes": TASK_PROVIDER_PREFERENCE,
             "stats": dict(self.stats),
         }
@@ -392,8 +405,14 @@ class IntelligenceModelOrchestrator:
                     # ChatGPT auth) — no API key involved. The CLI process
                     # itself enforces its timeout (120s/300s in agent_caller).
                     cli_agent = "codex" if provider == "codex_cli" else "opencode"
+                    cli_model = str(self._get_keys().get(f"{provider}_model", "") or "").strip() or None
                     full_prompt = f"{sys_msg}\n\n{text}" if sys_msg else text
-                    c_res = agent_caller.call_pc_agent(agent=cli_agent, task_type="coding", prompt=full_prompt)
+                    c_res = agent_caller.call_pc_agent(
+                        agent=cli_agent,
+                        task_type="coding",
+                        prompt=full_prompt,
+                        model=cli_model,
+                    )
                     cli_text = str(c_res.get("output") or "").strip()
                     if c_res.get("ok") and cli_text:
                         self.circuit_breaker.record_success(provider)
@@ -466,6 +485,7 @@ class IntelligenceModelOrchestrator:
         escalate_below: Optional[float] = 0.55,
         backoff_base: float = 0.5,
         system_msg: Optional[str] = None,
+        preferred_provider: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Run local deterministic analysis first; escalate to cloud/Hermes only if needed.
 
@@ -535,8 +555,14 @@ class IntelligenceModelOrchestrator:
         if capability == "judge":
             # Honour the user's Judge preference (settings/env) first.
             forced = str(self._get_keys().get("judge_model", "auto") or "auto").strip().lower()
-            if forced in EXTERNAL_PROVIDER_ORDER and forced in llm_routes:
+            if forced == "local_heuristic":
+                llm_routes = []
+            elif forced == "gemini_flash" and "gemini" in llm_routes:
+                llm_routes = ["gemini"] + [p for p in llm_routes if p != "gemini"]
+            elif forced in EXTERNAL_PROVIDER_ORDER and forced in llm_routes:
                 llm_routes = [forced] + [p for p in llm_routes if p != forced]
+        elif preferred_provider and preferred_provider in llm_routes:
+            llm_routes = [preferred_provider] + [p for p in llm_routes if p != preferred_provider]
         for prov in llm_routes:
             res = self._try_provider(prov, text, retries, backoff_base, attempts, system_msg=system_msg)
             if res is not None:

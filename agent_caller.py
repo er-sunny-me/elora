@@ -11,10 +11,49 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 _ANSI_RE = re.compile(r"\x1B\[[0-?]*[ -/]*[@-~]")
 _APPS_CACHE: Tuple[float, List[Tuple[str, str]]] = (0.0, [])
+_CODEX_EXE_CACHE: Tuple[float, Optional[str]] = (0.0, None)
+_OPENCODE_MODELS_CACHE: Tuple[float, List[str]] = (0.0, [])
 
 
 def _strip_ansi(text: str) -> str:
     return _ANSI_RE.sub("", text or "").strip()
+
+
+def _find_codex_appx_exe(force: bool = False) -> Optional[str]:
+    """Locate codex.exe shipped inside the Windows Store OpenAI.Codex package."""
+    global _CODEX_EXE_CACHE
+    ts, cached = _CODEX_EXE_CACHE
+    now = time.monotonic()
+    if not force and (now - ts) < 300.0 and (cached is None or os.path.isfile(cached)):
+        if ts > 0.0:
+            return cached
+    found: Optional[str] = None
+    if os.name == "nt":
+        try:
+            proc = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    "(Get-AppxPackage OpenAI.Codex -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty InstallLocation)",
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=8,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            loc = (proc.stdout or "").strip()
+            if loc:
+                cand = os.path.join(loc, "app", "resources", "codex.exe")
+                if os.path.isfile(cand):
+                    found = cand
+        except Exception:
+            found = None
+    _CODEX_EXE_CACHE = (now, found)
+    return found
 
 
 def _find_cli(names: List[str], extra_paths: Optional[List[str]] = None) -> Optional[str]:
@@ -26,6 +65,8 @@ def _find_cli(names: List[str], extra_paths: Optional[List[str]] = None) -> Opti
         p = os.path.expandvars(os.path.expanduser(raw_path))
         if p and os.path.isfile(p):
             return p
+    if any(n.lower().startswith("codex") for n in names):
+        return _find_codex_appx_exe()
     return None
 
 
@@ -144,8 +185,9 @@ AGENT_CATALOG: List[Dict[str, Any]] = [
         "label": "OpenCode",
         "aliases": ["opencode", "open code"],
         "domains": ["coding"],
-        "cliNames": ["opencode", "opencode.ps1", "opencode.cmd"],
+        "cliNames": ["opencode.cmd", "opencode", "opencode.ps1"],
         "extraPaths": [
+            r"%APPDATA%\npm\opencode.cmd",
             r"%APPDATA%\npm\opencode.ps1",
             r"%LOCALAPPDATA%\Programs\ai.opencode.desktop\OpenCode.exe",
         ],
@@ -156,18 +198,19 @@ AGENT_CATALOG: List[Dict[str, Any]] = [
     },
     {
         "id": "codex",
-        "label": "Muse",
-        "aliases": ["codex", "gpt codex", "codex cli"],
+        "label": "Muse (Codex)",
+        "aliases": ["codex", "gpt codex", "codex cli", "muse"],
         "domains": ["coding", "research", "writing"],
-        "cliNames": ["codex", "codex.ps1", "codex.cmd"],
+        "cliNames": ["codex.cmd", "codex", "codex.exe", "codex.ps1"],
         "extraPaths": [
-            r"%APPDATA%\npm\codex.ps1",
             r"%APPDATA%\npm\codex.cmd",
+            r"%APPDATA%\npm\codex.ps1",
+            r"~\.local\bin\codex.exe",
         ],
         "appNames": ["Codex"],
         "headless": True,
         "priorityByDomain": {"coding": 92, "research": 70, "writing": 75},
-        "summary": "Muse via ChatGPT subscription auth (`codex exec`) — no API key needed when logged in. Falls back to OPENAI_API_KEY auth if configured.",
+        "summary": "Codex CLI via ChatGPT subscription auth (`codex exec`) — no API key needed when logged in. Falls back to OPENAI_API_KEY auth if configured.",
     },
     {
         "id": "cursor",
@@ -512,6 +555,76 @@ def discover_pc_agents(
     }
 
 
+def discover_opencode_models(force: bool = False) -> List[str]:
+    """List installed OpenCode CLI models via `opencode models` (cached 5 min)."""
+    global _OPENCODE_MODELS_CACHE
+    ts, cached = _OPENCODE_MODELS_CACHE
+    now = time.monotonic()
+    if not force and cached and (now - ts) < 300.0:
+        return list(cached)
+    cli = _find_cli(["opencode.cmd", "opencode", "opencode.ps1"], [r"%APPDATA%\npm\opencode.cmd", r"%APPDATA%\npm\opencode.ps1"])
+    if not cli or cli.lower().endswith("opencode.exe"):
+        return list(cached)
+    try:
+        proc = subprocess.run(
+            _wrap_cli_cmd(cli, ["models"]),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+        lines = [ln.strip() for ln in _strip_ansi(proc.stdout or "").splitlines() if "/" in ln and " " not in ln.strip()]
+        if lines:
+            _OPENCODE_MODELS_CACHE = (now, lines)
+            return lines
+    except Exception:
+        pass
+    return list(cached)
+
+
+def discover_codex_info() -> Dict[str, Any]:
+    """Return local Codex CLI availability, ChatGPT auth status, and cached model slugs."""
+    cli = _find_cli(["codex.cmd", "codex", "codex.exe", "codex.ps1"], [r"%APPDATA%\npm\codex.cmd", r"%APPDATA%\npm\codex.ps1", r"~\.local\bin\codex.exe"])
+    codex_dir = os.path.expanduser("~/.codex")
+    auth_file = os.path.join(codex_dir, "auth.json")
+    has_auth = os.path.isfile(auth_file)
+    models: List[str] = []
+    cache_file = os.path.join(codex_dir, "models_cache.json")
+    if os.path.isfile(cache_file):
+        try:
+            with open(cache_file, "r", encoding="utf-8", errors="replace") as f:
+                data = json.load(f)
+            for item in data.get("models") or []:
+                if isinstance(item, dict) and item.get("slug"):
+                    slug = str(item["slug"]).strip()
+                    if slug and slug not in models:
+                        models.append(slug)
+        except Exception:
+            pass
+    default_model = ""
+    cfg_file = os.path.join(codex_dir, "config.toml")
+    if os.path.isfile(cfg_file):
+        try:
+            with open(cfg_file, "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    m = re.match(r'^\s*model\s*=\s*"([^"]+)"', line)
+                    if m:
+                        default_model = m.group(1).strip()
+                        break
+        except Exception:
+            pass
+    return {
+        "cliFound": bool(cli),
+        "cliPath": cli,
+        "authFound": has_auth,
+        "defaultModel": default_model or (models[0] if models else ""),
+        "models": models[:25],
+    }
+
+
 def _run_headless_cli(cmd: List[str], working_dir: str = "", timeout: int = 120) -> Dict[str, Any]:
     cwd = os.path.expanduser(working_dir.strip()) if working_dir.strip() else None
     if cwd and not os.path.isdir(cwd):
@@ -520,6 +633,7 @@ def _run_headless_cli(cmd: List[str], working_dir: str = "", timeout: int = 120)
         proc = subprocess.run(
             cmd,
             cwd=cwd,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -549,6 +663,7 @@ def call_pc_agent(
     mode: str = "auto",
     session: str = "",
     working_dir: str = "",
+    model: Optional[str] = None,
     open_windows: Optional[List[Dict[str, Any]]] = None,
     app_launcher: Optional[Callable[[str], Dict[str, Any]]] = None,
     browser_opener: Optional[Callable[[str], Dict[str, Any]]] = None,
@@ -711,6 +826,9 @@ def call_pc_agent(
         is_desktop_exe = bool(oc_cli and oc_cli.lower().endswith("opencode.exe"))
         if clean_prompt and clean_mode != "interactive" and oc_cli and not is_desktop_exe:
             args = ["run"]
+            clean_model = str(model or "").strip()
+            if clean_model and not clean_model.startswith("opencode-cli"):
+                args.extend(["-m", clean_model])
             if clean_session.lower() in ("latest", "continue", "last"):
                 args.append("--continue")
             elif clean_session and clean_session.lower() != "new":
@@ -720,6 +838,7 @@ def call_pc_agent(
             return {
                 **run_res,
                 "selectedAgent": "opencode",
+                "model": clean_model or "default",
                 "mode": "headless",
                 "taskType": domain,
                 "session": clean_session or "default",
@@ -728,7 +847,7 @@ def call_pc_agent(
             res = app_launcher(entry["appName"])
             return {**res, "selectedAgent": "opencode", "mode": "interactive"}
 
-    # --- 3b. Muse (ChatGPT subscription auth — no API key needed) ---
+    # --- 3b. Muse / Codex CLI (ChatGPT subscription auth — no API key needed) ---
     if chosen_id == "codex":
         codex_cli = entry.get("cliPath")
         if clean_prompt and clean_mode != "interactive" and codex_cli:
@@ -738,12 +857,15 @@ def call_pc_agent(
                     out_path = tf.name
             except Exception:
                 out_path = ""
+            clean_model = str(model or "").strip()
             if clean_session.lower() in ("latest", "continue", "last"):
                 args = ["exec", "resume", "--last"]
             elif clean_session and clean_session.lower() != "new":
                 args = ["exec", "resume", clean_session]
             else:
                 args = ["exec", "--skip-git-repo-check"]
+            if clean_model and not clean_model.startswith("codex-cli"):
+                args.extend(["-m", clean_model])
             if clean_dir and os.path.isdir(os.path.expanduser(clean_dir)):
                 args.extend(["-C", os.path.expanduser(clean_dir)])
             if out_path:
@@ -767,6 +889,7 @@ def call_pc_agent(
             return {
                 **run_res,
                 "selectedAgent": "codex",
+                "model": clean_model or "default",
                 "mode": "headless",
                 "taskType": domain,
                 "session": clean_session or "default",

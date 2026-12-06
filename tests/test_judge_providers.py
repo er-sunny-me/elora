@@ -191,5 +191,87 @@ class TestJudgeExecutionVerdict(unittest.TestCase):
         self.assertEqual(res["failedDependencies"], ["t1"])
 
 
+class TestProviderModelSyncAndCliFlags(unittest.TestCase):
+    def test_settings_model_overrides_flow_to_judge_and_overview(self):
+        orch = IntelligenceModelOrchestrator(
+            settings_getter=lambda: _settings(
+                openrouter_api_key="rk-123",
+                openrouter_model="deepseek/deepseek-chat-v3-0324:free",
+                judge_model="openrouter",
+                opencode_cli_model="opencode/mimo-v2.6-flash-free",
+                codex_cli_model="gpt-6.2-sol",
+            )
+        )
+        coord = MultiAgentCoordinator(orchestrator=orch)
+        with patch.dict(os.environ, _clean_env()):
+            with patch.object(
+                agent_caller := __import__("agent_caller"),
+                "discover_pc_agents",
+                return_value={
+                    "hermesInstalled": False,
+                    "allDetected": [
+                        {"id": "opencode", "cliPath": "opencode.cmd"},
+                        {"id": "codex", "cliPath": "codex.exe"},
+                    ],
+                },
+            ):
+                sel = coord.model_manager.select_model("judge", free_only=True)
+                self.assertEqual(sel["key"], "openrouter")
+                self.assertEqual(sel["modelId"], "deepseek/deepseek-chat-v3-0324:free")
+                ov = coord.get_overview()
+                self.assertEqual(ov["judgeModel"], "openrouter")
+                self.assertEqual(ov["configuredModels"]["opencode_cli"], "opencode/mimo-v2.6-flash-free")
+                self.assertEqual(ov["configuredModels"]["codex_cli"], "gpt-6.2-sol")
+
+    def test_opencode_and_codex_receive_model_flag_and_devnull_stdin(self):
+        import subprocess
+        import agent_caller
+
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append((cmd, kw))
+            out_flag = cmd.index("-o") + 1 if "-o" in cmd else -1
+            if out_flag > 0:
+                with open(cmd[out_flag], "w", encoding="utf-8") as f:
+                    f.write("FINAL_CODEX_OK")
+            return type("P", (), {"returncode": 0, "stdout": "OK", "stderr": ""})()
+
+        with patch.object(
+            agent_caller,
+            "discover_pc_agents",
+            return_value={
+                "taskType": "coding",
+                "hermesInstalled": False,
+                "allDetected": [
+                    {"id": "opencode", "cliPath": "opencode.cmd", "appName": None},
+                    {"id": "codex", "cliPath": "codex.exe", "appName": None},
+                ],
+            },
+        ), patch.object(subprocess, "run", side_effect=fake_run):
+            oc_res = agent_caller.call_pc_agent(
+                agent="opencode",
+                task_type="coding",
+                prompt="check bug",
+                model="opencode/mimo-v2.6-flash-free",
+            )
+            self.assertTrue(oc_res["ok"])
+            cx_res = agent_caller.call_pc_agent(
+                agent="codex",
+                task_type="coding",
+                prompt="check bug",
+                model="gpt-6.2-sol",
+            )
+            self.assertTrue(cx_res["ok"])
+            self.assertEqual(cx_res["output"], "FINAL_CODEX_OK")
+
+        self.assertIn("-m", calls[0][0])
+        self.assertIn("opencode/mimo-v2.6-flash-free", calls[0][0])
+        self.assertIs(calls[0][1]["stdin"], subprocess.DEVNULL)
+        self.assertIn("-m", calls[1][0])
+        self.assertIn("gpt-6.2-sol", calls[1][0])
+        self.assertIs(calls[1][1]["stdin"], subprocess.DEVNULL)
+
+
 if __name__ == "__main__":
     unittest.main()

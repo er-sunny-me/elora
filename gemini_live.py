@@ -147,6 +147,8 @@ def get_env_overrides(env_path: str = ENV_PATH) -> Dict[str, str]:
         ("ELORA_OPENROUTER_MODEL", "openrouter_model"),
         ("ELORA_OPENAI_MODEL", "openai_model"),
         ("ELORA_OPENCODE_MODEL", "opencode_model"),
+        ("ELORA_OPENCODE_CLI_MODEL", "opencode_cli_model"),
+        ("ELORA_CODEX_CLI_MODEL", "codex_cli_model"),
     ):
         val = pick(env_name)
         if val:
@@ -198,11 +200,13 @@ class PcSettings:
     openrouter_api_key: str = ""
     openai_api_key: str = ""
     opencode_api_key: str = ""
-    # Which external provider Judge prefers: auto|openrouter|opencode|openai
+    # Which external provider Judge prefers: auto|openrouter|opencode|openai|opencode_cli|codex_cli|gemini_flash|local_heuristic
     judge_model: str = "auto"
     openrouter_model: str = "openai/gpt-5-mini"
     openai_model: str = "gpt-5-mini"
     opencode_model: str = "gpt-5-codex"
+    opencode_cli_model: str = ""
+    codex_cli_model: str = ""
     mercury_reasoning_effort: str = "high"
     input_device: str = "auto"
     output_device: str = "auto"
@@ -268,6 +272,8 @@ class PcSettings:
             openrouter_model=str(data.get("openrouter_model", "openai/gpt-5-mini") or "openai/gpt-5-mini"),
             openai_model=str(data.get("openai_model", "gpt-5-mini") or "gpt-5-mini"),
             opencode_model=str(data.get("opencode_model", "gpt-5-codex") or "gpt-5-codex"),
+            opencode_cli_model=str(data.get("opencode_cli_model", "") or ""),
+            codex_cli_model=str(data.get("codex_cli_model", "") or ""),
             mercury_reasoning_effort=str(data.get("mercury_reasoning_effort", "high")),
             input_device=str(data.get("input_device", "auto") or "auto"),
             output_device=str(data.get("output_device", "auto") or "auto"),

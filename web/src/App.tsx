@@ -66,6 +66,8 @@ export function App() {
     workspaceRoot,
     intelligenceOverview,
     multiAgent,
+    providerStatus,
+    setProviderStatus,
     refreshIntelligence,
     goalPlans,
     refreshGoalPlans,
@@ -96,6 +98,21 @@ export function App() {
   const activeTaskCount = tasks.filter((t) => t.state === "running" || t.state === "queued").length;
   const activeAgentCount = countActiveWorkers(multiAgent?.runs || []);
   const combinedActiveBadge = activeTaskCount + activeAgentCount;
+  const activeJudgeKey = settings.judge_model && settings.judge_model !== "auto" ? settings.judge_model : "auto";
+  const activeJudgeLabel =
+    activeJudgeKey === "openrouter"
+      ? `OpenRouter · ${settings.openrouter_model || "openai/gpt-5-mini"}`
+      : activeJudgeKey === "opencode_cli"
+      ? `OpenCode CLI · ${settings.opencode_cli_model || providerStatus?.opencode_cli?.configuredModel || "default"}`
+      : activeJudgeKey === "codex_cli"
+      ? `Codex Auth · ${settings.codex_cli_model || providerStatus?.codex_cli?.configuredModel || "default"}`
+      : activeJudgeKey === "opencode"
+      ? `OpenCode API · ${settings.opencode_model || "gpt-5-codex"}`
+      : activeJudgeKey === "openai"
+      ? `OpenAI · ${settings.openai_model || "gpt-5-mini"}`
+      : activeJudgeKey === "auto"
+      ? "Judge: Auto"
+      : `Judge: ${activeJudgeKey}`;
 
   const chromeControls = (
     <>
@@ -157,6 +174,9 @@ export function App() {
           tasks={tasks}
           multiAgent={multiAgent}
           pcAgents={pcAgents}
+          settings={settings}
+          providerStatus={providerStatus}
+          onSettingsSaved={setSettings}
           onToast={pushToast}
         />
       )}
@@ -219,6 +239,8 @@ export function App() {
           mode={mode}
           settings={settings}
           envSources={envSources}
+          providerStatus={providerStatus}
+          onProviderStatus={setProviderStatus}
           browserMics={browserMics}
           chromeProfiles={chromeProfiles}
           pcAgents={pcAgents}
@@ -331,7 +353,14 @@ export function App() {
             <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
               <span className="simple-brand">Elora</span>
               <span className={`simple-status-dot ${wsConnected ? "online" : "offline"}`} title={wsConnected ? "Connected" : "Reconnecting"} />
-              <span className="simple-model-pill">{settings.model_id}</span>
+              <span
+                className="simple-model-pill"
+                style={{ cursor: "pointer" }}
+                onClick={() => setTab("settings")}
+                title="Change Voice & External Provider models in Settings"
+              >
+                {settings.model_id} · {activeJudgeLabel}
+              </span>
               <span
                 className={`simple-model-pill ${liveConnected ? "is-live-pill" : ""}`}
                 title={liveConnected ? "Gemini Live voice ON — fast tasks answered here" : wakeArmed ? "Wake word armed — bolo 'Hey Rose'" : "Live voice off — Chat/Auto se message bhejo"}
@@ -402,7 +431,14 @@ export function App() {
             }`}
           />
           <div className="brand-title">R.O.S.E // JARVIS HUD</div>
-          <span className="pill-badge">{settings.model_id}</span>
+          <span
+            className="pill-badge"
+            style={{ cursor: "pointer" }}
+            onClick={() => setTab("settings")}
+            title="Change Voice & External Provider models in Settings"
+          >
+            {settings.model_id} · {activeJudgeLabel}
+          </span>
           <span className={`pill-badge ${wsConnected ? "ws-online" : "ws-offline"}`}>
             {wsConnected ? "LINK ACTIVE" : "RECONNECTING"}
           </span>

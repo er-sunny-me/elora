@@ -2,12 +2,21 @@ import { useEffect, useState } from "react";
 import { Mic, RefreshCw, Save, Shield, Sliders } from "lucide-react";
 import { api } from "../api";
 import type { BrowserMicDevice } from "../audio/webAudioEngine";
-import type { ChromeProfileInfo, EnvSources, PcAgentInfo, PcSettings, UiMode } from "../types";
+import type {
+  ChromeProfileInfo,
+  EnvSources,
+  PcAgentInfo,
+  PcSettings,
+  ProviderModelsStatus,
+  UiMode,
+} from "../types";
 
 interface SettingsPanelProps {
   mode: UiMode;
   settings: PcSettings;
   envSources: EnvSources;
+  providerStatus?: ProviderModelsStatus | null;
+  onProviderStatus?: (ps: ProviderModelsStatus) => void;
   browserMics: BrowserMicDevice[];
   chromeProfiles: ChromeProfileInfo[];
   pcAgents: PcAgentInfo[];
@@ -26,6 +35,8 @@ export function SettingsPanel({
   mode,
   settings,
   envSources,
+  providerStatus,
+  onProviderStatus,
   browserMics,
   chromeProfiles,
   pcAgents,
@@ -43,6 +54,8 @@ export function SettingsPanel({
   const [saving, setSaving] = useState(false);
   const [fetchingLive, setFetchingLive] = useState(false);
   const [fetchingMercury, setFetchingMercury] = useState(false);
+  const [fetchingOpenRouter, setFetchingOpenRouter] = useState(false);
+  const [refreshingCli, setRefreshingCli] = useState(false);
   const [testingMic, setTestingMic] = useState(false);
   const [micTestResult, setMicTestResult] = useState<string>("");
 
@@ -99,6 +112,33 @@ export function SettingsPanel({
     }
   };
 
+  const handleFetchOpenRouter = async () => {
+    setFetchingOpenRouter(true);
+    try {
+      const res = await api.fetchOpenRouterModels(draft.openrouter_api_key || "");
+      const latest = await api.fetchProviderModels(false);
+      onProviderStatus?.(latest);
+      onToast("info", `Loaded ${res.models.length} OpenRouter models.`);
+    } catch (e) {
+      onToast("error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setFetchingOpenRouter(false);
+    }
+  };
+
+  const handleRefreshProviders = async () => {
+    setRefreshingCli(true);
+    try {
+      const latest = await api.fetchProviderModels(true);
+      onProviderStatus?.(latest);
+      onToast("info", "Refreshed OpenCode CLI & ChatGPT Codex CLI models.");
+    } catch (e) {
+      onToast("error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setRefreshingCli(false);
+    }
+  };
+
   const handleTestMic = async () => {
     setTestingMic(true);
     setMicTestResult("");
@@ -123,6 +163,32 @@ export function SettingsPanel({
   const mercuryChoices = discoveredInceptionModels.includes(draft.inception_model_id)
     ? discoveredInceptionModels
     : [draft.inception_model_id, ...discoveredInceptionModels];
+  const openrouterChoices = Array.from(
+    new Set([
+      draft.openrouter_model || "openai/gpt-5-mini",
+      ...(providerStatus?.openrouter?.models || [
+        "openai/gpt-5-mini",
+        "openai/gpt-5",
+        "openai/gpt-5-codex",
+        "anthropic/claude-sonnet-4.5",
+        "deepseek/deepseek-chat-v3-0324:free",
+        "qwen/qwen3-coder:free",
+      ]),
+    ])
+  ).filter(Boolean);
+  const opencodeCliChoices = Array.from(
+    new Set([
+      draft.opencode_cli_model || "",
+      ...(providerStatus?.opencode_cli?.models || []),
+    ])
+  ).filter(Boolean);
+  const codexCliChoices = Array.from(
+    new Set([
+      draft.codex_cli_model || "",
+      providerStatus?.codex_cli?.defaultModel || "",
+      ...(providerStatus?.codex_cli?.models || []),
+    ])
+  ).filter(Boolean);
 
   return (
     <div className="grid-2">
@@ -527,6 +593,205 @@ export function SettingsPanel({
 
         <div style={{ fontSize: 12, color: "var(--text-secondary)", marginBottom: 10 }}>
           Global Wake-Up Hotkey: <strong>Ctrl + Alt + G</strong> (works from any Windows app)
+        </div>
+
+        <div
+          style={{
+            border: "1px solid var(--border-subtle)",
+            borderRadius: 10,
+            padding: "10px 12px",
+            marginBottom: 14,
+            background: "rgba(255,255,255,0.02)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 10,
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+            <div style={{ fontSize: 12.5, fontWeight: 700, color: "#f1f5f9" }}>
+              External Providers, CLI Auth &amp; Judge Routing
+            </div>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              style={{ padding: "4px 9px", fontSize: 11 }}
+              disabled={refreshingCli}
+              onClick={() => void handleRefreshProviders()}
+            >
+              <RefreshCw size={12} />
+              {refreshingCli ? "Scanning..." : "Refresh CLIs"}
+            </button>
+          </div>
+
+          <div className="form-group" style={{ marginBottom: 0 }}>
+            <label className="form-label">Preferred Judge / Swarm Brain Provider</label>
+            <select
+              className="select-field"
+              value={draft.judge_model || "auto"}
+              onChange={(e) => setDraft({ ...draft, judge_model: e.target.value })}
+            >
+              <option value="auto">Auto (Best Authed: OpenRouter -&gt; OpenCode -&gt; OpenAI -&gt; CLIs)</option>
+              <option value="openrouter">OpenRouter API ({draft.openrouter_model || "openai/gpt-5-mini"})</option>
+              <option value="opencode_cli">
+                OpenCode CLI Local Login ({providerStatus?.opencode_cli?.installed ? "Ready" : "Not Found"})
+              </option>
+              <option value="codex_cli">
+                ChatGPT Codex Auth CLI ({providerStatus?.codex_cli?.installed && providerStatus?.codex_cli?.authFound ? "Auth Ready" : providerStatus?.codex_cli?.installed ? "CLI Ready" : "Not Found"})
+              </option>
+              <option value="opencode">OpenCode Zen API ({draft.opencode_model || "gpt-5-codex"})</option>
+              <option value="openai">OpenAI API ({draft.openai_model || "gpt-5-mini"})</option>
+              <option value="gemini_flash">Gemini 2.5 Flash (Free)</option>
+              <option value="local_heuristic">Local Heuristic Only</option>
+            </select>
+          </div>
+
+          {/* OpenCode CLI (Free local login) */}
+          <div className="grid-2" style={{ gap: 10 }}>
+            <div className="form-group" style={{ marginBottom: 0 }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                <label className="form-label">OpenCode CLI Model</label>
+                <span className="pill-badge" style={{ fontSize: 10, color: providerStatus?.opencode_cli?.installed ? "#6ee7b7" : "#fca5a5" }}>
+                  {providerStatus?.opencode_cli?.installed ? "CLI Ready" : "Not Found"}
+                </span>
+              </div>
+              <select
+                className="select-field"
+                value={draft.opencode_cli_model || ""}
+                onChange={(e) => setDraft({ ...draft, opencode_cli_model: e.target.value })}
+              >
+                <option value="">CLI Default</option>
+                {opencodeCliChoices.map((m) => (
+                  <option key={m} value={m}>{m}</option>
+                ))}
+              </select>
+            </div>
+
+            {/* ChatGPT Codex CLI (Subscription Auth) */}
+            <div className="form-group" style={{ marginBottom: 0 }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                <label className="form-label">Codex CLI Model (ChatGPT Auth)</label>
+                <span
+                  className="pill-badge"
+                  style={{
+                    fontSize: 10,
+                    color: providerStatus?.codex_cli?.installed && providerStatus?.codex_cli?.authFound
+                      ? "#6ee7b7"
+                      : providerStatus?.codex_cli?.installed
+                      ? "#fcd34d"
+                      : "#fca5a5",
+                  }}
+                >
+                  {providerStatus?.codex_cli?.installed
+                    ? providerStatus?.codex_cli?.authFound
+                      ? "ChatGPT Auth Ready"
+                      : "CLI Ready (Login needed)"
+                    : "Not Found"}
+                </span>
+              </div>
+              <select
+                className="select-field"
+                value={draft.codex_cli_model || ""}
+                onChange={(e) => setDraft({ ...draft, codex_cli_model: e.target.value })}
+              >
+                <option value="">Default ({providerStatus?.codex_cli?.defaultModel || "Auto"})</option>
+                {codexCliChoices.map((m) => (
+                  <option key={m} value={m}>{m}</option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          {/* OpenRouter API Key + Model */}
+          <div className="grid-2" style={{ gap: 10 }}>
+            <div className="form-group" style={{ marginBottom: 0 }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                <label className="form-label">OpenRouter API Key</label>
+                {envSources.openrouter_api_key && (
+                  <span className="pill-badge" style={{ fontSize: 10 }}>Loaded from .env</span>
+                )}
+              </div>
+              <input
+                type="password"
+                className="field"
+                value={draft.openrouter_api_key || ""}
+                onChange={(e) => setDraft({ ...draft, openrouter_api_key: e.target.value })}
+                placeholder="sk-or-v1-... (OPENROUTER_API_KEY)"
+              />
+            </div>
+
+            <div className="form-group" style={{ marginBottom: 0 }}>
+              <label className="form-label">OpenRouter Model</label>
+              <div style={{ display: "flex", gap: 6 }}>
+                <select
+                  className="select-field"
+                  value={draft.openrouter_model || "openai/gpt-5-mini"}
+                  onChange={(e) => setDraft({ ...draft, openrouter_model: e.target.value })}
+                >
+                  {openrouterChoices.map((m) => (
+                    <option key={m} value={m}>{m}</option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  disabled={fetchingOpenRouter}
+                  onClick={() => void handleFetchOpenRouter()}
+                  title="Fetch live OpenRouter models"
+                >
+                  <RefreshCw size={13} />
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* OpenCode Zen API & OpenAI API */}
+          <div className="grid-2" style={{ gap: 10 }}>
+            <div className="form-group" style={{ marginBottom: 0 }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                <label className="form-label">OpenCode Zen API Key</label>
+                {envSources.opencode_api_key && (
+                  <span className="pill-badge" style={{ fontSize: 10 }}>Loaded from .env</span>
+                )}
+              </div>
+              <input
+                type="password"
+                className="field"
+                value={draft.opencode_api_key || ""}
+                onChange={(e) => setDraft({ ...draft, opencode_api_key: e.target.value })}
+                placeholder="OPENCODE_API_KEY"
+              />
+              <input
+                className="field"
+                style={{ marginTop: 4 }}
+                value={draft.opencode_model || "gpt-5-codex"}
+                onChange={(e) => setDraft({ ...draft, opencode_model: e.target.value })}
+                placeholder="Model (e.g. gpt-5-codex)"
+              />
+            </div>
+
+            <div className="form-group" style={{ marginBottom: 0 }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                <label className="form-label">OpenAI API Key</label>
+                {envSources.openai_api_key && (
+                  <span className="pill-badge" style={{ fontSize: 10 }}>Loaded from .env</span>
+                )}
+              </div>
+              <input
+                type="password"
+                className="field"
+                value={draft.openai_api_key || ""}
+                onChange={(e) => setDraft({ ...draft, openai_api_key: e.target.value })}
+                placeholder="sk-... (OPENAI_API_KEY)"
+              />
+              <input
+                className="field"
+                style={{ marginTop: 4 }}
+                value={draft.openai_model || "gpt-5-mini"}
+                onChange={(e) => setDraft({ ...draft, openai_model: e.target.value })}
+                placeholder="Model (e.g. gpt-5-mini)"
+              />
+            </div>
+          </div>
         </div>
 
         <div

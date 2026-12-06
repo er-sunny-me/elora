@@ -70,6 +70,15 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ apiKey }),
     }),
+  fetchOpenRouterModels: (apiKey = "") =>
+    requestJson<{ ok: boolean; models: string[] }>("/api/models/openrouter", {
+      method: "POST",
+      body: JSON.stringify({ apiKey }),
+    }),
+  fetchProviderModels: (refresh = false) =>
+    requestJson<import("./types").ProviderModelsStatus & { ok: boolean }>(
+      `/api/models/providers${refresh ? "?refresh=1" : ""}`
+    ),
   startSession: (clientId: string) =>
     requestJson<{ ok: boolean; error?: string }>("/api/session/start", {
       method: "POST",
