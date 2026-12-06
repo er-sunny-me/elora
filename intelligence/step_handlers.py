@@ -409,6 +409,39 @@ _POINTER_COMPLEMENT_VERBS = frozenset({
     "mean", "meant", "imply", "indicate",
 })
 
+# Sentence discourse adverbials (Run 59): words that head a clause as
+# a discourse adverbial and can never be a verb — "Instead the former
+# wins.", "Therefore the latter wins.", "Clearly the former wins." The
+# Run 58 comma signal rescued these only with the comma ("Instead, the
+# former wins."); without it the direct-object backward rule read the
+# adverbial as the verb before "the <pointer>" and the fact stayed
+# shared, pinned as the residual. The word is the signal now, not the
+# punctuation — the same "a word that cannot be a verb can never be
+# the verb slot" idea as the Run 57/58 guards. A discourse adverbial
+# never sits between a verb and its direct object in real English, so
+# the exclusion cannot steal a genuine object ("The former beats the
+# latter wins the prize." still reads "beats" — probe-measured,
+# /tmp/probe_run59_discourse.py). The 17 Run 58 lead-ins plus the
+# conjunctive / stance / time adverbials the probe measured; every
+# word verified programmatically to be in no gate set as a verb or a
+# noun, and no stem of one overlaps ``_POINTER_VERBS`` /
+# ``_POINTER_NOUNS``. "however" is already a leader and is repeated
+# here so the set names the whole family in one place.
+_POINTER_DISCOURSE_ADVERBIALS = frozenset({
+    # the 17 Run 58 lead-ins
+    "instead", "meanwhile", "however", "thus", "hence", "perhaps",
+    "maybe", "surely", "certainly", "indeed", "anyway", "finally",
+    "clearly", "obviously", "frankly", "actually", "unfortunately",
+    # conjunctive
+    "therefore", "moreover", "furthermore", "nevertheless",
+    "nonetheless", "consequently", "accordingly", "overall",
+    # stance / time
+    "ultimately", "initially", "eventually", "similarly", "likewise",
+    "conversely", "notably", "importantly", "interestingly",
+    "surprisingly", "fortunately", "sadly", "basically", "essentially",
+    "generally", "typically",
+})
+
 # Words that can follow a fronted-accompaniment verb as a single bare
 # word but are NOT its object (Run 55): time/place adverbials ("comes
 # home", "comes today", "goes well" — "well" is a leader, covered by
@@ -1626,9 +1659,17 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
     # comma anywhere earlier never matters, and a comma AFTER the
     # pointer ("The former beats the latter, wins the prize.")
     # still leaves the latter its object — the comma there is not
-    # before "the". The no-comma form ("Instead the former wins.")
-    # stays shared: without the comma there is no boundary to read,
-    # pinned as the residual.
+    # before "the".
+    # Run 59: the no-comma form reads the word instead of the
+    # punctuation — a discourse adverbial ("Instead", "Therefore",
+    # "Clearly", ...) can never be a verb, so
+    # ``_POINTER_DISCOURSE_ADVERBIALS`` is excluded the same way the
+    # subordinators are ("Instead the former wins." is side A now;
+    # the Run 58 residual pin flips). The exclusion also repairs the
+    # mid-sentence two-clause form ("The former wins, instead the
+    # latter fails." reads both subjects now, shared-"both") and the
+    # complement-clause form ("The guide said instead the latter
+    # wins." is side B) — probe-measured, /tmp/probe_run59_discourse.py.
     _clause_before = re.split(r"[.!?;:]", text[: match.start()])[-1]
     _words_in_clause = re.findall(r"[a-z0-9]+", _clause_before)
     _pointer_is_prior_object = (
@@ -1638,6 +1679,7 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
         and _words_in_clause[-1] not in _POINTER_PRECEDERS
         and _words_in_clause[-1] not in _POINTER_WORDS
         and _words_in_clause[-1] not in _POINTER_SUBORDINATORS
+        and _words_in_clause[-1] not in _POINTER_DISCOURSE_ADVERBIALS
         and not (_word_stems(_words_in_clause[-1]) & _POINTER_COMPLEMENT_VERBS)
         and not re.search(r",\s*$", text[: match.start()])
         and _words_in_clause[-1] != "the"

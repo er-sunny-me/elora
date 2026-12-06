@@ -3705,12 +3705,11 @@ class TestCompareHandlers(unittest.TestCase):
             _fact_side("The winner, the former, wins.", "Gemini 4", "Claude Opus"),
             "a",
         )
-        # Residual, pinned (safe direction): without the comma there
-        # is no boundary to read, so "Instead the former wins."
-        # stays shared — the ungrammatical no-comma form.
+        # Run 59: the residual flips — the word is the signal now, not
+        # the comma, so the no-comma form reads its verb too.
         self.assertEqual(
             _fact_side("Instead the former wins.", "Gemini 4", "Claude Opus"),
-            "shared",
+            "a",
         )
         # The Run 57 controls still hold: a leader joins, a clause
         # boundary cuts, a fronted dative reads its verb.
@@ -3755,6 +3754,255 @@ class TestCompareHandlers(unittest.TestCase):
         self.assertEqual(
             _fact_side("The former wins after the latter.", "Gemini 4", "Claude Opus"),
             "a",
+        )
+
+    def test_fact_side_no_comma_discourse_adverbial(self):
+        # Run 59: Run 58 limitation (9) — the no-comma discourse
+        # adverbial stayed shared ("Instead the former wins."):
+        # the comma signal rescued it only with the comma. The word
+        # is the signal now — a discourse adverbial can never be a
+        # verb — so all 41 words in ``_POINTER_DISCOURSE_ADVERBIALS``
+        # read their pointer's verb. Probe-measured before the change
+        # (/tmp/probe_run59_discourse.py): every headline case shared.
+        for lead_in in (
+            # the 17 Run 58 lead-ins
+            "Instead", "Meanwhile", "However", "Thus", "Hence",
+            "Perhaps", "Maybe", "Surely", "Certainly", "Indeed",
+            "Anyway", "Finally", "Clearly", "Obviously", "Frankly",
+            "Actually", "Unfortunately",
+            # conjunctive
+            "Therefore", "Moreover", "Furthermore", "Nevertheless",
+            "Nonetheless", "Consequently", "Accordingly", "Overall",
+            # stance / time
+            "Ultimately", "Initially", "Eventually", "Similarly",
+            "Likewise", "Conversely", "Notably", "Importantly",
+            "Interestingly", "Surprisingly", "Fortunately", "Sadly",
+            "Basically", "Essentially", "Generally", "Typically",
+        ):
+            self.assertEqual(
+                _fact_side(
+                    f"{lead_in} the former wins.", "Gemini 4", "Claude Opus"
+                ),
+                "a",
+                lead_in,
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"{lead_in} the latter wins.", "Gemini 4", "Claude Opus"
+                ),
+                "b",
+                lead_in,
+            )
+        # Detail pins: the pointer is a subject, not a preceded object.
+        self.assertEqual(
+            _fact_side_detail(
+                "Instead the former wins.", "Gemini 4", "Claude Opus"
+            ),
+            ("a", "pronoun"),
+        )
+        self.assertEqual(
+            _fact_side_detail(
+                "Therefore the latter wins.", "Gemini 4", "Claude Opus"
+            ),
+            ("b", "pronoun"),
+        )
+        # The shape rules inherit the exclusion too — an unknown verb
+        # after the lead-in still proves the pointer is the subject.
+        self.assertEqual(
+            _fact_side(
+                "Instead the former outshines the other.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "Therefore the latter eclipses the former.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "Clearly the former contrasts with the latter.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        # Ordinals: "wins" / "is faster" are comparative, so the
+        # ordinal gate opens; "runs" with a non-marker adverbial has
+        # no comparative vocabulary at all, so the Run 38 gate holds
+        # it shared — "instead" IS a marker, so its "runs" case lands.
+        self.assertEqual(
+            _fact_side("Instead the first wins.", "Gemini 4", "Claude Opus"),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side("Therefore the second wins.", "Gemini 4", "Claude Opus"),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "Therefore the second is faster.", "Gemini 4", "Claude Opus"
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side("Instead the first runs.", "Gemini 4", "Claude Opus"),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side("Therefore the second runs.", "Gemini 4", "Claude Opus"),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side("Moreover the first runs.", "Gemini 4", "Claude Opus"),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side("Clearly the second runs.", "Gemini 4", "Claude Opus"),
+            "shared",
+        )
+        # A two-clause fact reads both its subjects now — the
+        # mid-sentence adverbial no longer hides the second one.
+        self.assertEqual(
+            _fact_side(
+                "The former wins, instead the latter fails.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side_detail(
+                "The former wins, instead the latter fails.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            ("shared", "both"),
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former is slow, therefore the latter wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        # An unattributed first clause does not stop the second:
+        self.assertEqual(
+            _fact_side(
+                "It is cheap, instead the latter wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        # A complement-taking verb still takes its clause, adverbial
+        # or not — the pointer after one is that clause's subject.
+        self.assertEqual(
+            _fact_side(
+                "The guide said instead the latter wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "Everyone knows instead the latter wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        # Adversarial: a discourse word between a verb and its object
+        # is ungrammatical English — the garbled two-claim reading
+        # goes shared (safe direction), the rest are unchanged.
+        self.assertEqual(
+            _fact_side(
+                "The former beats instead the latter wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side_detail(
+                "The former beats instead the latter wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            ("shared", "both"),
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former gave instead the latter the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The guide beat finally the latter in the race.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former praised clearly the latter in public.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        # The Run 58 controls still hold: a genuine object, a
+        # complement verb, a subordinator, and the comma form.
+        self.assertEqual(
+            _fact_side(
+                "The former beats the latter wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The guide beats the latter wins the award.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former said that the latter wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former wins before the latter starts.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side("Instead, the former wins.", "Gemini 4", "Claude Opus"),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side("Meanwhile, the latter wins.", "Gemini 4", "Claude Opus"),
+            "b",
         )
 
     def test_fact_side_fronted_dative_comma_lead_in(self):
@@ -4971,6 +5219,39 @@ class TestCompareHandlers(unittest.TestCase):
         self.assertEqual(kind("The guide said the latter wins the award.", "latter"), "verb")
         self.assertEqual(kind("The former said the latter wins.", "latter"), "verb")
         self.assertEqual(kind("The former claims the latter is faster.", "latter"), "verb")
+        # Run 59: a discourse adverbial before the pointer heads a
+        # new clause — the pointer is that clause's subject and reads
+        # its verb, with or without a comma. The Run 58 residual
+        # ("Instead the former wins." was "preceded") flips to "verb".
+        for lead_in in (
+            "Instead", "Meanwhile", "However", "Thus", "Hence",
+            "Perhaps", "Maybe", "Surely", "Certainly", "Indeed",
+            "Anyway", "Finally", "Clearly", "Obviously", "Frankly",
+            "Actually", "Unfortunately", "Therefore", "Moreover",
+            "Furthermore", "Nevertheless", "Nonetheless",
+            "Consequently", "Accordingly", "Overall", "Ultimately",
+            "Initially", "Eventually", "Similarly", "Likewise",
+            "Conversely", "Notably", "Importantly", "Interestingly",
+            "Surprisingly", "Fortunately", "Sadly", "Basically",
+            "Essentially", "Generally", "Typically",
+        ):
+            self.assertEqual(
+                kind(f"{lead_in} the former wins.", "former"), "verb", lead_in
+            )
+            self.assertEqual(
+                kind(f"{lead_in} the latter wins.", "latter"), "verb", lead_in
+            )
+        self.assertEqual(kind("Clearly the first wins.", "first"), "verb")
+        # The garbled two-claim form reads its second subject now —
+        # a deliberate change from "preceded" (probe-measured).
+        self.assertEqual(
+            kind("The former beats instead the latter wins the prize.", "latter"),
+            "verb",
+        )
+        self.assertEqual(
+            kind("The former beats instead the latter wins the prize.", "former"),
+            "verb",
+        )
         # The parenthetical skip: a subject-waiting pointer reads
         # the verb after "[leader] with the <pointer>" closes.
         self.assertEqual(
@@ -6533,6 +6814,46 @@ class TestCompareHandlers(unittest.TestCase):
         self.assertEqual(
             out["sideBFacts"][1]["fact"],
             "The latter beats the former wins the prize.",
+        )
+        self.assertEqual(out["sharedFacts"][0]["fact"], "It does something.")
+        self.assertEqual(out["confidence"], 0.7)
+
+    def test_compare_items_no_comma_discourse_pointer_facts(self):
+        # Run 59, end to end: a no-comma discourse adverbial fact
+        # lands on its pointer's side through level 2, no embedder
+        # needed. Before Run 59 both facts landed shared
+        # (probe-measured, /tmp/probe_run59_discourse.py).
+        facts = {
+            "facts": [
+                {"fact": "Gemini 4 is fast and cheap.", "source": "Gemini 4 speed"},
+                {"fact": "Claude Opus writes careful code.", "source": "Claude Opus coding"},
+                {
+                    "fact": "Instead the former wins.",
+                    "source": "AI news roundup",
+                },
+                {
+                    "fact": "Therefore the latter wins.",
+                    "source": "AI news roundup",
+                },
+                {"fact": "It does something.", "source": "AI news roundup"},
+            ],
+            "factCount": 5,
+        }
+        out = self.registry.default_handler(
+            "compare_items",
+            _threaded_input(
+                "Compare Gemini 4 with Claude Opus — sort the gathered facts by side",
+                {"extract_facts": facts},
+            ),
+        )
+        self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (2, 2, 1))
+        self.assertEqual(
+            out["sideAFacts"][1]["fact"],
+            "Instead the former wins.",
+        )
+        self.assertEqual(
+            out["sideBFacts"][1]["fact"],
+            "Therefore the latter wins.",
         )
         self.assertEqual(out["sharedFacts"][0]["fact"], "It does something.")
         self.assertEqual(out["confidence"], 0.7)
