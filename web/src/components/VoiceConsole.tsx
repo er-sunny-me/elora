@@ -2,10 +2,13 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   ArrowUp,
+  Bot,
   Camera,
   ChevronDown,
   Cpu,
+  GitBranch,
   Globe,
+  Layers,
   Mic,
   MicOff,
   Monitor,
@@ -19,7 +22,17 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api";
-import type { AgentState, CommandEntry, LogEntry, TelemetryData, UiMode } from "../types";
+import type {
+  AgentState,
+  CommandEntry,
+  LogEntry,
+  MultiAgentOverview,
+  MultiAgentRun,
+  PcAgentInfo,
+  TelemetryData,
+  UiMode,
+} from "../types";
+import { AgentRunCard, SpawnedWorkerStrip, countActiveWorkers } from "./AgentSwarmView";
 import { JarvisOrb } from "./JarvisOrb";
 
 interface VoiceConsoleProps {
@@ -41,6 +54,9 @@ interface VoiceConsoleProps {
   logs: LogEntry[];
   commands: CommandEntry[];
   telemetry: TelemetryData;
+  multiAgent?: MultiAgentOverview | null;
+  pcAgents?: PcAgentInfo[];
+  onOpenTasks?: () => void;
   onToast: (level: "info" | "warn" | "error", msg: string) => void;
 }
 
@@ -70,20 +86,27 @@ export function VoiceConsole({
   logs,
   commands,
   telemetry,
+  multiAgent,
+  pcAgents,
+  onOpenTasks,
   onToast,
 }: VoiceConsoleProps) {
   const [input, setInput] = useState("");
+  const [composerMode, setComposerMode] = useState<"chat" | "multi_agent" | "multi_task">("chat");
   const [busy, setBusy] = useState(false);
   const [previewB64, setPreviewB64] = useState<string | null>(null);
   const [capturing, setCapturing] = useState(false);
   const [clearedBeforeId, setClearedBeforeId] = useState(0);
-  const [simpleFilter, setSimpleFilter] = useState<"all" | "chat" | "commands">("all");
-  const [rightFeedTab, setRightFeedTab] = useState<"commands" | "logs">("commands");
+  const [simpleFilter, setSimpleFilter] = useState<"all" | "chat" | "agents" | "commands">("all");
+  const [rightFeedTab, setRightFeedTab] = useState<"commands" | "agents" | "logs">("commands");
   const logEndRef = useRef<HTMLDivElement | null>(null);
   const cmdEndRef = useRef<HTMLDivElement | null>(null);
   const simpleEndRef = useRef<HTMLDivElement | null>(null);
 
   const isActive = state !== "idle" && state !== "error";
+  const maRuns = multiAgent?.runs || [];
+  const activeWorkerCount = countActiveWorkers(maRuns);
+  const openExternalAgents = (pcAgents || []).filter((a) => a.installed && a.currentlyOpen);
   const visibleLogs = logs.filter((l) => l.id > clearedBeforeId);
   const actionLogs = visibleLogs.filter(
     (l) => l.kind === "action" || l.kind === "system" || l.kind === "error"
@@ -105,27 +128,38 @@ export function VoiceConsole({
     if (mode === "normal") {
       simpleEndRef.current?.scrollIntoView({ behavior: "smooth" });
     }
-  }, [logs, commands, mode, simpleFilter]);
+  }, [logs, commands, maRuns.length, mode, simpleFilter]);
 
   const timelineItems = useMemo(() => {
     const items: Array<
       | { kind: "log"; atMs: number; order: number; data: LogEntry }
       | { kind: "cmd"; atMs: number; order: number; data: CommandEntry }
+      | { kind: "swarm"; atMs: number; order: number; data: MultiAgentRun }
     > = [];
-    if (simpleFilter !== "commands") {
+    if (simpleFilter === "all" || simpleFilter === "chat") {
       visibleLogs.forEach((l, idx) => {
         if (l.kind === "action") return;
         items.push({ kind: "log", atMs: l.atMs ?? idx, order: idx, data: l });
       });
     }
-    if (simpleFilter !== "chat") {
+    if (simpleFilter === "all" || simpleFilter === "commands") {
       commands.forEach((c, idx) => {
         items.push({ kind: "cmd", atMs: c.atMs ?? 10_000_000 + idx, order: 100_000 + idx, data: c });
       });
     }
+    if (simpleFilter === "all" || simpleFilter === "agents") {
+      maRuns.forEach((r, idx) => {
+        items.push({
+          kind: "swarm",
+          atMs: r.createdAt ?? r.updatedAt ?? 20_000_000 + idx,
+          order: 200_000 + idx,
+          data: r,
+        });
+      });
+    }
     items.sort((a, b) => (a.atMs !== b.atMs ? a.atMs - b.atMs : a.order - b.order));
     return items;
-  }, [visibleLogs, commands, simpleFilter]);
+  }, [visibleLogs, commands, maRuns, simpleFilter]);
 
   const handleClearCommands = async () => {
     try {
@@ -155,17 +189,49 @@ export function VoiceConsole({
     }
   };
 
-  const handleSend = async (textToSend?: string) => {
+  const handleSend = async (textToSend?: string, overrideMode?: "chat" | "multi_agent" | "multi_task") => {
     const clean = (textToSend ?? input).trim();
     if (!clean || busy) return;
+    const activeMode = overrideMode ?? composerMode;
     if (textToSend === undefined) setInput("");
     setBusy(true);
     try {
-      await api.sendChat(clean);
+      if (activeMode === "multi_agent" || activeMode === "multi_task") {
+        await api.runMultiAgent({
+          objective: clean,
+          mode: activeMode,
+          background: true,
+          enhance: true,
+        });
+        onToast(
+          "info",
+          activeMode === "multi_agent"
+            ? "Spawned Multi-Agent Team (Research -> Coding -> Testing -> Judge)."
+            : "Spawned Parallel Multi-Task workers."
+        );
+      } else {
+        await api.sendChat(clean);
+      }
     } catch (e) {
       onToast("error", e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleCancelRun = async (runId: string) => {
+    try {
+      await api.cancelMultiAgentRun(runId);
+    } catch (e) {
+      onToast("error", e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handleResumeRun = async (runId: string) => {
+    try {
+      await api.resumeMultiAgentRun(runId);
+    } catch (e) {
+      onToast("error", e instanceof Error ? e.message : String(e));
     }
   };
 
@@ -431,7 +497,7 @@ export function VoiceConsole({
             )}
           </div>
 
-          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
             <div className="simple-filter-group" role="group" aria-label="Stream filter">
               <button
                 type="button"
@@ -446,6 +512,13 @@ export function VoiceConsole({
                 onClick={() => setSimpleFilter("chat")}
               >
                 Chat
+              </button>
+              <button
+                type="button"
+                className={`simple-filter-btn ${simpleFilter === "agents" ? "active" : ""}`}
+                onClick={() => setSimpleFilter("agents")}
+              >
+                Agents ({maRuns.length})
               </button>
               <button
                 type="button"
@@ -472,28 +545,81 @@ export function VoiceConsole({
           </div>
         </div>
 
+        {(maRuns.length > 0 || openExternalAgents.length > 0) && (
+          <div className="simple-swarm-banner">
+            <SpawnedWorkerStrip runs={maRuns} onOpenTasks={onOpenTasks} />
+            {openExternalAgents.length > 0 && (
+              <div className="external-open-row">
+                <span className="external-open-label">PC Apps Open:</span>
+                {openExternalAgents.map((a) => (
+                  <span key={a.id} className="external-open-chip">
+                    <span className="swarm-pulse-dot live" />
+                    {a.label}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
         <div className="chat-thread">
           {timelineItems.length === 0 ? (
             <div className="simple-empty-state">
               <div className="simple-empty-orb" />
               <h3>Ask Elora anything</h3>
-              <p>Type a message below or tap Live Voice. Every command &amp; result appears inline.</p>
-              <div className="chip-row" style={{ marginTop: 10 }}>
+              <p>
+                Talk via <strong>Live Voice</strong>, send a chat prompt, or spawn a{" "}
+                <strong>Multi-Agent Team</strong> &amp; watch every worker live.
+              </p>
+              <div className="chip-row" style={{ marginTop: 14 }}>
                 {QUICK_CHIPS.map(({ label, icon: Icon }) => (
                   <button
                     key={label}
                     type="button"
                     className="chip"
-                    onClick={() => void handleSend(label)}
+                    onClick={() => void handleSend(label, "chat")}
                   >
                     <Icon size={12} />
                     {label}
                   </button>
                 ))}
+                <button
+                  type="button"
+                  className="chip chip-accent"
+                  onClick={() =>
+                    void handleSend("Research repository structure and verify tests", "multi_agent")
+                  }
+                >
+                  <GitBranch size={12} />
+                  Test Multi-Agent Team
+                </button>
+                <button
+                  type="button"
+                  className="chip chip-accent"
+                  onClick={() =>
+                    void handleSend("Search Hermes docs and inspect repository files", "multi_task")
+                  }
+                >
+                  <Layers size={12} />
+                  Test Parallel Multi-Task
+                </button>
               </div>
             </div>
           ) : (
             timelineItems.map((item) => {
+              if (item.kind === "swarm") {
+                return (
+                  <div key={`swarm-${item.data.runId}`} className="msg-row msg-row-assistant">
+                    <div style={{ width: "100%", maxWidth: "94%" }}>
+                      <AgentRunCard
+                        run={item.data}
+                        onCancel={(id) => void handleCancelRun(id)}
+                        onResume={(id) => void handleResumeRun(id)}
+                      />
+                    </div>
+                  </div>
+                );
+              }
               if (item.kind === "log") {
                 const l = item.data;
                 const isUser = l.who === "You";
@@ -608,19 +734,56 @@ export function VoiceConsole({
           </div>
         )}
 
-        <form
-          className="composer-pill"
-          onSubmit={(e) => {
-            e.preventDefault();
-            void handleSend();
-          }}
-        >
-          <input
-            className="composer-input"
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            placeholder="Message Elora... (runs Voice if live, else Mercury)"
-          />
+        <div className="composer-dock">
+          <div className="composer-mode-bar" role="group" aria-label="Run mode">
+            <button
+              type="button"
+              className={`composer-mode-pill ${composerMode === "chat" ? "active" : ""}`}
+              onClick={() => setComposerMode("chat")}
+              title="Send normal chat or voice prompt"
+            >
+              <Bot size={12} />
+              Chat / Auto
+            </button>
+            <button
+              type="button"
+              className={`composer-mode-pill ${composerMode === "multi_agent" ? "active" : ""}`}
+              onClick={() => setComposerMode("multi_agent")}
+              title="Spawn Research -> Coding -> Testing -> Judge team"
+            >
+              <GitBranch size={12} />
+              Spawn Multi-Agent
+            </button>
+            <button
+              type="button"
+              className={`composer-mode-pill ${composerMode === "multi_task" ? "active" : ""}`}
+              onClick={() => setComposerMode("multi_task")}
+              title="Spawn independent parallel workers"
+            >
+              <Layers size={12} />
+              Spawn Multi-Task
+            </button>
+          </div>
+
+          <form
+            className="composer-pill"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleSend();
+            }}
+          >
+            <input
+              className="composer-input"
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              placeholder={
+                composerMode === "multi_agent"
+                  ? "Describe goal -> spawns Research, Coding, Testing & Judge agents..."
+                  : composerMode === "multi_task"
+                  ? "Describe parallel work -> spawns independent workers side-by-side..."
+                  : "Message Elora... (runs Voice if live, else Mercury)"
+              }
+            />
           <div className="composer-actions">
             <button
               type="button"
@@ -668,6 +831,7 @@ export function VoiceConsole({
             </button>
           </div>
         </form>
+        </div>
       </div>
     );
   }
@@ -813,7 +977,11 @@ export function VoiceConsole({
         <div className="panel-header" style={{ marginBottom: 2 }}>
           <div className="panel-title">
             <Terminal size={14} />
-            {rightFeedTab === "commands" ? "LIVE COMMANDS" : "EXECUTION TELEMETRY"}
+            {rightFeedTab === "commands"
+              ? "LIVE COMMANDS"
+              : rightFeedTab === "agents"
+              ? "SPAWNED AGENTS"
+              : "EXECUTION TELEMETRY"}
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
             <button
@@ -823,6 +991,14 @@ export function VoiceConsole({
               onClick={() => setRightFeedTab("commands")}
             >
               Commands ({commands.length})
+            </button>
+            <button
+              type="button"
+              className={`btn ${rightFeedTab === "agents" ? "btn-cyan" : "btn-ghost"}`}
+              style={{ padding: "3px 8px", fontSize: 11 }}
+              onClick={() => setRightFeedTab("agents")}
+            >
+              Agents ({activeWorkerCount > 0 ? `${activeWorkerCount} live` : maRuns.length})
             </button>
             <button
               type="button"
@@ -845,15 +1021,37 @@ export function VoiceConsole({
             )}
           </div>
         </div>
-        {rightFeedTab === "commands"
-          ? renderCommandFeed(
-              "No commands executed yet. PowerShell, agent & tool runs stream here live.",
-              520
-            )
-          : renderLogList(
-              actionLogs,
-              "No tool calls yet. Autonomous PC actions will stream here in real time."
+        {rightFeedTab === "commands" ? (
+          renderCommandFeed(
+            "No commands executed yet. PowerShell, agent & tool runs stream here live.",
+            520
+          )
+        ) : rightFeedTab === "agents" ? (
+          <div className="cmd-scroll" style={{ maxHeight: 540 }}>
+            {maRuns.length === 0 ? (
+              <div style={{ color: "var(--text-muted)", fontSize: 13, padding: "10px 4px" }}>
+                No agent swarms spawned yet. Run Multi-Agent or Multi-Task to watch spawned workers live.
+              </div>
+            ) : (
+              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                {maRuns.map((run) => (
+                  <AgentRunCard
+                    key={run.runId}
+                    run={run}
+                    compact
+                    onCancel={(id) => void handleCancelRun(id)}
+                    onResume={(id) => void handleResumeRun(id)}
+                  />
+                ))}
+              </div>
             )}
+          </div>
+        ) : (
+          renderLogList(
+            actionLogs,
+            "No tool calls yet. Autonomous PC actions will stream here in real time."
+          )
+        )}
       </div>
     </div>
   );

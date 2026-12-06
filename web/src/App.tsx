@@ -19,6 +19,7 @@ import { VaultPanel } from "./components/VaultPanel";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { VoiceConsole } from "./components/VoiceConsole";
 import { TaskPanel } from "./components/TaskPanel";
+import { countActiveWorkers } from "./components/AgentSwarmView";
 import { useAgentSocket } from "./hooks/useAgentSocket";
 import type { ActiveTab, UiMode } from "./types";
 
@@ -93,6 +94,8 @@ export function App() {
     window.localStorage.setItem("rose_ui_mode", next);
   };
   const activeTaskCount = tasks.filter((t) => t.state === "running" || t.state === "queued").length;
+  const activeAgentCount = countActiveWorkers(multiAgent?.runs || []);
+  const combinedActiveBadge = activeTaskCount + activeAgentCount;
 
   const chromeControls = (
     <>
@@ -149,7 +152,13 @@ export function App() {
   const mainViews = (
     <>
       {tab === "tasks" && (
-        <TaskPanel mode={mode} tasks={tasks} multiAgent={multiAgent} onToast={pushToast} />
+        <TaskPanel
+          mode={mode}
+          tasks={tasks}
+          multiAgent={multiAgent}
+          pcAgents={pcAgents}
+          onToast={pushToast}
+        />
       )}
       {tab === "voice" && (
         <VoiceConsole
@@ -171,6 +180,9 @@ export function App() {
           logs={logs}
           commands={commands}
           telemetry={telemetry}
+          multiAgent={multiAgent}
+          pcAgents={pcAgents}
+          onOpenTasks={() => setTab("tasks")}
           onToast={pushToast}
         />
       )}
@@ -248,16 +260,20 @@ export function App() {
               onClick={() => setTab("voice")}
               title="Chat & Voice"
             >
-              <MessageSquare size={18} />
+              <MessageSquare size={17} />
+              <span className="rail-label">Chat</span>
             </button>
             <button
               type="button"
               className={`rail-btn ${tab === "tasks" ? "active" : ""}`}
               onClick={() => setTab("tasks")}
-              title="Tasks"
+              title="Spawned Agents & Tasks"
             >
-              <ListChecks size={18} />
-              {activeTaskCount > 0 && <span className="rail-dot" />}
+              <ListChecks size={17} />
+              <span className="rail-label">Agents</span>
+              {combinedActiveBadge > 0 && (
+                <span className="rail-badge">{combinedActiveBadge}</span>
+              )}
             </button>
             <button
               type="button"
@@ -265,7 +281,8 @@ export function App() {
               onClick={() => setTab("memory")}
               title="Memory & Cron"
             >
-              <Database size={18} />
+              <Database size={17} />
+              <span className="rail-label">Memory</span>
             </button>
             <button
               type="button"
@@ -273,7 +290,8 @@ export function App() {
               onClick={() => setTab("intelligence")}
               title="Intelligence & Goals"
             >
-              <Brain size={18} />
+              <Brain size={17} />
+              <span className="rail-label">Goals</span>
             </button>
             <button
               type="button"
@@ -281,7 +299,8 @@ export function App() {
               onClick={() => setTab("vault")}
               title="Password Vault"
             >
-              <KeyRound size={18} />
+              <KeyRound size={17} />
+              <span className="rail-label">Vault</span>
             </button>
           </div>
 
@@ -292,7 +311,8 @@ export function App() {
               onClick={() => handleModeChange("jarvis")}
               title="Switch to JARVIS HUD"
             >
-              <Cpu size={18} />
+              <Cpu size={17} />
+              <span className="rail-label">HUD</span>
             </button>
             <button
               type="button"
@@ -300,7 +320,8 @@ export function App() {
               onClick={() => setTab("settings")}
               title="Settings"
             >
-              <Settings size={18} />
+              <Settings size={17} />
+              <span className="rail-label">Settings</span>
             </button>
           </div>
         </aside>
@@ -311,6 +332,17 @@ export function App() {
               <span className="simple-brand">Elora</span>
               <span className={`simple-status-dot ${wsConnected ? "online" : "offline"}`} title={wsConnected ? "Connected" : "Reconnecting"} />
               <span className="simple-model-pill">{settings.model_id}</span>
+              <button
+                type="button"
+                className={`simple-agents-pill ${activeAgentCount > 0 ? "is-live" : ""}`}
+                onClick={() => setTab("tasks")}
+                title="View spawned agents & DAG tasks"
+              >
+                <span className={`swarm-pulse-dot ${activeAgentCount > 0 ? "live" : "done"}`} />
+                {activeAgentCount > 0
+                  ? `${activeAgentCount} agents running`
+                  : `${multiAgent?.runs?.length || 0} swarms`}
+              </button>
             </div>
             <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
               {chromeControls}

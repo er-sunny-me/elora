@@ -1,13 +1,15 @@
 import { useState } from "react";
-import { Cpu, ListChecks, Play, RotateCcw, ShieldCheck, Square, Trash2 } from "lucide-react";
+import { Cpu, GitBranch, Layers, ListChecks, Play, ShieldCheck, Square, Trash2 } from "lucide-react";
 import { api } from "../api";
 import { ExecutionPanel } from "./ExecutionPanel";
-import type { MultiAgentMode, MultiAgentOverview, TaskRun, UiMode } from "../types";
+import { AgentRunCard, MODE_LABELS, SpawnedWorkerStrip } from "./AgentSwarmView";
+import type { MultiAgentMode, MultiAgentOverview, PcAgentInfo, TaskRun, UiMode } from "../types";
 
 interface TaskPanelProps {
   mode: UiMode;
   tasks: TaskRun[];
   multiAgent?: MultiAgentOverview | null;
+  pcAgents?: PcAgentInfo[];
   onToast?: (level: "info" | "warn" | "error", msg: string) => void;
 }
 
@@ -20,7 +22,7 @@ const STATE_BADGE_STYLE: Record<TaskRun["state"], { border: string; color: strin
   interrupted: { border: "rgba(167, 139, 250, 0.45)", color: "#ddd6fe" },
 };
 
-export function TaskPanel({ mode, tasks, multiAgent, onToast }: TaskPanelProps) {
+export function TaskPanel({ mode, tasks, multiAgent, pcAgents, onToast }: TaskPanelProps) {
   const [prompt, setPrompt] = useState("");
   const [maObjective, setMaObjective] = useState("");
   const [maRunning, setMaRunning] = useState(false);
@@ -32,20 +34,23 @@ export function TaskPanel({ mode, tasks, multiAgent, onToast }: TaskPanelProps) 
   const hasFinished = tasks.some((t) => t.state !== "running" && t.state !== "queued");
   const maCfg = multiAgent?.config;
   const maRuns = multiAgent?.runs || [];
+  const activeModeKey = (maCfg?.executionMode || "auto") as MultiAgentMode;
+  const installedAgents = (pcAgents || []).filter((a) => a.installed);
 
-  async function handleRunMultiAgent() {
-    const clean = maObjective.trim();
+  async function handleRunMultiAgent(overrideText?: string, overrideMode?: MultiAgentMode) {
+    const clean = (overrideText ?? maObjective).trim();
     if (!clean || maRunning) return;
     setMaRunning(true);
     try {
+      const targetMode = overrideMode || activeModeKey;
       await api.runMultiAgent({
         objective: clean,
-        mode: maCfg?.executionMode || "auto",
+        mode: targetMode,
         background: true,
         enhance: true,
       });
-      setMaObjective("");
-      onToast?.("info", "Voice-linked Multi-Agent DAG run started.");
+      if (overrideText === undefined) setMaObjective("");
+      onToast?.("info", `Spawned ${MODE_LABELS[targetMode]?.label || targetMode} DAG run.`);
     } catch (e) {
       onToast?.("error", e instanceof Error ? e.message : String(e));
     } finally {
@@ -105,7 +110,7 @@ export function TaskPanel({ mode, tasks, multiAgent, onToast }: TaskPanelProps) 
           <select
             className="select-field"
             style={{ width: "auto", padding: "4px 8px", fontSize: 12 }}
-            value={maCfg?.executionMode || "auto"}
+            value={activeModeKey}
             aria-label="Voice Multi-Agent Mode"
             onChange={(e) =>
               void change(() =>
@@ -115,12 +120,63 @@ export function TaskPanel({ mode, tasks, multiAgent, onToast }: TaskPanelProps) 
           >
             <option value="auto">Mode: Auto</option>
             <option value="single">Mode: Single</option>
-            <option value="multi_agent">Mode: Multi-Agent DAG</option>
+            <option value="multi_agent">Mode: Multi-Agent Team</option>
             <option value="multi_task">Mode: Multi-Task Parallel</option>
             <option value="multi_model">Mode: Multi-Model Judge</option>
           </select>
         </div>
       </div>
+
+      <div className="mode-hint-bar">
+        <span>{MODE_LABELS[activeModeKey]?.hint}</span>
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+          <button
+            type="button"
+            className="chip chip-accent"
+            disabled={maRunning}
+            onClick={() =>
+              void handleRunMultiAgent(
+                "Research repository files and run verification tests",
+                "multi_agent"
+              )
+            }
+          >
+            <GitBranch size={12} /> Quick Test: Multi-Agent
+          </button>
+          <button
+            type="button"
+            className="chip chip-accent"
+            disabled={maRunning}
+            onClick={() =>
+              void handleRunMultiAgent(
+                "Search Hermes documentation and inspect workspace files",
+                "multi_task"
+              )
+            }
+          >
+            <Layers size={12} /> Quick Test: Multi-Task
+          </button>
+        </div>
+      </div>
+
+      {installedAgents.length > 0 && (
+        <div className="external-open-row">
+          <span className="external-open-label">Local PC Agents:</span>
+          {installedAgents.map((a) => (
+            <span
+              key={a.id}
+              className={`external-open-chip ${a.currentlyOpen ? "" : "is-idle"}`}
+              title={a.summary || a.label}
+            >
+              <span className={`swarm-pulse-dot ${a.currentlyOpen ? "live" : "done"}`} />
+              {a.label}
+              {a.currentlyOpen ? " (Open)" : ""}
+            </span>
+          ))}
+        </div>
+      )}
+
+      {maRuns.length > 0 && <SpawnedWorkerStrip runs={maRuns} />}
 
       <form
         className="input-row"
@@ -134,78 +190,23 @@ export function TaskPanel({ mode, tasks, multiAgent, onToast }: TaskPanelProps) 
           className="field"
           value={maObjective}
           onChange={(e) => setMaObjective(e.target.value)}
-          placeholder="Prompt goal (auto-enhanced into Research -> Coding -> Testing -> Judge DAG; Gemini Live also uses this)..."
+          placeholder="Prompt goal (spawns Research -> Coding -> Testing -> Judge workers live)..."
         />
         <button type="submit" className="btn btn-primary" disabled={maRunning || !maObjective.trim()}>
           <Play size={14} />
-          {maRunning ? "Starting..." : "Run DAG"}
+          {maRunning ? "Spawning..." : "Spawn & Run"}
         </button>
       </form>
 
       {maRuns.length > 0 && (
-        <div className="list-stack" style={{ maxHeight: 300 }}>
+        <div className="list-stack" style={{ maxHeight: 460 }}>
           {maRuns.map((run) => (
-            <article className="list-card" key={run.runId} style={{ flexDirection: "column", gap: 8 }}>
-              <div style={{ display: "flex", width: "100%", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                  <span className="pill-badge">{run.status}</span>
-                  <span className="pill-badge">{run.mode}</span>
-                  <strong style={{ fontSize: 13, color: "#f1f5f9" }}>{run.objective.slice(0, 120)}</strong>
-                </div>
-                <div style={{ display: "flex", gap: 6 }}>
-                  {run.status === "RUNNING" && (
-                    <button
-                      type="button"
-                      className="btn btn-danger"
-                      style={{ padding: "4px 9px", fontSize: 11 }}
-                      onClick={() => void change(() => api.cancelMultiAgentRun(run.runId))}
-                    >
-                      <Square size={11} /> Cancel
-                    </button>
-                  )}
-                  {(run.status === "FAILED" || run.status === "PARTIAL" || run.status === "CANCELLED") && (
-                    <button
-                      type="button"
-                      className="btn btn-ghost"
-                      style={{ padding: "4px 9px", fontSize: 11 }}
-                      onClick={() => void change(() => api.resumeMultiAgentRun(run.runId))}
-                    >
-                      <RotateCcw size={11} /> Resume
-                    </button>
-                  )}
-                </div>
-              </div>
-              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", width: "100%" }}>
-                {run.tasks.map((nt) => (
-                  <div
-                    key={nt.taskId}
-                    style={{
-                      padding: "6px 9px",
-                      borderRadius: 8,
-                      background: "rgba(15, 23, 42, 0.75)",
-                      border: "1px solid rgba(148, 163, 184, 0.16)",
-                      fontSize: 11,
-                      fontFamily: "var(--font-mono)",
-                      maxWidth: "100%",
-                    }}
-                  >
-                    <div>
-                      <strong>{nt.assignedAgent}</strong> ({nt.assignedModel}) · {nt.status}
-                      {nt.resourceUsage?.latencyMs ? ` · ${nt.resourceUsage.latencyMs}ms` : ""}
-                    </div>
-                    {nt.output?.summary && (
-                      <div style={{ color: "#cbd5e1", marginTop: 2 }}>{nt.output.summary}</div>
-                    )}
-                    {nt.error && <div style={{ color: "#fca5a5", marginTop: 2 }}>{nt.error}</div>}
-                  </div>
-                ))}
-              </div>
-              {run.result?.voiceSummary && (
-                <div style={{ fontSize: 12, color: "#94a3b8", lineHeight: 1.4 }}>
-                  {run.result.voiceSummary}
-                </div>
-              )}
-            </article>
+            <AgentRunCard
+              key={run.runId}
+              run={run}
+              onCancel={(id) => void change(() => api.cancelMultiAgentRun(id))}
+              onResume={(id) => void change(() => api.resumeMultiAgentRun(id))}
+            />
           ))}
         </div>
       )}
