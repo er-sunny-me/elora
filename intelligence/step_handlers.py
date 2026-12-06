@@ -414,6 +414,16 @@ _LY_NON_ADVERBS = frozenset({
     "deadly", "godly", "manly", "elderly", "friendly",
     # given names
     "billy", "willy", "shelly", "kelly", "lilly", "emily",
+    # Run 46: more given names ending directly in "-ly" ("Kimberly",
+    # "Beverly", "Lily" ...). Only the direct "-ly" spelling breaks:
+    # names ending in "-ley" ("Kimberley", "Ashley", "Wesley",
+    # "Stanley") never reach the fallback — "ley" does not end in
+    # "ly" — so they were never broken and need no entry. Each name
+    # here is verified disjoint from the verb/noun/adverb lists
+    # (probe, /tmp/probe_run46_inplace.py), so adding one can never
+    # steal a word the verb/noun checks would have read.
+    "kimberly", "beverly", "lily", "carly", "dolly", "nelly",
+    "tilly", "milly", "wally", "gilly", "jilly", "everly",
 })
 
 # Words that show a fact is comparing the two sides rather than listing
@@ -471,6 +481,16 @@ _COMPARATIVE_MARKERS = (
     r"\brather\b",
     r"\bunlike\b",
     r"\bcontrast\b",
+    # Run 46: the substitution phrases are comparative vocabulary
+    # too ("in place of" / "in lieu of" — the same family as
+    # "instead" / "rather"): without them an ordinal fact whose only
+    # marker is the phrase itself ("The first in place of the second
+    # runs.") never consults its ordinals. A marker anywhere in the
+    # fact counts, and the kind gate still protects sequence facts —
+    # "The first step runs in place of the download." stays shared
+    # because "step" is no pointer follower (pinned by test).
+    r"\bin\s+place\s+of\b",
+    r"\bin\s+lieu\s+of\b",
     r"\bdifference\b",
     r"\bdiffers?\b",
     r"\badvantage\b",
@@ -617,6 +637,22 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
     wins." is side A, "The latter, unlike the former, is faster."
     is side B.
 
+    Run 46: the same shape in the "in X of" substitution family —
+    "in place of" and "in lieu of". The kind check now looks back
+    three words for them as well, and the first pointer reads through
+    the phrase to its verb ("The former in place of the latter
+    wins." is side A, "The latter in lieu of the former wins." is
+    side B). The three-word lookback only fires on the phrase right
+    before the pointer, so a fronted phrase ("In place of the former,
+    the latter wins.") still leaves the latter its subject. Both
+    phrases are comparative markers too (see
+    ``_COMPARATIVE_MARKERS``), so an ordinal fact whose only marker
+    is the phrase itself ("The first in place of the second runs.")
+    consults its ordinals, and the clause scrub
+    (``_POINTER_CLAUSE_PRECEDER``) strips the phrase from object-only
+    facts before the semantic pass scores them — level 2 and the
+    semantic pass agree, as ever.
+
     A parenthetical contrast is skipped: in "The latter, unlike the
     former, is faster." the word after "the latter" is "unlike", but the
     pointer's real follower is the verb after the parenthetical closes
@@ -635,6 +671,16 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
     # where the pointer IS the subject — so it is checked as a pair.
     if len(words_before) >= 2 and words_before[-2:] == ["instead", "of"]:
         return "preceded"
+    # "in place of" / "in lieu of" are three-word contrast phrases
+    # (Run 46) — same shape, same guard: only when the phrase sits
+    # immediately before the pointer. A fronted phrase ("In place of
+    # the former, the latter wins.") leaves other words between the
+    # phrase and the pointer, so it never fires there.
+    if len(words_before) >= 3 and words_before[-3:] in (
+        ["in", "place", "of"],
+        ["in", "lieu", "of"],
+    ):
+        return "preceded"
     words_after = re.findall(r"[a-z0-9]+", text[match.end():])
     words_after = _skip_pointer_adverbs(words_after)
     if (
@@ -644,6 +690,18 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
         and words_after[2] in _POINTER_WORDS
     ):
         words_after = _skip_pointer_adverbs(words_after[3:])
+    # The "in X of" phrases are parenthetical contrasts too (Run 46):
+    # in "The former in place of the latter wins." the first pointer's
+    # real follower is the verb after the phrase closes ("wins"), so
+    # the phrase is skipped the same way — with adverbs re-skipped
+    # after it, so "... clearly wins." reads through as well.
+    if (
+        len(words_after) >= 5
+        and words_after[0:3] in (["in", "place", "of"], ["in", "lieu", "of"])
+        and words_after[3] == "the"
+        and words_after[4] in _POINTER_WORDS
+    ):
+        words_after = _skip_pointer_adverbs(words_after[5:])
     if words_after:
         stems = _word_stems(words_after[0])
         if stems & _POINTER_VERBS:
@@ -934,10 +992,11 @@ def _scrub_frame_words(text: str) -> str:
 # in ``_pointer_use_kind`` catches the multi-word forms "compared
 # with"/"in contrast to"/"as opposed to" via their head word), written
 # out here because the clause also has to be *removed*, not just
-# recognised.
+# recognised. Run 46: "in place of" / "in lieu of" join them — the
+# three-word phrases are written out in full for the same reason.
 _POINTER_CLAUSE_PRECEDER = (
     r"(?:unlike|than|versus|vs\.?|against|beside|compared\s+(?:with|to)"
-    r"|in\s+contrast\s+to|as\s+opposed\s+to)"
+    r"|in\s+contrast\s+to|as\s+opposed\s+to|in\s+place\s+of|in\s+lieu\s+of)"
 )
 _POINTER_CLAUSE_TRAILING = re.compile(
     r",?\s*" + _POINTER_CLAUSE_PRECEDER + r"\s+the\s+(?:former|latter|first|second)\b[^.,;]*[.,;]?\s*$",
