@@ -343,9 +343,13 @@ _POINTER_PREPOSITIONS = frozenset({"with", "from", "against", "to"})
 # to the latter belongs the prize." A verb phrase cannot end in one
 # of these, so [leader, "to", pointer] can never be the object of
 # the clause before it — the "to" heads a new clause whose fronted
-# dative is the pointer. Only "to" is guarded: "with" keeps the
-# Run 52 repair ("It is cheap, with the latter close behind."
-# stays shared — a parenthetical "with" phrase is not a dative).
+# dative is the pointer. Run 54: the same leaders guard a fronted
+# "with" phrase too ("And with the latter comes the prize.") — but
+# only together with the follower check in
+# ``_is_fronted_accompaniment``: a leader alone would rescue a
+# genuine object, and a parenthetical "with" phrase ("It is cheap,
+# with the latter close behind.") still stays shared, the Run 52
+# repair — it has no leader before "with" at all.
 _FRONTED_DATIVE_LEADERS = frozenset({
     "and", "but", "so", "then", "also", "yet", "however", "still",
     "now", "well", "even", "just", "only",
@@ -539,6 +543,18 @@ _COMPARATIVE_MARKERS = (
     # belongs to the setup.") stays shared because "step" is no
     # pointer follower (pinned by test).
     r"\bbelong\w*\b",
+    # Run 54: the fronted "with" inversion — the marker is the
+    # construction, NOT the bare verb: a plain "come" marker would
+    # newly attribute "The first comes home." (probe-measured: kind
+    # "verb", context False today — the context gate is the only
+    # thing keeping it shared), so the pattern names the fronted
+    # shape itself ("with the first/second" + come/came/arrive/
+    # go/went). An ordinal fact in that shape ("And with the second
+    # comes the prize.") consults its ordinals; the kind gate still
+    # does the attributing — a sequence fact ("The first step comes
+    # with the setup.") stays shared because "step" is no pointer
+    # follower (pinned by test).
+    r"\bwith\s+the\s+(?:first|second)\s+(?:come|came|arrive|go|went)\w*\b",
     # Run 46: the substitution phrases are comparative vocabulary
     # too ("in place of" / "in lieu of" — the same family as
     # "instead" / "rather"): without them an ordinal fact whose only
@@ -657,6 +673,32 @@ def _skip_pointer_adverbs(words: "list[str]") -> "list[str]":
     ):
         n += 1
     return words[n:]
+
+
+def _is_fronted_accompaniment(words_after: "list[str]") -> bool:
+    """True when the words after a pointer (adverbs already skipped,
+    a parenthetical contrast already skipped — Run 54) read as a
+    fronted accompaniment: a listed verb followed, after up to two
+    more adverbs, by an article and its object ("comes the prize",
+    "arrives the package", "comes a prize"). That shape is a whole
+    clause about the pointer ("With the latter comes the prize." —
+    the prize comes with the latter), so the pointer is its subject.
+    Anything else fails closed: a verb with no article object
+    ("close behind" — the Run 52 parenthetical, "wins." at the end
+    of a fact), a bare noun object ("comes victory" — no article),
+    or an unknown verb ("outshines the prize" — the Run 41 shape
+    rule needs "the other" as the object, so the fall-through would
+    not read it as a verb either). Only consulted by the backward
+    preposition rule, where the "with" phrase starts a new clause
+    (a leader word before "with") — never for a mid-clause object
+    ("contrasts with the latter wins the prize." keeps the latter
+    as the object, Run 52)."""
+    if not words_after:
+        return False
+    if not (_word_stems(words_after[0]) & _POINTER_VERBS):
+        return False
+    rest = _skip_pointer_adverbs(words_after[1:])
+    return len(rest) >= 2 and rest[0] in ("the", "a", "an")
 
 
 def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
@@ -937,6 +979,40 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
     misreading the latter as an object) — the honest reading for
     two claims about two sides, pinned by test.
 
+    Run 54: the fronted "with" phrase (Run 53 limitation (9)) —
+    "And with the latter comes the prize." went shared: the Run 52
+    backward rule read the latter as the object of "with", so no
+    subject was recovered. The Run 53 leader guard was scoped to
+    "to" on purpose, so "with" needs its own half: a leader word
+    before "with" says the phrase starts a new clause, and the
+    follower after the pointer says whether it is a fronted
+    accompaniment ("comes the prize" — a whole clause about the
+    pointer) or a parenthetical ("close behind" — the Run 52
+    repair). Both halves are needed: the leader alone would rescue
+    a genuine object ("The former contrasts with the latter wins
+    the prize." — "contrasts" is no leader, so it stays side A),
+    and the follower alone would rescue a parenthetical ("It is
+    cheap, and with the latter close behind." — "close" is a listed
+    verb, but "behind" is no article, so it stays shared). The
+    follower is read after the adverb and parenthetical skips, so
+    "And with the latter clearly comes the prize." and "And with
+    the latter, unlike the former, comes the prize." read through
+    too — the two skips move above the backward rule for that
+    (behaviour-neutral: the rule only ever returns early, discarding
+    them). "come" / "arrive" / "go" (and "came" / "went") join
+    ``_COMPARATIVE_MARKERS`` as the fronted construction itself
+    ("with the second comes the prize.") — NOT as bare verbs, so
+    "The first comes home." stays shared. The same run rescues a
+    fronted dative behind a prepositional lead-in: "In the end, to
+    the latter belongs the prize." — a comma or semicolon right
+    before "to" ends the previous clause, so the "to" heads a new
+    one; the guard is scoped to "to" and to the punctuation
+    immediately before it ("The former, in the end, gave the prize
+    to the latter." still reads the latter as the object, because
+    the comma is not before "to"). A two-clause fact reads both its
+    subjects, the Run 53 way ("The former wins, and with the latter
+    comes the prize." goes shared-"both").
+
     A parenthetical contrast is skipped: in "The latter, unlike the
     former, is faster." the word after "the latter" is "unlike", but the
     pointer's real follower is the verb after the parenthetical closes
@@ -1000,6 +1076,22 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
         ["in", "comparison", "with"],
     ):
         return "preceded"
+    # The follower is read before the backward rule now (Run 54):
+    # the fronted-"with" exception below needs it, and the
+    # parenthetical skip needs to run before the exception reads the
+    # verb ("And with the latter, unlike the former, comes the
+    # prize."). Behaviour-neutral: the rule only ever returns early,
+    # discarding ``words_after`` — the preceder checks above still
+    # run first, and every check below sees the same list as before.
+    words_after = re.findall(r"[a-z0-9]+", text[match.end():])
+    words_after = _skip_pointer_adverbs(words_after)
+    if (
+        len(words_after) >= 4
+        and words_after[0] in _POINTER_PRECEDERS
+        and words_after[1] == "the"
+        and words_after[2] in _POINTER_WORDS
+    ):
+        words_after = _skip_pointer_adverbs(words_after[3:])
     # Run 52: a pointer immediately after [word, preposition] is
     # the object of the clause before it — "contrasts with the
     # latter", "differs from the latter", "competes against the
@@ -1023,6 +1115,27 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
     # and the preceder / three-word checks above already catch
     # "compared to", "in contrast to" and "in comparison to"
     # before this runs, so no genuine object is ever lost here.
+    # Run 54: two more exceptions. (1) A fronted "with" phrase
+    # with a leading word — "And with the latter comes the prize."
+    # was the Run 53 miss: the rule read the latter as the object
+    # of "with". A leader before "with" says the phrase starts a
+    # new clause, and ``_is_fronted_accompaniment`` says whether
+    # the follower is a whole clause about the pointer ("comes the
+    # prize") or a parenthetical ("close behind"). Both halves are
+    # needed: without the leader, "The former contrasts with the
+    # latter wins the prize." would be rescued wrongly (its latter
+    # is a genuine object, and "wins the prize" belongs to the
+    # former); without the follower check, "It is cheap, and with
+    # the latter close behind." would be rescued wrongly (its latter
+    # is the Run 52 parenthetical). (2) A fronted dative behind a
+    # prepositional lead-in — "In the end, to the latter belongs
+    # the prize." A comma or semicolon right before "to" ends the
+    # previous clause, so the "to" heads a new one; the check reads
+    # the raw text before the pointer match (punctuation is stripped
+    # from ``words_before``), and is scoped to "to" and to the
+    # punctuation immediately before it — "The former, in the end,
+    # gave the prize to the latter." still reads the latter as the
+    # object, because the comma there is not before "to".
     if (
         len(words_before) >= 2
         and words_before[-1] in _POINTER_PREPOSITIONS
@@ -1031,17 +1144,17 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
             words_before[-1] == "to"
             and words_before[-2] in _FRONTED_DATIVE_LEADERS
         )
+        and not (
+            words_before[-1] == "with"
+            and words_before[-2] in _FRONTED_DATIVE_LEADERS
+            and _is_fronted_accompaniment(words_after)
+        )
+        and not (
+            words_before[-1] == "to"
+            and re.search(r"[,;]\s*to\s*$", text[: match.start()])
+        )
     ):
         return "preceded"
-    words_after = re.findall(r"[a-z0-9]+", text[match.end():])
-    words_after = _skip_pointer_adverbs(words_after)
-    if (
-        len(words_after) >= 4
-        and words_after[0] in _POINTER_PRECEDERS
-        and words_after[1] == "the"
-        and words_after[2] in _POINTER_WORDS
-    ):
-        words_after = _skip_pointer_adverbs(words_after[3:])
     # The "in X of" phrases are parenthetical contrasts too (Run 46):
     # in "The former in place of the latter wins." the first pointer's
     # real follower is the verb after the phrase closes ("wins"), so
