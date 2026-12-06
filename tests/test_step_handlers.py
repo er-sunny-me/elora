@@ -85,6 +85,7 @@ from intelligence.step_handlers import (
     StepHandlerRegistry,
     _API_SEMANTIC_MARGIN,
     _API_SEMANTIC_MIN_SIM,
+    _FRONTED_ACCOMPANIMENT_DENYLIST_VERBS,
     _FRONTED_ACCOMPANIMENT_NON_NOUNS,
     _MIN_PROFILE_TOKENS,
     _POINTER_ADVERBS,
@@ -96,6 +97,7 @@ from intelligence.step_handlers import (
     _fact_side_detail,
     _has_subject,
     _is_fronted_accompaniment,
+    _is_fronted_accompaniment_verb,
     _is_unknown_pointer_adverb,
     _object_pointer_side,
     _pointer_use_kind,
@@ -6259,13 +6261,15 @@ class TestCompareHandlers(unittest.TestCase):
             kind("The former, and with the latter, in contrast to the former, wins the prize.", "latter"),
             "preceded",
         )
-        # A denylist word can never sit in the verb slot — the whole
-        # live set fails closed to "preceded", except "last", which
-        # the verb list itself names ("lasts longer").
+        # Run 65: a denylist word can never sit in the verb slot —
+        # the whole live set fails closed to "preceded", "last"
+        # included now — the denylist is checked before the verb
+        # list, and "last" was its only word the verb list also
+        # names ("lasts longer").
         for word in sorted(_FRONTED_ACCOMPANIMENT_NON_NOUNS):
             self.assertEqual(
                 kind(f"And with the latter {word} the prize.", "latter"),
-                "verb" if word == "last" else "preceded",
+                "preceded",
                 word,
             )
 
@@ -8842,6 +8846,116 @@ class TestCompareHandlers(unittest.TestCase):
                 "Claude Opus",
             ),
             "a",
+        )
+
+    def test_fact_side_fronted_with_denylist_verb_last(self):
+        # Run 65: Run 64 limitation (9) — the denylist sweep's one
+        # exception. "last" is the only denylist word the verb list
+        # also names, so "And with the latter last the prize."
+        # landed on B while the other 85 denylist words failed
+        # closed. The denylist is now checked before the verb list
+        # in the verb slot, stem-aware for the overlap only, so the
+        # whole sweep fails closed — base form and inflections
+        # ("lasts"/"lasted"/"lasting") alike — while a genuine
+        # transitive verb from a denylist stem ("cleans the prize")
+        # still reads, and a genuine "last" ("lasts longer") still
+        # reads through the ordinary pointer-verb path, which never
+        # consults the verb slot.
+        def kind(fact, word):
+            m = re.search(r"\bthe\s+" + word + r"\b", fact.lower())
+            self.assertIsNotNone(m, fact)
+            return _pointer_use_kind(fact.lower(), m)
+
+        # The overlap is exactly {"last"} — computed, not hardcoded.
+        self.assertEqual(_FRONTED_ACCOMPANIMENT_DENYLIST_VERBS, {"last"})
+        # The verb slot itself: the whole "last" family fails
+        # closed, a genuine verb and a denylist stem's transitive
+        # inflection still read.
+        for form in ("last", "lasts", "lasted", "lasting"):
+            self.assertFalse(_is_fronted_accompaniment_verb(form), form)
+        self.assertTrue(_is_fronted_accompaniment_verb("comes"))
+        self.assertTrue(_is_fronted_accompaniment_verb("cleans"))
+        self.assertTrue(_is_fronted_accompaniment_verb("cleaned"))
+        self.assertFalse(_is_fronted_accompaniment(["last", "the", "prize"]))
+        self.assertFalse(_is_fronted_accompaniment(["lasts", "the", "prize"]))
+        self.assertFalse(_is_fronted_accompaniment(["last", "victory"]))
+        self.assertTrue(_is_fronted_accompaniment(["cleans", "the", "prize"]))
+        # Kind + fact, both directions, base form and inflections.
+        for form in ("last", "lasts", "lasted", "lasting"):
+            self.assertEqual(
+                kind(f"And with the latter {form} the prize.", "latter"),
+                "preceded",
+                form,
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"And with the latter {form} the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "shared",
+                form,
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"And with the former {form} the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "shared",
+                form,
+            )
+        self.assertEqual(
+            kind("And with the latter last a prize.", "latter"), "preceded"
+        )
+        self.assertEqual(
+            kind("And with the latter last victory.", "latter"), "preceded"
+        )
+        # The "cleans" guard, end to end: a denylist stem's
+        # transitive verb still attributes its side.
+        self.assertEqual(
+            kind("And with the latter cleans the prize.", "latter"), "verb"
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the latter cleans the prize.", "Gemini 4", "Claude Opus"
+            ),
+            "b",
+        )
+        # Genuine "last" is untouched — it never goes through the
+        # verb slot, so "lasts longer" still attributes its side.
+        self.assertEqual(kind("The latter lasts longer.", "latter"), "verb")
+        self.assertEqual(kind("The latter lasted longer.", "latter"), "verb")
+        self.assertEqual(kind("The latter lasts the longest.", "latter"), "verb")
+        self.assertEqual(
+            _fact_side("The latter lasts longer.", "Gemini 4", "Claude Opus"), "b"
+        )
+        # "last week" in the fronted form: it landed on B before
+        # this run only by accident (the gate read "last" as the
+        # verb and "week" as its bare object, never reading
+        # "wins") — the accident is fixed, not a regression, the
+        # Run 64 way. The plain form still reads through the
+        # ordinary path, which this change never touches.
+        self.assertEqual(
+            kind("And with the latter last week wins the prize.", "latter"),
+            "preceded",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the latter last week wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            kind("The latter last week wins the prize.", "latter"), "verb"
+        )
+        self.assertEqual(
+            _fact_side(
+                "The latter last week wins the prize.", "Gemini 4", "Claude Opus"
+            ),
+            "b",
         )
 
     def test_compare_items_fronted_with_multi_word_parenthetical_pointer_facts(self):

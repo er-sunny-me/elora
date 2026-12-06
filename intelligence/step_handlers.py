@@ -1102,6 +1102,18 @@ def _skip_pointer_adverbs(words: "list[str]") -> "list[str]":
     return words[n:]
 
 
+# Denylist words that are also listed verbs, by stem (Run 65):
+# today exactly {"last"} — the only word in both sets. Used by
+# ``_is_fronted_accompaniment_verb`` so an inflected form of an
+# overlapping word ("lasts", "lasted") fails closed the way its
+# base form does.
+_FRONTED_ACCOMPANIMENT_DENYLIST_VERBS = frozenset(
+    w
+    for w in _FRONTED_ACCOMPANIMENT_NON_NOUNS
+    if _word_stems(w) & _POINTER_VERBS
+)
+
+
 def _is_fronted_accompaniment_verb(word: str) -> bool:
     """True when ``word`` can sit in the verb slot of a fronted
     accompaniment ("comes the prize", "outshines the prize" — Run 55):
@@ -1117,6 +1129,32 @@ def _is_fronted_accompaniment_verb(word: str) -> bool:
     excluded outright, so a dislocated subject ("And with the latter,
     the former wins the prize.") can never read as a verb."""
     stems = _word_stems(word)
+    # Run 65: the denylist is checked BEFORE the verb list — the set
+    # is curated as words that are not verbs in this slot, and one
+    # of them is also a listed verb: "last" ("lasts longer"). The
+    # denylist ∩ verb-stems is exactly {"last"} (verified
+    # programmatically), so this reorder changes exactly one
+    # verdict — "And with the latter last the prize." now fails
+    # closed ("preceded") instead of landing on B, the way the
+    # other 85 denylist words already did. "last" as a verb is
+    # intransitive here ("lasts longer", "lasted the winter") and
+    # never takes an article object, so the verb reading of
+    # "last the prize" was never a real clause. The ordinary
+    # pointer-verb path is untouched — "The latter lasts longer."
+    # still reads "verb" there, because that check never consults
+    # this function. The denylist check is stem-aware for the
+    # overlap only: "lasts"/"lasted"/"lasting" stem to "last", so
+    # the exact-word check would miss them while the verb check
+    # reads them — the overlap set below is computed, not
+    # hardcoded, so a later curation adding another word to both
+    # sets gets the same treatment. Other denylist words ("clean",
+    # "loose") are not listed verbs, so their inflections ("cleans
+    # the prize") still read as verbs through the shape.
+    if (
+        word in _FRONTED_ACCOMPANIMENT_NON_NOUNS
+        or stems & _FRONTED_ACCOMPANIMENT_DENYLIST_VERBS
+    ):
+        return False
     if stems & _POINTER_VERBS:
         return True
     if stems & _POINTER_NOUNS:
@@ -1131,19 +1169,12 @@ def _is_fronted_accompaniment_verb(word: str) -> bool:
         return False
     if word in _POINTER_PREPOSITIONS:
         return False
-    # Run 64: a word on the bare-object denylist cannot be the verb
-    # slot either — the set is curated as words that are not verbs
-    # (time/place adverbials, prepositions, pronouns, manner
-    # adjectives that complete a verb). Without this "of" reads as
-    # the verb and "the former" as its object, so a bare "instead
-    # of the former" parenthetical misreads as a whole clause about
-    # the pointer ("And with the latter, instead of the former." /
-    # "..., close behind." both landed on B — the Run 52 repair
-    # broken by one word). The marginal verb readings in the set
-    # ("clean", "last", "loose") are not comparison verbs, and the
-    # shapes they would need are not comparison facts.
-    if word in _FRONTED_ACCOMPANIMENT_NON_NOUNS:
-        return False
+    # The marginal verb readings in the set ("clean", "last", "loose")
+    # are not comparison verbs, and the shapes they would need are
+    # not comparison facts — the denylist check above already
+    # returned False for them (Run 64, which added the check so a
+    # bare "instead of the former" parenthetical could not misread
+    # "of" as the verb and "the former" as its object).
     if word in ("the", "a", "an"):
         return False
     if word in _LY_NON_ADVERBS:
