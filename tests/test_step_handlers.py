@@ -87,6 +87,9 @@ from intelligence.step_handlers import (
     _API_SEMANTIC_MIN_SIM,
     _FRONTED_ACCOMPANIMENT_DENYLIST_VERBS,
     _FRONTED_ACCOMPANIMENT_NON_NOUNS,
+    _FRONTED_TIME_ADVERBIALS,
+    _FRONTED_TIME_HEADS,
+    _FRONTED_TIME_NOUNS,
     _MIN_PROFILE_TOKENS,
     _POINTER_ADVERBS,
     _POINTER_CONTRAST_PHRASES_2,
@@ -109,6 +112,7 @@ from intelligence.step_handlers import (
     _side_profile,
     _skip_parenthetical_contrast,
     _skip_pointer_adverbs,
+    _skip_time_adverbial,
     _topic_of,
     _word_stems,
 )
@@ -6272,6 +6276,133 @@ class TestCompareHandlers(unittest.TestCase):
                 "preceded",
                 word,
             )
+        # Run 66: a time adverbial between the pointer and its verb
+        # is skipped — the sets are pinned exactly, the helper is
+        # pinned by identity and by shape, and the kind reads the
+        # verb after the phrase, fronted and plain alike.
+        self.assertEqual(_FRONTED_TIME_HEADS, {"last", "next", "this"})
+        self.assertEqual(
+            _FRONTED_TIME_ADVERBIALS,
+            {
+                "yesterday", "today", "tomorrow", "tonight", "soon",
+                "late", "now", "then",
+            },
+        )
+        self.assertEqual(
+            _FRONTED_TIME_NOUNS,
+            {
+                "week", "month", "year", "morning", "evening",
+                "afternoon", "night", "weekend", "time", "day",
+                "monday", "tuesday", "wednesday", "thursday",
+                "friday", "saturday", "sunday",
+                "spring", "summer", "autumn", "fall", "winter",
+            },
+        )
+        # The helper itself: identity when nothing matches, one
+        # phrase when it does, and a bare phrase never skipped.
+        _no_time = ["wins", "the", "prize"]
+        self.assertIs(_skip_time_adverbial(_no_time), _no_time)
+        self.assertEqual(
+            _skip_time_adverbial(["last", "week", "wins", "the", "prize"]),
+            ["wins", "the", "prize"],
+        )
+        self.assertEqual(
+            _skip_time_adverbial(["yesterday", "wins", "the", "prize"]),
+            ["wins", "the", "prize"],
+        )
+        self.assertEqual(
+            _skip_time_adverbial(
+                ["last", "monday", "morning", "wins", "the", "prize"]
+            ),
+            ["wins", "the", "prize"],
+        )
+        self.assertEqual(
+            _skip_time_adverbial(["last", "chance", "wins", "the", "prize"]),
+            ["last", "chance", "wins", "the", "prize"],
+        )
+        self.assertEqual(_skip_time_adverbial(["yesterday"]), ["yesterday"])
+        self.assertEqual(_skip_time_adverbial(["last", "week"]), ["last", "week"])
+        # A stacked phrase with only the second time noun after it
+        # still skips the first phrase — "morning" is the word after
+        # it, and the verb check fails on it, so the bare form stays
+        # shared all the same.
+        self.assertEqual(
+            _skip_time_adverbial(["last", "monday", "morning"]),
+            ["morning"],
+        )
+        self.assertEqual(_skip_time_adverbial([]), [])
+        # Fronted kind, both directions, two-word and single-word.
+        for phrase in ("last week", "next month", "this morning", "last Monday"):
+            self.assertEqual(
+                kind(f"And with the latter {phrase} wins the prize.", "latter"),
+                "verb",
+                phrase,
+            )
+            self.assertEqual(
+                kind(f"And with the former {phrase} wins the prize.", "former"),
+                "verb",
+                phrase,
+            )
+        for word in ("yesterday", "today", "now", "then"):
+            self.assertEqual(
+                kind(f"And with the latter {word} wins the prize.", "latter"),
+                "verb",
+                word,
+            )
+            self.assertEqual(
+                kind(f"And with the former {word} wins the prize.", "former"),
+                "verb",
+                word,
+            )
+        # Plain kind, both directions — only "last week" ever read
+        # before, and only by accident.
+        for phrase in ("next week", "this morning", "yesterday", "now"):
+            self.assertEqual(
+                kind(f"The latter {phrase} wins the prize.", "latter"),
+                "verb",
+                phrase,
+            )
+            self.assertEqual(
+                kind(f"The former {phrase} wins the prize.", "former"),
+                "verb",
+                phrase,
+            )
+        # A noun after the phrase reads the way its no-time twin
+        # does ("model" is a listed noun, "step" is none of the
+        # things the gate knows); a listed verb after it reads too.
+        self.assertEqual(kind("The former yesterday model wins.", "former"), "noun")
+        self.assertEqual(kind("The former yesterday step wins.", "former"), "")
+        self.assertEqual(kind("The former next week report was wrong.", "former"), "verb")
+        self.assertEqual(kind("The latter this morning meeting was cancelled.", "latter"), "")
+        # A time phrase before a contrast phrase reads through the
+        # parenthetical re-try, the no-time twin's reading.
+        self.assertEqual(
+            kind("The former yesterday in contrast to the latter wins.", "former"),
+            "verb",
+        )
+        self.assertEqual(
+            kind("The former yesterday compared with the latter wins.", "former"),
+            "verb",
+        )
+        # The direct object is never resurrected by the skip.
+        self.assertEqual(
+            kind("The former beats the latter last week wins the prize.", "latter"),
+            "preceded",
+        )
+        # The Run 55 trade-off, one clause further out: a noun in
+        # the verb slot followed by an article object reads as a
+        # verb ("CEO", "step"), while a "-ly" noun ("family") still
+        # fails closed.
+        self.assertEqual(
+            kind("And with the latter yesterday CEO the prize.", "latter"), "verb"
+        )
+        self.assertEqual(
+            kind("And with the latter yesterday step the prize.", "latter"), "verb"
+        )
+        self.assertEqual(
+            kind("And with the latter yesterday family the prize.", "latter"),
+            "preceded",
+        )
 
     def test_word_stems_units(self):
         self.assertIn("write", _word_stems("writes"))
@@ -8936,9 +9067,13 @@ class TestCompareHandlers(unittest.TestCase):
         # "wins") — the accident is fixed, not a regression, the
         # Run 64 way. The plain form still reads through the
         # ordinary path, which this change never touches.
+        # Run 66 flips this pin deliberately: the time-adverbial
+        # skip now reads "last week" as what it is, and "wins" as
+        # the verb — the fact lands on B through the honest path,
+        # not the accident.
         self.assertEqual(
             kind("And with the latter last week wins the prize.", "latter"),
-            "preceded",
+            "verb",
         )
         self.assertEqual(
             _fact_side(
@@ -8946,7 +9081,7 @@ class TestCompareHandlers(unittest.TestCase):
                 "Gemini 4",
                 "Claude Opus",
             ),
-            "shared",
+            "b",
         )
         self.assertEqual(
             kind("The latter last week wins the prize.", "latter"), "verb"
@@ -8957,6 +9092,652 @@ class TestCompareHandlers(unittest.TestCase):
             ),
             "b",
         )
+
+    def test_fact_side_fronted_with_time_adverbial(self):
+        # Run 66: Run 65 limitation (9) — a time adverbial between
+        # the pointer and its verb stayed shared in the fronted
+        # "with" form ("And with the latter last week wins the
+        # prize."), and in the plain form for every phrase but "last
+        # week" (which only ever worked by accident). One helper
+        # now skips the phrase before the verb slot is read, in the
+        # fronted accompaniment and in the plain follower read, and
+        # the marker carries the same slot — so the whole family
+        # lands on its side, pronouns and ordinals. Probe-measured
+        # shared before the change (/tmp/probe_run66_time_adverbial.py,
+        # /tmp/probe_run66b_edges.py).
+        def kind(fact, word):
+            m = re.search(r"\bthe\s+" + word + r"\b", fact.lower())
+            self.assertIsNotNone(m, fact)
+            return _pointer_use_kind(fact.lower(), m)
+
+        _two_word = (
+            "last week", "next week", "this week", "last month",
+            "next month", "last year", "this morning", "next evening",
+            "last night", "this afternoon", "last Monday",
+            "next Friday", "last time", "next time", "this time",
+            "last weekend", "next weekend", "this weekend",
+            "next day", "last day", "this day", "last fall",
+            "next spring", "last summer", "next winter", "this spring",
+        )
+        for phrase in _two_word:
+            # Pronouns, both directions, fact + kind.
+            self.assertEqual(
+                _fact_side(
+                    f"And with the latter {phrase} wins the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "b",
+                phrase,
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"And with the former {phrase} wins the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "a",
+                phrase,
+            )
+            self.assertEqual(
+                kind(f"And with the latter {phrase} wins the prize.", "latter"),
+                "verb",
+                phrase,
+            )
+        _single_word = (
+            "yesterday", "today", "tomorrow", "tonight", "soon",
+            "late", "now", "then",
+        )
+        for word in _single_word:
+            self.assertEqual(
+                _fact_side(
+                    f"And with the latter {word} wins the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "b",
+                word,
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"And with the former {word} wins the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "a",
+                word,
+            )
+            self.assertEqual(
+                kind(f"And with the latter {word} wins the prize.", "latter"),
+                "verb",
+                word,
+            )
+        # Ordinals: "wins" and "runs" both land (the marker carries
+        # the time slot, so "runs" consults its ordinals the way
+        # pronouns already did), "comes" too.
+        for phrase in ("last week", "yesterday", "today"):
+            for verb in ("wins", "runs", "comes"):
+                self.assertEqual(
+                    _fact_side(
+                        f"And with the second {phrase} {verb} the prize.",
+                        "Gemini 4",
+                        "Claude Opus",
+                    ),
+                    "b",
+                    f"{phrase} {verb}",
+                )
+                self.assertEqual(
+                    _fact_side(
+                        f"And with the first {phrase} {verb} the prize.",
+                        "Gemini 4",
+                        "Claude Opus",
+                    ),
+                    "a",
+                    f"{phrase} {verb}",
+                )
+        # Adverb mixes, bare-noun object, listed + unknown verbs.
+        self.assertEqual(
+            _fact_side(
+                "And with the latter last week clearly wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the latter clearly last week wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the latter last week wins victory.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the latter last week comes the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the latter last week outshines the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        # Parenthetical on either side of the time phrase, a pause
+        # comma after it, and the lead-in forms.
+        self.assertEqual(
+            _fact_side(
+                "And with the latter, unlike the former, last week wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the latter last week, unlike the former, wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the latter last week, wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "In the end, with the latter last week wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "Note: with the latter last week wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        # Stacked phrases ("last Monday morning"), and the garbled
+        # stack (a time noun after a time phrase is still consumed
+        # — the safe direction for input that is not real English).
+        self.assertEqual(
+            _fact_side(
+                "And with the latter last Monday morning wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the latter next Friday evening wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the latter last week morning wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the latter last Monday morning.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        # Helper units: the time phrase is skipped, a parenthetical
+        # after it is re-tried once, adverbs after it are re-skipped;
+        # a parenthetical at the head is the caller's job, not the
+        # helper's.
+        self.assertTrue(
+            _is_fronted_accompaniment(["last", "week", "wins", "the", "prize"])
+        )
+        self.assertTrue(
+            _is_fronted_accompaniment(["yesterday", "wins", "the", "prize"])
+        )
+        self.assertTrue(
+            _is_fronted_accompaniment(
+                ["last", "week", "clearly", "wins", "the", "prize"]
+            )
+        )
+        self.assertTrue(
+            _is_fronted_accompaniment(
+                ["last", "week", "unlike", "the", "former", "wins", "the", "prize"]
+            )
+        )
+        self.assertFalse(
+            _is_fronted_accompaniment(
+                ["unlike", "the", "former", "last", "week", "wins", "the", "prize"]
+            )
+        )
+        self.assertFalse(_is_fronted_accompaniment(["last", "week", "wins"]))
+        self.assertFalse(_is_fronted_accompaniment(["yesterday", "wins"]))
+        # Leak controls: everything that failed closed before still
+        # does — the Run 65 pin, the bare verb, the Run 52 repair,
+        # the direct object, a noun in the verb slot with no
+        # article after it, a non-time second word, the relative
+        # clause.
+        self.assertEqual(
+            kind("And with the latter last the prize.", "latter"), "preceded"
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the latter last week the prize wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the latter last week wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "It is cheap, and with the latter close behind.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the latter last week close behind.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former beats the latter last week wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the latter next week CEO wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the latter last chance wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the latter next model wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The guide ships with the first last week appears in the index.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        # The Run 55 trade-off, one clause further out: a noun in
+        # the verb slot followed by an article object reads as a
+        # verb ("CEO", "step"), while a "-ly" noun ("family") still
+        # fails closed — the article check is what proves the slot.
+        self.assertEqual(
+            _fact_side(
+                "And with the latter yesterday CEO the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the latter yesterday step the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "And with the latter yesterday family the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        # A doubled parenthetical still fails closed past the one
+        # re-try, fronted form.
+        self.assertEqual(
+            _fact_side(
+                "And with the latter last week, unlike the former, unlike the latter, wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+
+    def test_fact_side_plain_time_adverbial(self):
+        # Run 66: the same skip in the plain form — "The latter
+        # yesterday wins the prize." stayed shared (only "last week"
+        # ever worked, by accident). The skip runs right before the
+        # follower checks, so a time phrase, a parenthetical after
+        # it, and adverbs after it all read through.
+        def kind(fact, word):
+            m = re.search(r"\bthe\s+" + word + r"\b", fact.lower())
+            self.assertIsNotNone(m, fact)
+            return _pointer_use_kind(fact.lower(), m)
+
+        _two_word = (
+            "last week", "next week", "this week", "last month",
+            "next month", "last year", "this morning", "next evening",
+            "last night", "this afternoon", "last Monday",
+            "next Friday", "last time", "next time", "this time",
+            "last weekend", "next weekend", "this weekend",
+            "next day", "last day", "this day", "last fall",
+            "next spring", "last summer", "next winter", "this spring",
+        )
+        for phrase in _two_word:
+            self.assertEqual(
+                _fact_side(
+                    f"The latter {phrase} wins the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "b",
+                phrase,
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"The former {phrase} wins the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "a",
+                phrase,
+            )
+        _single_word = (
+            "yesterday", "today", "tomorrow", "tonight", "soon",
+            "late", "now", "then",
+        )
+        for word in _single_word:
+            self.assertEqual(
+                _fact_side(
+                    f"The latter {word} wins the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "b",
+                word,
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"The former {word} wins the prize.",
+                    "Gemini 4",
+                    "Claude Opus",
+                ),
+                "a",
+                word,
+            )
+        # Ordinals: "wins" lands (it is a marker itself); "runs"
+        # stays shared by design — no comparative vocabulary at
+        # all, the Run 38 gate, the same as the no-time twin.
+        self.assertEqual(
+            _fact_side(
+                "The second yesterday wins the prize.", "Gemini 4", "Claude Opus"
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The second yesterday runs the prize.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        # Adverb mixes, parenthetical on either side, and the
+        # contrast phrases after a time phrase.
+        self.assertEqual(
+            _fact_side(
+                "The latter yesterday clearly wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The latter clearly yesterday wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The latter yesterday, unlike the former, wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The latter, unlike the former, yesterday wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former yesterday in contrast to the latter wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former yesterday compared with the latter wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former yesterday instead of the latter wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        # A doubled parenthetical in the plain form reads the way
+        # its no-time twin already did (the two skips above each
+        # consume one — pre-existing, pinned, not introduced here).
+        self.assertEqual(
+            _fact_side(
+                "The latter yesterday, unlike the former, unlike the latter, wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The latter, unlike the former, unlike the latter, wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        # Twins: a noun after the phrase reads the way its no-time
+        # twin does ("model" is a listed noun, "step" and "meeting"
+        # are none of the things the gate knows, "report" is a
+        # listed verb — the adverb precedent reads the same way).
+        self.assertEqual(
+            kind("The former yesterday model wins.", "former"), "noun"
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former yesterday model wins.", "Gemini 4", "Claude Opus"
+            ),
+            "a",
+        )
+        self.assertEqual(
+            kind("The former yesterday step wins.", "former"), ""
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former yesterday step wins.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            kind("The former next week report was wrong.", "former"), "verb"
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former next week report was wrong.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        self.assertEqual(
+            kind("The latter this morning meeting was cancelled.", "latter"), ""
+        )
+        self.assertEqual(
+            _fact_side(
+                "The latter this morning meeting was cancelled.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            kind("The former today CEO praised the tool.", "former"), ""
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former today CEO praised the tool.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        # Guards: a bare verb, a determiner after the phrase, and
+        # the direct object all behave the way they did without
+        # the phrase.
+        self.assertEqual(
+            _fact_side(
+                "The latter yesterday wins.", "Gemini 4", "Claude Opus"
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The latter yesterday the prize wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former beats the latter last week wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former yesterday beats the latter.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        # Stacked phrases in the plain form too.
+        self.assertEqual(
+            _fact_side(
+                "The latter last Monday morning wins the prize.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+
+    def test_compare_items_fronted_with_time_adverbial_pointer_facts(self):
+        # Run 66, end to end: a time-adverbial fact in a fronted
+        # "with" phrase lands on its side through level 2, no
+        # embedder needed. Before Run 66 both facts stayed shared
+        # (probe-measured).
+        facts = {
+            "facts": [
+                {"fact": "Gemini 4 is fast and cheap.", "source": "Gemini 4 speed"},
+                {"fact": "Claude Opus writes careful code.", "source": "Claude Opus coding"},
+                {"fact": "And with the second last week wins the prize.", "source": "AI news roundup"},
+                {"fact": "And with the first yesterday comes victory.", "source": "AI news roundup"},
+                {"fact": "It does something.", "source": "AI news roundup"},
+            ],
+            "factCount": 5,
+        }
+        out = self.registry.default_handler(
+            "compare_items",
+            _threaded_input(
+                "Compare Gemini 4 with Claude Opus — sort the gathered facts by side",
+                {"extract_facts": facts},
+            ),
+        )
+        self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (2, 2, 1))
+        self.assertEqual(out["sideAFacts"][1]["fact"], "And with the first yesterday comes victory.")
+        self.assertEqual(out["sideBFacts"][1]["fact"], "And with the second last week wins the prize.")
+        self.assertEqual(out["sharedFacts"][0]["fact"], "It does something.")
+        self.assertEqual(out["confidence"], 0.7)
 
     def test_compare_items_fronted_with_multi_word_parenthetical_pointer_facts(self):
         # Run 64, end to end: an ordinal in a fronted "with" phrase

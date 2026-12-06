@@ -605,6 +605,40 @@ _FRONTED_ACCOMPANIMENT_NON_NOUNS = frozenset({
     "these", "those", "who", "what", "which",
 })
 
+# Time adverbials that may sit between a comparative pointer and its
+# verb (Run 66): "The latter yesterday wins the prize.", "And with
+# the latter last week wins the prize." Both forms stayed shared —
+# the time word is no verb the gate reads ("yesterday" fails the
+# verb slot outright; "last week" only ever worked by accident,
+# "last" being a listed verb). The two-word phrases are headed by
+# ``_FRONTED_TIME_HEADS`` and completed by a time noun; the
+# single-word set is the time section of
+# ``_FRONTED_ACCOMPANIMENT_NON_NOUNS`` above plus "now"/"then",
+# which are leaders, not denylist words — between a pointer and its
+# verb they can only be time adverbials (a verb phrase cannot end
+# in a conjunction or discourse adverb, the Run 53 argument), so
+# they are skipped here the same way. A stacked phrase ("last
+# Monday morning") takes a second time noun. None of the time nouns
+# is a verb or noun the gate reads (probe-verified,
+# /tmp/probe_run66_time_adverbial.py) except "fall" ("falls" is a
+# listed verb) — the skip consumes the phrase before any verb
+# check, so the stem never matters here. Hour-scale units ("hour",
+# "minute", "second") are deliberately NOT here: "second" collides
+# with a pointer word, and the rest are near-never time adverbials
+# in a comparison fact.
+_FRONTED_TIME_HEADS = frozenset({"last", "next", "this"})
+_FRONTED_TIME_NOUNS = frozenset({
+    "week", "month", "year", "morning", "evening", "afternoon",
+    "night", "weekend", "time", "day",
+    "monday", "tuesday", "wednesday", "thursday", "friday",
+    "saturday", "sunday",
+    "spring", "summer", "autumn", "fall", "winter",
+})
+_FRONTED_TIME_ADVERBIALS = frozenset({
+    "yesterday", "today", "tomorrow", "tonight", "soon", "late",
+    "now", "then",
+})
+
 # Words that make up a comparative pointer phrase themselves — used to
 # skip a parenthetical contrast ("The latter, unlike the former, is
 # faster."): the pointer's real follower is the verb after the
@@ -797,6 +831,31 @@ _FRONTED_WITH_PARENTHETICAL = (
 _FRONTED_WITH_PRE_VERB_PARENTHETICAL = (
     _FRONTED_WITH_PARENTHETICAL + r"\s*"
 )
+# Run 66: the time adverbial that may sit between the pointer and
+# its verb ("last week wins", "yesterday wins") — built from the
+# same sets the kind gate consults (``_FRONTED_TIME_ADVERBIALS`` /
+# ``_FRONTED_TIME_HEADS`` / ``_FRONTED_TIME_NOUNS``), so the marker
+# and the gate cannot drift apart. The stacked form ("last Monday
+# morning") takes a second time noun, the way the gate reads it,
+# and the slot carries its own optional pause comma, the Run 62
+# way. The whole slot is optional: without it the arms read exactly
+# as before. It is belt and braces as much as a fix — the old
+# marker already fired on these forms by accident (it read the time
+# word as the verb and the real verb as its bare object, the Run 64
+# pattern), so ordinals land either way; naming the shape keeps
+# that accident from being load-bearing if the verb slot ever
+# tightens (probe-verified, /tmp/probe_run66_time_adverbial.py).
+_FRONTED_WITH_TIME_ADVERBIAL = (
+    r"(?:(?:"
+    + "|".join(sorted(_FRONTED_TIME_ADVERBIALS))
+    + r")|(?:"
+    + "|".join(sorted(_FRONTED_TIME_HEADS))
+    + r")\s+(?:"
+    + "|".join(sorted(_FRONTED_TIME_NOUNS))
+    + r")(?:\s+(?:"
+    + "|".join(sorted(_FRONTED_TIME_NOUNS))
+    + r"))?[,;]?\s+)?"
+)
 _COMPARATIVE_MARKERS = (
     r"\bthan\b",
     r"\bmore\b",
@@ -960,6 +1019,11 @@ _COMPARATIVE_MARKERS = (
     + _FRONTED_WITH_PRE_VERB_PARENTHETICAL
     + r"(?:"
     + _FRONTED_WITH_ADVERB
+    + r"[,;]?\s+){0,2}"
+    + _FRONTED_WITH_TIME_ADVERBIAL
+    + _FRONTED_WITH_PRE_VERB_PARENTHETICAL
+    + r"(?:"
+    + _FRONTED_WITH_ADVERB
     + r"[,;]?\s+){0,2}(?!the\b|a\b|an\b)[a-z]+[,;]?(?:\s+"
     + _FRONTED_WITH_ADVERB
     + r"[,;]?){0,2}"
@@ -970,6 +1034,11 @@ _COMPARATIVE_MARKERS = (
     r"\bwith\s+the\s+(?:first|second)[,;]?\s+(?:"
     + _FRONTED_WITH_ADVERB
     + r"[,;]?\s+){0,2}"
+    + _FRONTED_WITH_PRE_VERB_PARENTHETICAL
+    + r"(?:"
+    + _FRONTED_WITH_ADVERB
+    + r"[,;]?\s+){0,2}"
+    + _FRONTED_WITH_TIME_ADVERBIAL
     + _FRONTED_WITH_PRE_VERB_PARENTHETICAL
     + r"(?:"
     + _FRONTED_WITH_ADVERB
@@ -1268,14 +1337,48 @@ def _skip_parenthetical_contrast(words: "list[str]") -> "list[str]":
     return words
 
 
+def _skip_time_adverbial(words: "list[str]") -> "list[str]":
+    """Drop one leading time adverbial from a word list (Run 66):
+    a single word ("yesterday wins", "now wins") or a two-word
+    phrase headed by "last"/"next"/"this" and completed by a time
+    noun ("last week wins", "next Friday wins", "this morning
+    wins"). A stacked phrase takes a second time noun ("last
+    Monday morning wins"). At most ONE phrase is skipped — the
+    caller re-skips adverbs (and, in the fronted helper, a
+    parenthetical) after it, the Run 64 discipline. Each arm
+    requires a word after the phrase: a bare "[phrase]" with
+    nothing after it is never skipped, the same rule as
+    ``_skip_parenthetical_contrast`` — the verb check after the
+    skip is what proves the slot. Returns the input list itself
+    when nothing matches (so callers can tell by identity whether
+    a phrase was skipped) and a new list otherwise; the input is
+    never mutated."""
+    if len(words) >= 2 and words[0] in _FRONTED_TIME_ADVERBIALS:
+        return words[1:]
+    if (
+        len(words) >= 3
+        and words[0] in _FRONTED_TIME_HEADS
+        and words[1] in _FRONTED_TIME_NOUNS
+    ):
+        rest = words[2:]
+        if len(rest) >= 2 and rest[0] in _FRONTED_TIME_NOUNS:
+            return rest[1:]
+        return rest
+    return words
+
+
 def _is_fronted_accompaniment(words_after: "list[str]") -> bool:
     """True when the words after a pointer (adverbs already skipped,
     a parenthetical contrast already skipped — Run 54) read as a
     fronted accompaniment: a verb followed, after up to two more
     adverbs, by an article and its object ("comes the prize",
     "arrives the package", "comes a prize") or by a bare-noun object
-    ("comes victory", "arrives success" — Run 55). A parenthetical
-    contrast may sit between the verb and its object too
+    ("comes victory", "arrives success" — Run 55). A time adverbial
+    may sit between the pointer and its verb ("last week wins the
+    prize", "yesterday wins the prize" — Run 66): it is skipped
+    before the verb slot is read, with adverbs and one parenthetical
+    contrast re-tried after it. A parenthetical contrast may sit
+    between the verb and its object too
     ("outshines, unlike the former, the prize" — Run 63), with
     adverbs on either side of it. That shape is a whole clause
     about the pointer ("With the latter comes the prize."
@@ -1293,9 +1396,23 @@ def _is_fronted_accompaniment(words_after: "list[str]") -> bool:
     "with", or punctuation ending the previous clause — Run 55) —
     never for a mid-clause object ("contrasts with the latter wins
     the prize." keeps the latter as the object, Run 52)."""
-    if not words_after:
-        return False
-    if not _is_fronted_accompaniment_verb(words_after[0]):
+    # Run 66: a time adverbial may sit between the pointer and its
+    # verb ("last week wins the prize", "yesterday wins the prize")
+    # — it is skipped before the verb slot is read, the way the
+    # parenthetical contrast is skipped after the verb. Adverbs are
+    # re-skipped after it ("last week clearly wins"), and a
+    # parenthetical contrast is tried once more after it too ("last
+    # week, unlike the former, wins") — the Run 64 discipline, tried
+    # before the adverbs and once more after. The re-try only runs
+    # when a time phrase was actually skipped (identity check), so
+    # a head that is a parenthetical still fails closed here — the
+    # caller already skipped it. A doubled parenthetical still
+    # fails closed past the one re-try.
+    head = _skip_time_adverbial(words_after)
+    if head is not words_after:
+        head = _skip_parenthetical_contrast(head)
+        head = _skip_pointer_adverbs(head)
+    if not head or not _is_fronted_accompaniment_verb(head[0]):
         return False
     # Run 64: the parenthetical is tried BEFORE the adverbs are
     # skipped — "instead" is an adverb in its own right, so the
@@ -1312,7 +1429,7 @@ def _is_fronted_accompaniment(words_after: "list[str]") -> bool:
     # by the helper itself; a parenthetical with no object after it
     # ("outshines, unlike the former.") still fails closed below,
     # the same as a bare verb.
-    rest = words_after[1:]
+    rest = head[1:]
     skipped = _skip_parenthetical_contrast(rest)
     if skipped is rest:
         skipped = _skip_parenthetical_contrast(_skip_pointer_adverbs(rest))
@@ -1777,6 +1894,27 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
     contrast" read the same way (the real contrast phrase always
     carries "to" / "with").
 
+    Run 66: a time adverbial between the pointer and its verb is
+    skipped — one helper (``_skip_time_adverbial``), two sites.
+    In the fronted accompaniment ("And with the latter last week
+    wins the prize.") the phrase is skipped inside
+    ``_is_fronted_accompaniment`` before the verb slot is read,
+    with adverbs and one parenthetical contrast re-tried after
+    it; in the plain form ("The latter yesterday wins the prize.")
+    the same skip runs right before the follower checks below.
+    Only "last week" ever worked in the plain form before, and
+    only by accident ("last" is a listed verb). A noun after the
+    phrase reads the way its no-time twin does ("The former
+    yesterday model wins." reads "noun", "The former yesterday
+    step wins." stays shared), and a pointer that is already the
+    direct object
+    of the clause before it is never resurrected (the backward
+    rule above already returned "preceded"). The fronted-shape
+    marker carries the same slot, so ordinals land where pronouns
+    do — it is belt and braces there, since the old marker already
+    fired on these forms by accident (it read the time word as
+    the verb and the real verb as its bare object).
+
     A parenthetical contrast is skipped: in "The latter, unlike the
     former, is faster." the word after "the latter" is "unlike", but the
     pointer's real follower is the verb after the parenthetical closes
@@ -2196,6 +2334,31 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
     # skip above names only the three-word phrases).
     if not _pointer_is_prior_object:
         words_after = _skip_parenthetical_contrast(words_after)
+    # Run 66: a time adverbial may sit between the pointer and its
+    # follower in the plain form too ("The latter yesterday wins
+    # the prize.") — skipped the same way as in the fronted
+    # accompaniment, with a parenthetical contrast re-tried after
+    # it and adverbs re-skipped, the Run 64 discipline. Only "last
+    # week" ever worked here before, and only by accident ("last"
+    # is a listed verb, so the gate read it as the verb and "week"
+    # as its bare object, never reading "wins" — the Run 65
+    # pattern). The re-try after the time phrase also reads through
+    # a contrast phrase ("The former yesterday in contrast to the
+    # latter wins." is side A, the no-time twin's reading — the
+    # phrase sits between the subject and its verb, which is a
+    # parenthetical position). The direct-object rule above already
+    # returned "preceded" for a pointer that is an object, so the
+    # skip can never resurrect one ("The former beats the latter
+    # last week wins the prize." stays side A). A noun after the
+    # phrase still fails closed the way it did after an adverb
+    # ("The former yesterday model wins." reads "noun", the
+    # no-time twin's reading; "The former yesterday step wins."
+    # stays shared).
+    _timed = _skip_time_adverbial(words_after)
+    if _timed is not words_after:
+        _timed = _skip_parenthetical_contrast(_timed)
+        _timed = _skip_pointer_adverbs(_timed)
+        words_after = _timed
     if words_after:
         stems = _word_stems(words_after[0])
         if stems & _POINTER_VERBS:
