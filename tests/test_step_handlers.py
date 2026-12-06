@@ -19,6 +19,12 @@ Covered here, all offline (stub search/fetch, temp workspace):
   already-attributed facts, with a margin + similarity floor and a
   shared-word guard, so hash-collision similarity and ambiguous facts
   honestly stay shared.
+  Run 37: a fifth level in front of it — real API embeddings
+  (``gemini-embedding-001``) when the registry has an embedder, so
+  synonyms ("inexpensive" for "cheap") and stems ("carefully" for
+  "careful") match too; the local level stays as the fallback when the
+  API is unavailable or fails, and the token guard is skipped on the
+  API path because it would block exactly those wins.
 - Unknown steps fail honestly, naming the step, with earlier results kept.
 - Write shape: a real file lands under the workspace notes folder, and
   the draft is flagged low-confidence (skeleton, escalates to LLM).
@@ -45,6 +51,8 @@ from intelligence.planner import TaskPlanner
 from intelligence.step_handlers import (
     CONTEXT_MARKER,
     StepHandlerRegistry,
+    _API_SEMANTIC_MARGIN,
+    _API_SEMANTIC_MIN_SIM,
     _fact_side,
     _fact_side_detail,
     _prior_results,
@@ -167,6 +175,62 @@ _CANNED_COMPARE_SEMANTIC = [
         "content": "It does something.",
     },
 ]
+
+
+# Run 37: the last three sources name neither side in their title, so
+# levels 1–3 stay silent — but two of them are a synonym ("inexpensive"
+# for side A's "cheap") and a stem ("carefully" for side B's "careful"),
+# which only the API-embedding level can place; the local path leaves
+# both shared, so this set pins the difference between the two levels.
+_CANNED_COMPARE_API = [
+    {
+        "title": "Gemini 4 speed",
+        "url": "https://example.com/g1",
+        "content": "Gemini 4 is fast and cheap.",
+    },
+    {
+        "title": "Claude Opus coding",
+        "url": "https://example.com/c1",
+        "content": "Claude Opus writes careful code.",
+    },
+    {
+        "title": "AI benchmark notes",
+        "url": "https://example.com/n1",
+        "content": "It is inexpensive.",
+    },
+    {
+        "title": "AI benchmark notes",
+        "url": "https://example.com/n2",
+        "content": "It reviews its own output carefully.",
+    },
+    {
+        "title": "AI benchmark notes",
+        "url": "https://example.com/n3",
+        "content": "It does something.",
+    },
+]
+
+
+# Run 37: deterministic fake API embedder — 3-dim unit vectors whose
+# geometry mirrors the real gemini-embedding-001 probe (high baseline
+# sim ~0.58, margin separates): side A facts point at [1,0,0], side B
+# at [0,1,0], and the synonym/stem facts sit close to one side without
+# sharing any word with it, so only the API path (no token guard) can
+# place them. Unknown texts get the neutral direction (equal sim to
+# both sides, zero margin — honestly shared).
+_FAKE_EMBED_VECTORS = {
+    "Gemini 4 is fast and cheap.": [1.0, 0.0, 0.0],
+    "Claude Opus writes careful code.": [0.0, 1.0, 0.0],
+    "It is inexpensive.": [0.9, 0.4358898943540673, 0.0],
+    "It reviews its own output carefully.": [0.4358898943540673, 0.9, 0.0],
+    "It is somewhat fast.": [0.72, 0.694, 0.0],
+    "It mentions the sky.": [0.4, 0.3, 0.8660254037844386],
+}
+_FAKE_EMBED_NEUTRAL = [0.5773502691896258, 0.5773502691896258, 0.5773502691896258]
+
+
+def _fake_embed(text):
+    return list(_FAKE_EMBED_VECTORS.get((text or "").strip(), _FAKE_EMBED_NEUTRAL))
 
 
 def _canned_search(results):
@@ -670,6 +734,226 @@ class TestCompareHandlers(unittest.TestCase):
         summary = report["results"]["present_comparison"]["summary"]
         self.assertIn("It is fast and cheap.", summary)
         self.assertIn("It writes careful code.", summary)
+
+
+    # ---- Run 37: API-embedding semantic level ----
+
+    def _api_profiles(self):
+        prof_a = _side_profile(["Gemini 4 is fast and cheap."], _fake_embed)
+        prof_b = _side_profile(["Claude Opus writes careful code."], _fake_embed)
+        tok_a = _profile_tokens(["Gemini 4 is fast and cheap."])
+        tok_b = _profile_tokens(["Claude Opus writes careful code."])
+        return prof_a, prof_b, tok_a, tok_b
+
+    def _api_facts(self):
+        return {
+            "facts": [
+                {"fact": "Gemini 4 is fast and cheap.", "source": "Gemini 4 speed"},
+                {"fact": "Claude Opus writes careful code.", "source": "Claude Opus coding"},
+                {"fact": "It is inexpensive.", "source": "AI benchmark notes"},
+                {"fact": "It reviews its own output carefully.", "source": "AI benchmark notes"},
+                {"fact": "It does something.", "source": "AI benchmark notes"},
+            ],
+            "factCount": 5,
+        }
+
+    def _run_compare(self, registry):
+        return registry.default_handler(
+            "compare_items",
+            _threaded_input(
+                "Compare Gemini 4 with Claude Opus — sort the gathered facts by side",
+                {"extract_facts": self._api_facts()},
+            ),
+        )
+
+    def test_semantic_side_api_units(self):
+        prof_a, prof_b, tok_a, tok_b = self._api_profiles()
+        self.assertIsNotNone(prof_a)
+        self.assertIsNotNone(prof_b)
+        api = dict(
+            embed_fn=_fake_embed,
+            min_sim=_API_SEMANTIC_MIN_SIM,
+            margin=_API_SEMANTIC_MARGIN,
+        )
+        # Synonym of "cheap" — no shared word with side A, so the local
+        # path leaves it shared; the API path attributes it.
+        self.assertEqual(
+            _semantic_side("It is inexpensive.", prof_a, prof_b, tok_a, tok_b, **api), "a"
+        )
+        self.assertEqual(_semantic_side("It is inexpensive.", prof_a, prof_b, tok_a, tok_b), "shared")
+        # Stem of "careful" — same story on side B.
+        self.assertEqual(
+            _semantic_side("It reviews its own output carefully.", prof_a, prof_b, tok_a, tok_b, **api),
+            "b",
+        )
+        self.assertEqual(
+            _semantic_side("It reviews its own output carefully.", prof_a, prof_b, tok_a, tok_b),
+            "shared",
+        )
+        # Neutral wording: equal sims, zero margin — shared on both paths.
+        self.assertEqual(
+            _semantic_side("It does something.", prof_a, prof_b, tok_a, tok_b, **api), "shared"
+        )
+        # Margin gate on the API scale: 0.72 vs 0.69 is a 0.026 margin,
+        # under the 0.04 bar.
+        self.assertEqual(
+            _semantic_side("It is somewhat fast.", prof_a, prof_b, tok_a, tok_b, **api), "shared"
+        )
+        # Similarity floor on the API scale: winner sim 0.4 is under
+        # 0.50 even though the margin (0.1) would pass.
+        self.assertEqual(
+            _semantic_side("It mentions the sky.", prof_a, prof_b, tok_a, tok_b, **api), "shared"
+        )
+        # A fact the embedder cannot embed stays shared, never guessed.
+        self.assertEqual(
+            _semantic_side(
+                "It is inexpensive.",
+                prof_a,
+                prof_b,
+                tok_a,
+                tok_b,
+                embed_fn=lambda text: None,
+                min_sim=_API_SEMANTIC_MIN_SIM,
+                margin=_API_SEMANTIC_MARGIN,
+            ),
+            "shared",
+        )
+        # No profiles at all: nothing is attributed, API path or not.
+        self.assertEqual(
+            _semantic_side("It is inexpensive.", None, None, set(), set(), **api), "shared"
+        )
+
+    def test_side_profile_api(self):
+        self.assertIsNotNone(_side_profile(["Gemini 4 is fast and cheap."], _fake_embed))
+        # Any fact failing to embed fails the whole profile, so the
+        # caller falls back to local vectors instead of scoring a side.
+        self.assertIsNone(_side_profile(["Gemini 4 is fast and cheap."], lambda text: None))
+        self.assertIsNone(_side_profile([], _fake_embed))
+        self.assertIsNone(_side_profile(["   "], _fake_embed))
+        # Ragged vectors from a buggy embedder: no profile, not a crash.
+        self.assertIsNone(
+            _side_profile(["a", "b"], lambda t: [1.0, 0.0] if t == "a" else [1.0])
+        )
+
+    def test_compare_items_api_synonym_and_stem(self):
+        api_registry = _make_registry(
+            self.tmp.name, search_fn=_canned_search(_CANNED_COMPARE_API), embed_fn=_fake_embed
+        )
+        out = self._run_compare(api_registry)
+        self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (2, 2, 1))
+        self.assertEqual(out["sideAFacts"][1]["fact"], "It is inexpensive.")
+        self.assertEqual(out["sideBFacts"][1]["fact"], "It reviews its own output carefully.")
+        self.assertEqual(out["sharedFacts"][0]["fact"], "It does something.")
+        self.assertEqual(out["confidence"], 0.7)
+        # Same facts, no embedder: the local path cannot see synonyms or
+        # stems, so both stay shared — the API level is what places them.
+        out_local = self._run_compare(self.registry)
+        self.assertEqual(
+            (out_local["sideACount"], out_local["sideBCount"], out_local["sharedCount"]), (1, 1, 3)
+        )
+        self.assertEqual(
+            [f["fact"] for f in out_local["sharedFacts"]],
+            ["It is inexpensive.", "It reviews its own output carefully.", "It does something."],
+        )
+
+    def test_compare_items_api_failure_falls_back_to_local(self):
+        # The embedder fails for every text: the whole semantic pass
+        # falls back to the local vectors, so the result is exactly the
+        # local one — no half-API profile, no crash.
+        dead_registry = _make_registry(
+            self.tmp.name,
+            search_fn=_canned_search(_CANNED_COMPARE_API),
+            embed_fn=lambda text: None,
+        )
+        out = self._run_compare(dead_registry)
+        self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (1, 1, 3))
+        self.assertEqual(
+            [f["fact"] for f in out["sharedFacts"]],
+            ["It is inexpensive.", "It reviews its own output carefully.", "It does something."],
+        )
+
+    def test_compare_items_api_fact_failure_stays_shared(self):
+        # Profiles embed fine, but one fact fails: that fact stays
+        # shared while the others still get their API attribution.
+        def flaky_embed(text):
+            if (text or "").strip() == "It is inexpensive.":
+                return None
+            return _fake_embed(text)
+
+        registry = _make_registry(
+            self.tmp.name, search_fn=_canned_search(_CANNED_COMPARE_API), embed_fn=flaky_embed
+        )
+        out = self._run_compare(registry)
+        self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (1, 2, 2))
+        self.assertEqual(out["sideBFacts"][1]["fact"], "It reviews its own output carefully.")
+        self.assertIn("It is inexpensive.", [f["fact"] for f in out["sharedFacts"]])
+
+    def test_compare_goal_api_end_to_end(self):
+        api_registry = _make_registry(
+            self.tmp.name, search_fn=_canned_search(_CANNED_COMPARE_API), embed_fn=_fake_embed
+        )
+        planner = _make_planner()
+        report = planner.plan_goal(
+            "compare Gemini 4 with Claude Opus", default_handler=api_registry.default_handler
+        )
+        self.assertEqual(report["status"], "completed")
+        compared = report["results"]["compare_items"]
+        self.assertEqual(
+            (compared["sideACount"], compared["sideBCount"], compared["sharedCount"]), (2, 2, 1)
+        )
+        summary = report["results"]["present_comparison"]["summary"]
+        self.assertIn("It is inexpensive.", summary)
+        self.assertIn("It reviews its own output carefully.", summary)
+
+    def test_default_embed_fn_uses_settings_key(self):
+        import intelligence.step_handlers as sh
+
+        calls = []
+
+        def recording_embed(text, key):
+            calls.append((text, key))
+            return _fake_embed(text)
+
+        real = sh.compute_gemini_embedding
+        settings = types.SimpleNamespace(api_key="fake-key")
+        registry = _make_registry(
+            self.tmp.name,
+            search_fn=_canned_search(_CANNED_COMPARE_API),
+            settings_getter=lambda: settings,
+        )
+        try:
+            sh.compute_gemini_embedding = recording_embed
+            out = self._run_compare(registry)
+        finally:
+            sh.compute_gemini_embedding = real
+        self.assertTrue(calls, "the default embedder should call the API")
+        self.assertTrue(all(key == "fake-key" for _, key in calls))
+        self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (2, 2, 1))
+        # No key: the API is never called and the local path runs instead.
+        calls.clear()
+        settings.api_key = ""
+        try:
+            sh.compute_gemini_embedding = recording_embed
+            out = self._run_compare(registry)
+        finally:
+            sh.compute_gemini_embedding = real
+        self.assertEqual(calls, [])
+        self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (1, 1, 3))
+
+    def test_resolve_embed_fn_without_settings(self):
+        # No override and no settings getter: no embedder at all.
+        self.assertIsNone(self.registry._resolve_embed_fn())
+
+        def raising():
+            raise RuntimeError("settings unavailable")
+
+        registry = _make_registry(
+            self.tmp.name, search_fn=_canned_search(_CANNED_COMPARE_API), settings_getter=raising
+        )
+        # A getter that raises never breaks the plan — the embedder
+        # returns None per text and the local path runs instead.
+        out = self._run_compare(registry)
+        self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (1, 1, 3))
 
 
 class TestContextThreading(unittest.TestCase):

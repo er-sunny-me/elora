@@ -47,7 +47,7 @@ import urllib.parse
 import urllib.request
 from typing import Any, Callable, Dict, List, Optional
 
-from memory_store import compute_local_vector, cosine_similarity
+from memory_store import compute_gemini_embedding, compute_local_vector, cosine_similarity
 from workspace_manager import get_workspace_paths, get_workspace_root
 
 logger = logging.getLogger(__name__)
@@ -271,50 +271,95 @@ def _fact_side(fact: str, a: str, b: str, source: str = "") -> str:
     return _fact_side_detail(fact, a, b, source)[0]
 
 
-# Semantic side-matching (Run 36): the fourth and weakest level, for
-# facts levels 1–3 could not attribute at all. A fact's local vector
-# (memory_store.compute_local_vector — the same offline hashed vector
-# recall/dedup already use, no API key, no network) is compared against
-# each side's profile: the mean vector of that side's already-attributed
-# facts. The side NAME is deliberately not in the profile — names are
-# level 1's job, and the name vector only dilutes the facts (measured:
+# Semantic side-matching: the fourth and weakest level, for facts
+# levels 1–3 could not attribute at all. A fact is compared against each
+# side's profile: the mean vector of that side's already-attributed facts.
+# The side NAME is deliberately not in the profile — names are level 1's
+# job, and the name vector only dilutes the facts (measured in Run 36:
 # with the name included, "It is fast and cheap." scores 0.41 vs 0.73
 # without it, while the noise floor barely moves).
 #
-# Calibrated on the canned compare vocabulary (thresholds measured, not
-# guessed): true wins score sim 0.24–0.73 with margin 0.20–0.68 (1–4
-# facts per side); unrelated facts score margin ≤ 0.18 — but similarity
-# alone does NOT separate them ("It costs less than the other one."
-# reaches sim 0.29 on hash collisions, "Both models handle large files."
-# 0.20 against a 4-fact profile), which is why the margin gate and the
-# grounded-token guard do the real work and the sim floor only rejects
-# near-zero evidence; genuinely ambiguous facts (vocabulary of both
-# sides) score margin ≤ 0.08. The two gates sit in those gaps, and the
-# guard blocks the remaining failure mode — a high cosine from hash
-# collisions alone, with no real shared word ("It costs less..." scores
-# 0.29/0.16 against side A on collisions + the "and" trigram inside
-# "handle").
-# A fact that passes the gates but shares no distinctive word with the
-# winner stays shared: a wrong attribution is worse than a shared
-# bucket. Stem-only evidence ("carefully" vs "careful") does not pass
-# the guard — documented limit, not a fix.
+# Two vector sources, in order (Run 37):
+#
+# 1. API embeddings (``gemini-embedding-001`` via
+#    ``memory_store.compute_gemini_embedding``) when the registry has an
+#    embedder — production gets one from the settings' Gemini key, tests
+#    inject a fake. Dense vectors see meaning, not spelling: "It is
+#    inexpensive." matches side A's "cheap", and "It reviews its own
+#    output carefully." matches side B's "careful" — both fail the local
+#    token guard below, which is why this level exists. The guard is
+#    therefore NOT applied on the API path: it would block exactly the
+#    synonym/stem wins the API is for, and dense vectors do not suffer
+#    the hash collisions the guard was built to catch.
+# 2. Local vectors (``memory_store.compute_local_vector`` — the same
+#    offline hashed vector recall/dedup already use, no API key, no
+#    network) whenever the API path is unavailable or fails — the Run 36
+#    behaviour, with its margin + similarity floor + shared-word guard.
+#    A fact that passes the vector gates but shares no distinctive word
+#    with the winner stays shared: a wrong attribution is worse than a
+#    shared bucket. Stem-only evidence ("carefully" vs "careful") does
+#    not pass the guard on this path — the API path is the fix for that.
+#
+# API calibration — measured on the canned compare vocabulary against
+# the REAL API (probe, 6 Dec 2026: 13 texts, 3072-dim vectors), not
+# guessed. True wins score margin 0.055–0.212 (1-fact profiles) and
+# 0.092–0.242 (2-fact profiles); unrelated/shared facts score margin
+# <= 0.025 in all 8 samples, both profile sizes. Similarity alone does
+# NOT separate them on dense vectors — noise reaches sim 0.71 ("It does
+# something." vs a 2-fact side B) while a true win sits at 0.56 ("It
+# reviews its own output carefully." vs a 1-fact side A) — so the margin
+# gate does the real work and the similarity floor is only a guard
+# against degenerate near-zero vectors. The margin threshold sits in the
+# measured gap (0.025 noise ceiling, 0.055 thinnest true win — "It
+# answers in milliseconds." against a 1-fact profile, 0.015 above the
+# bar); with a thin profile such facts stay shared, which is the safe
+# direction. Synonym/stem wins measured: "It is inexpensive." margin
+# 0.109/0.092 -> A, "It reviews its own output carefully." 0.132/0.242
+# -> B. Local thresholds (Run 36) are unchanged — hashed vectors live
+# on a different scale and their calibration still holds.
 _SEMANTIC_MARGIN = 0.18
 _SEMANTIC_MIN_SIM = 0.20
+_API_SEMANTIC_MARGIN = 0.04
+_API_SEMANTIC_MIN_SIM = 0.50
 
 
-def _side_profile(fact_texts: List[str]) -> Optional[List[float]]:
-    """Mean local vector of a side's attributed facts, unit-normalised;
-    None when the side has no attributed facts yet (no evidence, so the
-    semantic pass must not attribute anything to it)."""
-    vecs = [compute_local_vector(t) for t in fact_texts if (t or "").strip()]
+def _mean_vector(vecs: List[List[float]]) -> Optional[List[float]]:
+    """Unit-normalised mean of a list of vectors; None when empty, zero,
+    or mixed-dimension — no evidence, so the caller must not attribute
+    anything (a buggy embedder returning ragged vectors degrades to the
+    local path instead of raising inside a plan)."""
     if not vecs:
         return None
     dim = len(vecs[0])
+    if any(len(v) != dim for v in vecs):
+        return None
     mean = [sum(v[i] for v in vecs) / len(vecs) for i in range(dim)]
     norm = math.sqrt(sum(x * x for x in mean))
     if norm <= 1e-9:
         return None
     return [x / norm for x in mean]
+
+
+def _side_profile(
+    fact_texts: List[str], embed_fn: Optional[Callable[[str], Optional[List[float]]]] = None
+) -> Optional[List[float]]:
+    """Mean vector of a side's attributed facts, unit-normalised; None
+    when the side has no attributed facts yet (no evidence, so the
+    semantic pass must not attribute anything to it) — or, on the API
+    path, when any fact fails to embed, so the caller can fall back to
+    the local vectors instead of scoring one side 0.0."""
+    texts = [t for t in fact_texts if (t or "").strip()]
+    if not texts:
+        return None
+    if embed_fn is not None:
+        vecs = []
+        for text in texts:
+            vec = embed_fn(text)
+            if vec is None:
+                return None
+            vecs.append(vec)
+        return _mean_vector(vecs)
+    return _mean_vector([compute_local_vector(t) for t in texts])
 
 
 def _profile_tokens(fact_texts: List[str]) -> set:
@@ -333,23 +378,33 @@ def _semantic_side(
     profile_b: Optional[List[float]],
     tokens_a: set,
     tokens_b: set,
+    embed_fn: Optional[Callable[[str], Optional[List[float]]]] = None,
+    min_sim: float = _SEMANTIC_MIN_SIM,
+    margin: float = _SEMANTIC_MARGIN,
 ) -> str:
     """Semantic attribution for an unattributed fact: "a", "b", or
-    "shared". Assigns to the nearer profile only when all three hold —
-    the winner's similarity clears ``_SEMANTIC_MIN_SIM``, it beats the
-    loser by at least ``_SEMANTIC_MARGIN``, and the fact shares at
-    least one distinctive word with the winner's facts (the guard
-    against hash-collision similarity). A missing profile scores 0.0,
-    so a side with no attributed facts can never win."""
-    vec = compute_local_vector(fact)
+    "shared". Assigns to the nearer profile only when the winner's
+    similarity clears ``min_sim`` and beats the loser by at least
+    ``margin``. On the local path (``embed_fn`` None) the fact must also
+    share at least one distinctive word with the winner's facts — the
+    guard against hash-collision similarity. On the API path the guard
+    is skipped on purpose (dense vectors have no collisions to guard
+    against, and the guard would block the synonym/stem wins the API
+    level exists for). A missing profile scores 0.0, so a side with no
+    attributed facts can never win; a fact the embedder cannot embed
+    stays shared."""
+    vec = embed_fn(fact) if embed_fn is not None else compute_local_vector(fact)
+    if vec is None:
+        return "shared"
     sim_a = cosine_similarity(vec, profile_a) if profile_a else 0.0
     sim_b = cosine_similarity(vec, profile_b) if profile_b else 0.0
     winner, winner_sim, loser_sim = ("a", sim_a, sim_b) if sim_a >= sim_b else ("b", sim_b, sim_a)
-    if winner_sim < _SEMANTIC_MIN_SIM or winner_sim - loser_sim < _SEMANTIC_MARGIN:
+    if winner_sim < min_sim or winner_sim - loser_sim < margin:
         return "shared"
-    fact_tokens = {t for t in re.split(r"[^a-z0-9]+", (fact or "").lower()) if len(t) >= 4}
-    if not fact_tokens & (tokens_a if winner == "a" else tokens_b):
-        return "shared"
+    if embed_fn is None:
+        fact_tokens = {t for t in re.split(r"[^a-z0-9]+", (fact or "").lower()) if len(t) >= 4}
+        if not fact_tokens & (tokens_a if winner == "a" else tokens_b):
+            return "shared"
     return winner
 
 
@@ -409,6 +464,7 @@ class StepHandlerRegistry:
         fetch_fn: Optional[Callable[[str], bytes]] = None,
         allow_mutations: bool = False,
         settings_getter: Optional[Callable[[], Any]] = None,
+        embed_fn: Optional[Callable[[str], Optional[List[float]]]] = None,
     ):
         self.store = store
         self.root = os.path.abspath(workspace_root) if workspace_root else get_workspace_root()
@@ -416,6 +472,15 @@ class StepHandlerRegistry:
         self.search_fn = search_fn or _default_search_fn(settings_getter)
         self.fetch_fn = fetch_fn or _default_fetch_bytes
         self.allow_mutations = bool(allow_mutations)
+        # Kept (not just passed to the search default) so the compare
+        # semantic pass can build its default API embedder from the same
+        # settings — production passes the live settings getter here via
+        # UserIntelligenceEngine, so no new wiring was needed in app.py.
+        self._settings_getter = settings_getter
+        # Explicit embedder wins (tests inject a fake); otherwise the
+        # default below reads the Gemini key from settings at compare
+        # time, so a key added in Settings takes effect without restart.
+        self.embed_fn = embed_fn
         self.stats: Dict[str, int] = {"handled": 0, "unknown": 0}
         self.by_step: Dict[str, int] = {}
         self._handlers: Dict[str, Callable[[str], Dict[str, Any]]] = {
@@ -439,6 +504,34 @@ class StepHandlerRegistry:
             "apply_changes": self._apply_changes,
             "verify_result": self._verify_result,
         }
+
+    def _resolve_embed_fn(self) -> Optional[Callable[[str], Optional[List[float]]]]:
+        """The embedder the compare semantic pass should use, if any:
+        the explicit override first, else a default built on the
+        settings' Gemini key (``compute_gemini_embedding``). The key is
+        read fresh on every call and never stored — a missing key means
+        the closure returns None per text, so the caller falls back to
+        the local vectors. A settings getter that raises never breaks a
+        plan either: no embedder, local path. Returns None when there is
+        no override and no settings getter at all."""
+
+        if self.embed_fn is not None:
+            return self.embed_fn
+        getter = self._settings_getter
+        if getter is None:
+            return None
+
+        def embed(text: str) -> Optional[List[float]]:
+            try:
+                settings = getter()
+            except Exception:
+                return None
+            key = str(getattr(settings, "api_key", "") or "").strip()
+            if not key:
+                return None
+            return compute_gemini_embedding(text, key)
+
+        return embed
 
     def get_stats(self) -> Dict[str, Any]:
         return {
@@ -639,11 +732,16 @@ class StepHandlerRegistry:
         goes to side A, side B, or "shared" — see ``_fact_side`` for the
         precedence (the fact's own words, then comparative pronouns, then
         the source title it was extracted from), plus a fourth, semantic
-        level (Run 36): a fact none of those could attribute is compared
-        by local vector against each side's already-attributed facts —
-        so "It is fast and cheap." from a neutral source lands on side A
-        because it shares side A's vocabulary, while a fact naming both
-        sides, or sharing nothing distinctive, honestly stays shared.
+        level: a fact none of those could attribute is compared by vector
+        against each side's already-attributed facts — API embeddings
+        (``gemini-embedding-001``) when the registry has an embedder, so
+        synonyms and stems match too ("It is inexpensive." lands on the
+        "cheap" side, "carefully" on the "careful" side), falling back to
+        the offline local vectors when the API is unavailable or any
+        profile fails to embed — so "It is fast and cheap." from a
+        neutral source lands on side A because it shares side A's
+        vocabulary, while a fact naming both sides, or sharing nothing
+        distinctive, honestly stays shared.
         Standalone (no prior facts) it gathers the facts itself, like
         ``_extract_facts`` does.
         Confidence is lower when one side has nothing to say — a one-sided
@@ -670,13 +768,37 @@ class StepHandlerRegistry:
             # Profiles are built from the facts levels 1–3 already
             # attributed — the semantic pass only runs when there is
             # evidence to match against, and a fact both levels named
-            # ("both") never reaches this pass.
-            profile_a = _side_profile([f["fact"] for f in side_a])
-            profile_b = _side_profile([f["fact"] for f in side_b])
+            # ("both") never reaches this pass. The API path is tried
+            # first: one HTTPS call per text (profiles + each
+            # unattributed fact), thresholds calibrated on the real API
+            # (see the comment above ``_API_SEMANTIC_MARGIN``). If the
+            # API fails for a side that HAS facts, the whole pass falls
+            # back to the local vectors — never a half-API profile that
+            # would score the failed side 0.0 and hand its facts to the
+            # other side. A side with no facts legitimately has no
+            # profile on either path and scores 0.0, as before. A single
+            # fact the API cannot embed stays shared (no evidence for
+            # that fact, not a wrong attribution).
+            embed_fn = self._resolve_embed_fn()
+            profile_a = _side_profile([f["fact"] for f in side_a], embed_fn)
+            profile_b = _side_profile([f["fact"] for f in side_b], embed_fn)
+            if embed_fn is not None and ((side_a and profile_a is None) or (side_b and profile_b is None)):
+                embed_fn = None
+                profile_a = _side_profile([f["fact"] for f in side_a])
+                profile_b = _side_profile([f["fact"] for f in side_b])
             tokens_a = _profile_tokens([f["fact"] for f in side_a])
             tokens_b = _profile_tokens([f["fact"] for f in side_b])
             for record in unattributed:
-                side = _semantic_side(record["fact"], profile_a, profile_b, tokens_a, tokens_b)
+                side = _semantic_side(
+                    record["fact"],
+                    profile_a,
+                    profile_b,
+                    tokens_a,
+                    tokens_b,
+                    embed_fn=embed_fn,
+                    min_sim=_API_SEMANTIC_MIN_SIM if embed_fn is not None else _SEMANTIC_MIN_SIM,
+                    margin=_API_SEMANTIC_MARGIN if embed_fn is not None else _SEMANTIC_MARGIN,
+                )
                 {"a": side_a, "b": side_b, "shared": shared}[side].append(record)
         return {
             "confidence": 0.7 if side_a and side_b else 0.5,
