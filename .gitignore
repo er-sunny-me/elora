@@ -4,5 +4,6 @@
 __pycache__/
 *.pyc
 jarvis-wake-models.zip
+logs/
 web/node_modules/
 web/tsconfig.tsbuildinfo

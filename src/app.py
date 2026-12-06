@@ -7,6 +7,7 @@ import hashlib
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
+import logging
 import mimetypes
 import os
 import socket
@@ -64,7 +65,10 @@ from src.core.workspace_manager import (
     save_intelligence_snapshot_files,
 )
 
-from src.core.paths import AVATAR_2D_DIR, WEB_DIST_DIR
+from src.core.paths import AVATAR_2D_DIR, REPO_ROOT, WEB_DIST_DIR
+from src.intelligence.hooks import HookRegistry
+
+logger = logging.getLogger(__name__)
 
 LEGACY_SETTINGS_PATH = os.path.join(os.path.expanduser("~"), ".gema_pc", "settings.json")
 LEGACY_ROSE_SETTINGS_PATH = os.path.join(os.path.expanduser("~"), ".rose_pc", "settings.json")
@@ -480,6 +484,15 @@ class RosePcBackend:
             on_update=lambda: self._broadcast({"type": "intelligence_changed"}),
             workspace_root=self.workspace_info.get("root"),
         )
+        # Lifecycle hooks (Run 71, OpenClaw internal hooks): the bundled
+        # hooks/ directory loads at boot; a discovery/loading fault is
+        # logged and never breaks boot — a hook is an extension, not a
+        # dependency. Hook file output goes to <repo>/logs (gitignored).
+        self.hooks = HookRegistry(log_dir=str(REPO_ROOT / "logs"))
+        try:
+            self.hooks.discover()
+        except Exception:
+            logger.exception("Hook discovery failed at boot")
         self.memory_store.intelligence_engine = self.intelligence
         self.consolidator = MemoryConsolidatorAgent(
             memory_store=self.memory_store,
@@ -1366,6 +1379,10 @@ class RosePcBackend:
                 return
             self._append_log("Wake", f"{word} detected ({int(score * 100)}%)", kind="system")
             self._broadcast({"type": "wake_detected", "word": word, "score": score})
+            self._dispatch_hook(
+                "wake:detected",
+                {"trigger": word, "source": "pc-mic" if client_id is None else "browser"},
+            )
             res = self.start_session(client_id)
         if not res.get("ok"):
             self._append_log("Wake", f"Could not start session: {res.get('error')}", kind="system")
@@ -2185,6 +2202,30 @@ class RosePcBackend:
 
         threading.Thread(target=_job, daemon=True, name="RoseMemoryConsolidator").start()
 
+    def _dispatch_hook(self, event: str, payload: Optional[Dict[str, Any]] = None) -> None:
+        """Fire a lifecycle event at the hook registry (Run 71, OpenClaw
+        internal hooks).
+
+        Hooks run synchronously in this thread and the registry already
+        isolates a failing handler — this extra try/except is belt and
+        braces so a hook can never break a session, a reply, or boot.
+        """
+        try:
+            self.hooks.dispatch(event, payload or {})
+        except Exception:
+            logger.exception("Hook dispatch failed for event %s", event)
+
+    def list_hooks(self) -> Dict[str, Any]:
+        """The installed hook catalog (Run 71): summaries, load errors,
+        and stats — the dashboard's view of what reacts to lifecycle
+        events. No HTTP route yet (same as Run 70 skills)."""
+        return {
+            "ok": True,
+            "hooks": self.hooks.list(),
+            "errors": dict(self.hooks.errors),
+            "stats": self.hooks.get_stats(),
+        }
+
     def start_session(self, client_id=None, allow_pc_audio: bool = False) -> Dict[str, Any]:
         with self._lock:
             return self._start_session_locked(client_id, allow_pc_audio=allow_pc_audio)
@@ -2221,6 +2262,10 @@ class RosePcBackend:
 
         self._session_thread = threading.Thread(target=run_loop, daemon=True, name="RoseGeminiLiveThread")
         self._session_thread.start()
+        self._dispatch_hook(
+            "session:start",
+            {"mode": "voice", "owner": "pc-audio" if allow_pc_audio else "dashboard"},
+        )
         return {"ok": True}
 
     def _schedule_self_stop(self, farewell: bool = True) -> None:
@@ -2263,6 +2308,7 @@ class RosePcBackend:
         # (mic mode only). A mic that won't open just logs it.
         self._start_wake_listening()
         self._trigger_consolidation_bg(reason="voice_session_end")
+        self._dispatch_hook("session:end", {"mode": "voice"})
         return {"ok": True}
 
     def toggle_voice_from_hud(self) -> Dict[str, Any]:
@@ -2293,6 +2339,12 @@ class RosePcBackend:
         clean = (text or "").strip()
         if not clean:
             return {"ok": False, "error": "Empty message"}
+        mode = (
+            "gemini_live"
+            if self.live_client.is_connected
+            else (str(getattr(self.settings, "non_voice_provider", "mercury") or "mercury").strip().lower() or "mercury")
+        )
+        self._dispatch_hook("message:received", {"text": clean, "mode": mode})
         if self.live_client.is_connected:
             self._new_voice_request()
             self._append_log("You", clean, kind="chat")
@@ -2343,6 +2395,7 @@ class RosePcBackend:
                 else:
                     self.memory_store.update_task(task_id, "answered", reply[:1000])
                     self._append_log(f"Rose ({used})", reply, kind="chat")
+                    self._dispatch_hook("message:replied", {"reply": reply, "mode": provider_key})
                     self._record_exchange(text, reply, f"provider:{used}", "chat_batch")
             except Exception as exc:
                 self.memory_store.update_task(task_id, "failed", str(exc))
@@ -2448,6 +2501,7 @@ class RosePcBackend:
                 self._text_history.append({"role": "assistant", "content": reply})
                 self._append_log("Rose (Mercury)", reply, kind="chat")
                 self._text_history = self._text_history[-8:]
+                self._dispatch_hook("message:replied", {"reply": reply, "mode": "mercury"})
                 self.memory_store.update_task(run_id, "answered", reply)
                 if getattr(self, "intelligence", None) is not None:
                     self.intelligence.observe(source="mercury_task", content=text, success=True)
