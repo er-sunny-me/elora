@@ -1,10 +1,12 @@
 import { useEffect, useState } from "react";
 import { Mic, RefreshCw, Save, Shield, Sliders } from "lucide-react";
 import { api } from "../api";
+import { McpPanel } from "./McpPanel";
 import type { BrowserMicDevice } from "../audio/webAudioEngine";
 import type {
   ChromeProfileInfo,
   EnvSources,
+  McpServersOverview,
   PcAgentInfo,
   PcSettings,
   ProviderModelsStatus,
@@ -17,6 +19,8 @@ interface SettingsPanelProps {
   envSources: EnvSources;
   providerStatus?: ProviderModelsStatus | null;
   onProviderStatus?: (ps: ProviderModelsStatus) => void;
+  mcpServers?: McpServersOverview | null;
+  onMcpUpdated?: (ov: McpServersOverview) => void;
   browserMics: BrowserMicDevice[];
   chromeProfiles: ChromeProfileInfo[];
   pcAgents: PcAgentInfo[];
@@ -37,6 +41,8 @@ export function SettingsPanel({
   envSources,
   providerStatus,
   onProviderStatus,
+  mcpServers,
+  onMcpUpdated,
   browserMics,
   chromeProfiles,
   pcAgents,
@@ -474,6 +480,14 @@ export function SettingsPanel({
             />
             Screen Vision (Stream PC screenshots to Gemini Live)
           </label>
+          <label className="toggle-row">
+            <input
+              type="checkbox"
+              checked={draft.click_overlay_enabled !== false}
+              onChange={(e) => setDraft({ ...draft, click_overlay_enabled: e.target.checked })}
+            />
+            Click Highlight Ring (On-screen cyan/rose target flash at mouse clicks)
+          </label>
           <label className="form-group">
             Approval level
             <select className="select-field" value={draft.approval_level}
@@ -894,6 +908,12 @@ export function SettingsPanel({
               ))}
           </div>
         </div>
+
+        <McpPanel
+          mcpServers={mcpServers}
+          onMcpUpdated={onMcpUpdated || (() => {})}
+          onToast={onToast}
+        />
 
         <button
           type="button"

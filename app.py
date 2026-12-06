@@ -44,6 +44,8 @@ from inception_client import (
     InceptionPcClient,
     fetch_inception_models,
 )
+from click_overlay import ClickHighlightOverlay
+from mcp_client import McpClientManager
 from memory_store import MemoryVectorStore
 from pc_controller import PcController
 from vault_manager import BlindPasswordVault, decrypt_secret_at_rest, encrypt_secret_at_rest
@@ -447,7 +449,9 @@ class RosePcBackend:
         self._local_speaker_failed = False
         self._running = True
 
-        self.live_client = GeminiLivePcClient()
+        self.live_client = GeminiLivePcClient(
+            tools_getter=lambda: self.controller.get_tool_declarations() if getattr(self, "controller", None) else None
+        )
         self.inception_client = InceptionPcClient()
         self.memory_store = MemoryVectorStore(api_key_getter=lambda: self.settings.api_key)
         self.audio_engine = PcAudioEngine(
@@ -479,6 +483,12 @@ class RosePcBackend:
             on_update=self._on_multi_agent_update,
         )
         self.vault = BlindPasswordVault(self.memory_store)
+        self.click_overlay = ClickHighlightOverlay(
+            enabled_getter=lambda: getattr(self.settings, "click_overlay_enabled", True),
+        )
+        self.mcp_manager = McpClientManager(
+            on_change=lambda: self._broadcast({"type": "mcp_changed", "mcpServers": self.mcp_manager.list_servers()}),
+        )
         self.controller = PcController(
             should_send_screenshots=lambda: self.settings.send_screenshots,
             send_video_frame=self._emit_vision_frame,
@@ -498,6 +508,8 @@ class RosePcBackend:
             intelligence_engine=self.intelligence,
             multi_agent_coordinator=self.multi_agent,
             vault_manager=self.vault,
+            mcp_manager=self.mcp_manager,
+            click_overlay=self.click_overlay,
         )
         self.multi_agent.controller = self.controller
         self.cron_scheduler = PcCronScheduler(
@@ -1531,6 +1543,7 @@ class RosePcBackend:
         threading.Thread(target=self._telemetry_loop, daemon=True, name="RoseTelemetryLoop").start()
         threading.Thread(target=self._vision_loop, daemon=True, name="RoseVisionLoop").start()
         threading.Thread(target=self._start_browser_dashboard_bg, daemon=True, name="RoseBrowserDash").start()
+        threading.Thread(target=self.mcp_manager.connect_enabled, daemon=True, name="RoseMcpConnect").start()
         # Idle wake listening on the PC mic (mic mode only) — no
         # browser tab needed to wake Rose. A mic that won't open just
         # logs it; browser-mic wake still works.
@@ -2040,6 +2053,7 @@ class RosePcBackend:
                 ).get("allDetected", []),
                 "intelligenceOverview": self.intelligence.get_overview(),
                 "multiAgent": self.multi_agent.get_overview(),
+                "mcpServers": self.mcp_manager.list_servers(),
                 "vaultEntries": self.vault.list_entries_blind(),
                 "activeInput": self.audio_engine.active_input_label,
                 "activeOutput": self.audio_engine.active_output_label,
@@ -2291,6 +2305,7 @@ class RosePcBackend:
                     prior_history=self._text_history[-8:],
                     reasoning_effort=self.settings.mercury_reasoning_effort,
                     cancelled=cancel.is_set,
+                    declarations=self.controller.get_tool_declarations(),
                 )
                 if cancel.is_set():
                     raise InterruptedError("Task stopped")
@@ -2544,6 +2559,9 @@ def make_http_handler(backend: RosePcBackend):
                 force = (qs.get("refresh") or ["0"])[0] in ("1", "true", "yes")
                 self._send_json(200, {"ok": True, **backend.get_provider_models_status(force=force)})
                 return
+            if path == "/api/mcp/servers":
+                self._send_json(200, {"ok": True, **backend.mcp_manager.list_servers()})
+                return
 
             self._serve_static(path)
 
@@ -2725,13 +2743,37 @@ def make_http_handler(backend: RosePcBackend):
                 else:
                     pkg = {}
                     prompt_to_run = raw_obj
+                contenders = body.get("contenders") if isinstance(body.get("contenders"), list) else None
                 rec = backend.multi_agent.run(
                     prompt_to_run,
                     mode=str(body.get("mode") or backend.multi_agent.config.execution_mode),
                     voice_enhanced=pkg,
                     background=bool(body.get("background", True)),
+                    contenders=contenders,
                 )
                 self._send_json(200, {"ok": True, "run": rec})
+                return
+
+            if path == "/api/mcp/servers":
+                try:
+                    connect_now = bool(body.get("connect", True))
+                    res = backend.mcp_manager.upsert_server(body, connect=connect_now)
+                    self._send_json(200, {"ok": True, **res})
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+
+            if path == "/api/mcp/servers/toggle":
+                sid = str(body.get("id") or "").strip()
+                action = str(body.get("action") or "connect").strip().lower()
+                if not sid:
+                    self._send_json(400, {"ok": False, "error": "id is required."})
+                    return
+                if action in ("disconnect", "stop", "off"):
+                    res = backend.mcp_manager.disconnect_server(sid)
+                else:
+                    res = backend.mcp_manager.connect_server(sid)
+                self._send_json(200 if res.get("ok") else 400, res)
                 return
 
             if path == "/api/multi-agent/cancel":
@@ -3009,6 +3051,17 @@ def make_http_handler(backend: RosePcBackend):
             if path == "/api/commands":
                 backend.clear_commands()
                 self._send_json(200, {"ok": True})
+                return
+            if path == "/api/mcp/servers" or path.startswith("/api/mcp/servers/"):
+                qs = urllib.parse.parse_qs(parsed.query)
+                sid = (qs.get("id") or [""])[0].strip()
+                if not sid and path.startswith("/api/mcp/servers/"):
+                    sid = path.rsplit("/", 1)[-1].strip()
+                if not sid:
+                    self._send_json(400, {"ok": False, "error": "id is required."})
+                    return
+                res = backend.mcp_manager.delete_server(sid)
+                self._send_json(200 if res.get("ok") else 404, res)
                 return
 
             if path.startswith("/api/memories/"):

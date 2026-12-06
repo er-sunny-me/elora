@@ -1,20 +1,32 @@
 import {
+  ArrowRight,
   Bot,
   CheckCircle2,
   Clock3,
   Code2,
   Cpu,
+  Crown,
   FlaskConical,
   GitBranch,
   Loader2,
+  RefreshCw,
   RotateCcw,
   Scale,
   Search,
   ShieldCheck,
   Square,
+  Swords,
   XCircle,
 } from "lucide-react";
 import type { MultiAgentMode, MultiAgentRun, MultiAgentTask } from "../types";
+
+export const BATTLE_CONTENDER_OPTIONS: { id: string; label: string }[] = [
+  { id: "codex_cli", label: "Codex Auth" },
+  { id: "opencode_cli", label: "OpenCode CLI" },
+  { id: "openrouter", label: "OpenRouter" },
+  { id: "mercury", label: "Mercury" },
+  { id: "gemini_flash", label: "Gemini Flash" },
+];
 
 export const MODE_LABELS: Record<MultiAgentMode, { label: string; hint: string }> = {
   auto: {
@@ -27,15 +39,15 @@ export const MODE_LABELS: Record<MultiAgentMode, { label: string; hint: string }
   },
   multi_agent: {
     label: "Multi-Agent Team",
-    hint: "Dependent pipeline: Research -> Coding -> Testing (self-repair) -> Judge.",
+    hint: "Dependent pipeline: Research -> Coding <-> Testing -> Judge.",
   },
   multi_task: {
     label: "Multi-Task Parallel",
     hint: "Independent tasks run concurrently side-by-side without waiting.",
   },
   multi_model: {
-    label: "Multi-Model Judge",
-    hint: "Runs multiple free models in parallel and Judge picks the best verified output.",
+    label: "Provider Battle",
+    hint: "Runs chosen models/providers side-by-side in parallel and Judge crowns the winner!",
   },
 };
 
@@ -46,6 +58,7 @@ function roleMeta(role: string) {
   if (r === "testing") return { title: "Testing", tone: "amber", Icon: FlaskConical };
   if (r === "review") return { title: "Review", tone: "violet", Icon: ShieldCheck };
   if (r === "judge") return { title: "Judge", tone: "emerald", Icon: Scale };
+  if (r === "contender") return { title: "Contender", tone: "sky", Icon: Swords };
   return { title: role || "Agent", tone: "slate", Icon: Bot };
 }
 
@@ -116,7 +129,7 @@ export function SpawnedWorkerStrip({ runs, onOpenTasks, compact = false }: Spawn
         <div className="swarm-worker-pill is-done">
           <Cpu size={12} />
           <span>Supervisor</span>
-          <span className="swarm-worker-sub">Gemini Live</span>
+          <span className="swarm-worker-sub">Orchestrator</span>
         </div>
         {activeRun.tasks.map((t) => {
           const rm = roleMeta(t.assignedAgent);
@@ -141,6 +154,164 @@ export function SpawnedWorkerStrip({ runs, onOpenTasks, compact = false }: Spawn
   );
 }
 
+function AnimatedPipelineFlow({ run }: { run: MultiAgentRun }) {
+  const hasRepairEdge =
+    run.tasks.some((t) => t.assignedAgent === "coding") &&
+    run.tasks.some((t) => t.assignedAgent === "testing");
+  const isRepairGlowing = run.tasks.some(
+    (t) =>
+      (t.assignedAgent === "testing" || t.assignedAgent === "coding") &&
+      (t.status === "RUNNING" || (t.resourceUsage?.modelCalls || 0) > 1)
+  );
+
+  return (
+    <div className="pipeline-flow" aria-label="Animated Agent Flow">
+      <div className="pipeline-node is-done tone-sky">
+        <Cpu size={12} />
+        <span>Supervisor</span>
+      </div>
+      {run.tasks.map((t, idx) => {
+        const rm = roleMeta(t.assignedAgent);
+        const sm = statusMeta(t.status);
+        const RoleIcon = rm.Icon;
+        const StatusIcon = sm.Icon;
+        const isActiveEdge =
+          t.status === "RUNNING" ||
+          t.status === "COMPLETED" ||
+          (idx > 0 && run.tasks[idx - 1]?.status === "COMPLETED");
+        const showRepairLoop =
+          hasRepairEdge &&
+          t.assignedAgent === "testing" &&
+          idx > 0 &&
+          run.tasks[idx - 1]?.assignedAgent === "coding";
+
+        return (
+          <div key={t.taskId} className="pipeline-step-group">
+            <span
+              className={`pipeline-arrow ${
+                t.status === "RUNNING"
+                  ? "is-flowing"
+                  : isActiveEdge
+                  ? "is-lit"
+                  : ""
+              }`}
+              title={showRepairLoop ? "Coding <-> Testing Self-Repair Loop" : "Next pipeline stage"}
+            >
+              {showRepairLoop ? (
+                <RefreshCw size={11} className={isRepairGlowing ? "spin-icon" : ""} />
+              ) : (
+                <ArrowRight size={12} />
+              )}
+            </span>
+            <div
+              className={`pipeline-node ${sm.cls} tone-${rm.tone}`}
+              title={`${rm.title} (${t.assignedModelId || t.assignedModel}) — ${sm.label}`}
+            >
+              <RoleIcon size={12} />
+              <span>{rm.title}</span>
+              <StatusIcon size={11} className={t.status === "RUNNING" ? "spin-icon" : ""} />
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function ProviderBattleArena({ run, compact }: { run: MultiAgentRun; compact?: boolean }) {
+  const contenders = run.tasks.filter((t) => t.assignedAgent !== "judge");
+  const judgeTask = run.tasks.find((t) => t.assignedAgent === "judge");
+  const battleMeta = run.result?.battle;
+  const winnerTaskId =
+    battleMeta?.winnerTaskId || judgeTask?.output?.winnerTaskId || "";
+  const winnerProvider =
+    battleMeta?.winnerProvider || judgeTask?.output?.winnerProvider || "";
+
+  return (
+    <div className="battle-arena">
+      <div className="battle-arena-head">
+        <div className="battle-arena-title">
+          <Swords size={13} />
+          <span>Provider Battle Arena ({contenders.length} contenders racing live)</span>
+        </div>
+        {winnerProvider && (
+          <span className="battle-crown-pill">
+            <Crown size={12} />
+            Winner: {winnerProvider}
+          </span>
+        )}
+      </div>
+
+      <div className={`battle-arena-grid ${compact ? "compact" : ""}`}>
+        {contenders.map((t) => {
+          const sm = statusMeta(t.status);
+          const StatusIcon = sm.Icon;
+          const isWinner =
+            (winnerTaskId && t.taskId === winnerTaskId) ||
+            (!!winnerProvider &&
+              (t.assignedModel === winnerProvider ||
+                t.assignedModelId === winnerProvider));
+          const pct =
+            t.status === "COMPLETED" || t.status === "FAILED" || t.status === "CANCELLED"
+              ? 100
+              : Math.max(10, Number(t.progress || 0));
+
+          return (
+            <div
+              key={t.taskId}
+              className={`battle-contender-card ${sm.cls} ${isWinner ? "is-winner" : ""}`}
+            >
+              <div className="battle-contender-top">
+                <div className="battle-contender-model">
+                  {isWinner && <Crown size={13} className="battle-crown-icon" />}
+                  <div>
+                    <div className="worker-role-name">{t.assignedModel}</div>
+                    {t.assignedModelId && t.assignedModelId !== t.assignedModel && (
+                      <div className="worker-model-name">{t.assignedModelId}</div>
+                    )}
+                  </div>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
+                  {t.resourceUsage?.latencyMs ? (
+                    <span className="battle-speed-tag">{t.resourceUsage.latencyMs}ms</span>
+                  ) : null}
+                  <span className={`worker-status-pill ${sm.cls}`}>
+                    <StatusIcon size={10} className={t.status === "RUNNING" ? "spin-icon" : ""} />
+                    {sm.label}
+                  </span>
+                </div>
+              </div>
+
+              <div className="worker-progress-track">
+                <div className={`worker-progress-bar ${sm.cls}`} style={{ width: `${pct}%` }} />
+              </div>
+
+              {t.output?.summary && (
+                <div className="battle-contender-output">{t.output.summary}</div>
+              )}
+              {t.error && <div className="worker-node-error">{t.error}</div>}
+            </div>
+          );
+        })}
+      </div>
+
+      {judgeTask && (
+        <div className={`battle-judge-bar ${statusMeta(judgeTask.status).cls}`}>
+          <Scale size={13} />
+          <div>
+            <strong>Judge ({judgeTask.assignedModel}): </strong>
+            {judgeTask.status === "RUNNING"
+              ? "Evaluating outputs side-by-side..."
+              : judgeTask.status === "WAITING_FOR_DEPENDENCY"
+              ? "Waiting for contenders to finish..."
+              : battleMeta?.summary || judgeTask.output?.summary || judgeTask.error || "Judged"}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 interface AgentRunCardProps {
   run: MultiAgentRun;
   onCancel?: (runId: string) => void;
@@ -152,6 +323,10 @@ export function AgentRunCard({ run, onCancel, onResume, compact = false }: Agent
   const modeInfo = MODE_LABELS[run.mode];
   const isRunning = run.status === "RUNNING" || run.status === "QUEUED";
   const canResume = run.status === "FAILED" || run.status === "PARTIAL" || run.status === "CANCELLED";
+  const isBattle =
+    run.mode === "multi_model" ||
+    Boolean(run.result?.battle) ||
+    run.tasks.some((t) => t.assignedAgent === "contender");
 
   return (
     <article className={`swarm-run-card status-${run.status.toLowerCase()}`}>
@@ -162,7 +337,7 @@ export function AgentRunCard({ run, onCancel, onResume, compact = false }: Agent
             {run.status}
           </span>
           <span className="swarm-mode-tag">
-            <GitBranch size={11} />
+            {isBattle ? <Swords size={11} /> : <GitBranch size={11} />}
             {modeInfo?.label || run.mode}
           </span>
           {run.result?.modelCalls !== undefined && (
@@ -195,11 +370,18 @@ export function AgentRunCard({ run, onCancel, onResume, compact = false }: Agent
 
       <div className="swarm-run-objective">{run.objective}</div>
 
-      <div className={`swarm-workers-grid ${compact ? "compact" : ""}`}>
-        {run.tasks.map((t) => (
-          <SpawnedWorkerTile key={t.taskId} task={t} compact={compact} />
-        ))}
-      </div>
+      {isBattle ? (
+        <ProviderBattleArena run={run} compact={compact} />
+      ) : (
+        <>
+          <AnimatedPipelineFlow run={run} />
+          <div className={`swarm-workers-grid ${compact ? "compact" : ""}`}>
+            {run.tasks.map((t) => (
+              <SpawnedWorkerTile key={t.taskId} task={t} compact={compact} />
+            ))}
+          </div>
+        </>
+      )}
 
       {run.result?.voiceSummary && (
         <div className="swarm-voice-summary">

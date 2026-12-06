@@ -1,8 +1,8 @@
 import { useState } from "react";
-import { Cpu, GitBranch, Layers, ListChecks, Play, ShieldCheck, Square, Trash2 } from "lucide-react";
+import { Cpu, GitBranch, Layers, ListChecks, Play, ShieldCheck, Square, Swords, Trash2 } from "lucide-react";
 import { api } from "../api";
 import { ExecutionPanel } from "./ExecutionPanel";
-import { AgentRunCard, MODE_LABELS, SpawnedWorkerStrip } from "./AgentSwarmView";
+import { AgentRunCard, BATTLE_CONTENDER_OPTIONS, MODE_LABELS, SpawnedWorkerStrip } from "./AgentSwarmView";
 import { ProviderSelector } from "./ProviderSelector";
 import type {
   MultiAgentMode,
@@ -53,6 +53,12 @@ export function TaskPanel({
   const [prompt, setPrompt] = useState("");
   const [maObjective, setMaObjective] = useState("");
   const [maRunning, setMaRunning] = useState(false);
+  const [battleContenders, setBattleContenders] = useState<string[]>([
+    "codex_cli",
+    "opencode_cli",
+    "openrouter",
+    "mercury",
+  ]);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
   const [confirmClear, setConfirmClear] = useState(false);
@@ -63,6 +69,18 @@ export function TaskPanel({
   const maRuns = multiAgent?.runs || [];
   const activeModeKey = (maCfg?.executionMode || "auto") as MultiAgentMode;
   const installedAgents = (pcAgents || []).filter((a) => a.installed);
+
+  const toggleContender = (id: string) => {
+    setBattleContenders((prev) =>
+      prev.includes(id)
+        ? prev.length > 2
+          ? prev.filter((x) => x !== id)
+          : prev
+        : prev.length < 4
+        ? [...prev, id]
+        : [...prev.slice(1), id]
+    );
+  };
 
   async function handleRunMultiAgent(overrideText?: string, overrideMode?: MultiAgentMode) {
     const clean = (overrideText ?? maObjective).trim();
@@ -75,6 +93,7 @@ export function TaskPanel({
         mode: targetMode,
         background: true,
         enhance: true,
+        contenders: targetMode === "multi_model" ? battleContenders : undefined,
       });
       if (overrideText === undefined) setMaObjective("");
       onToast?.("info", `Spawned ${MODE_LABELS[targetMode]?.label || targetMode} DAG run.`);
@@ -183,8 +202,41 @@ export function TaskPanel({
           >
             <Layers size={12} /> Quick Test: Multi-Task
           </button>
+          <button
+            type="button"
+            className="chip chip-accent"
+            disabled={maRunning}
+            onClick={() =>
+              void handleRunMultiAgent(
+                "Compare fastest reliable approaches to write a Python health-check script with retry",
+                "multi_model"
+              )
+            }
+          >
+            <Swords size={12} /> Quick Test: Provider Battle
+          </button>
         </div>
       </div>
+
+      {activeModeKey === "multi_model" && (
+        <div className="contender-bar">
+          <span className="contender-label">Battle Contenders (2-4):</span>
+          {BATTLE_CONTENDER_OPTIONS.map((opt) => {
+            const picked = battleContenders.includes(opt.id);
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                className={`contender-chip ${picked ? "picked" : ""}`}
+                onClick={() => toggleContender(opt.id)}
+              >
+                {picked ? "✓ " : "+ "}
+                {opt.label}
+              </button>
+            );
+          })}
+        </div>
+      )}
 
       {installedAgents.length > 0 && (
         <div className="external-open-row">

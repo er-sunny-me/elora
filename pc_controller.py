@@ -24,6 +24,7 @@ import agent_caller
 from approval import ApprovalAudit, ApprovalDialog, needs_approval
 import research_helper
 from browser_provider import BrowserProvider
+from click_overlay import ClickHighlightOverlay
 from desktop_provider import DesktopProvider
 from vault_manager import BlindPasswordVault
 from workspace_manager import get_workspace_paths, save_hermes_report
@@ -813,7 +814,12 @@ PC_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
             "properties": {
                 "rawRequest": {"type": "STRING", "description": "Original user request or voice utterance."},
                 "enhancedPrompt": {"type": "STRING", "description": "Clear, detailed, context-rich prompt crafted for the downstream agents."},
-                "executionMode": {"type": "STRING", "description": "auto (default), single, multi_agent, multi_task, or multi_model"},
+                "executionMode": {"type": "STRING", "description": "auto (default), single, multi_agent, multi_task, or multi_model (Provider Battle)"},
+                "contenders": {
+                    "type": "ARRAY",
+                    "items": {"type": "STRING"},
+                    "description": "Optional provider IDs for multi_model Provider Battle (e.g. ['codex_cli', 'opencode_cli', 'openrouter', 'mercury']).",
+                },
                 "workingDir": {"type": "STRING", "description": "Optional project/workspace directory path."},
                 "acceptanceCriteria": {
                     "type": "ARRAY",
@@ -863,6 +869,8 @@ class PcController:
         intelligence_engine: Any = None,
         multi_agent_coordinator: Any = None,
         vault_manager: Any = None,
+        mcp_manager: Any = None,
+        click_overlay: Optional[Any] = None,
         approval_level=None,
         on_progress=None,
         on_command_stream: Optional[Callable[[str, str], None]] = None,
@@ -901,6 +909,8 @@ class PcController:
         self.intelligence = intelligence_engine
         self.multi_agent = multi_agent_coordinator
         self.vault = vault_manager or (BlindPasswordVault(memory_store) if memory_store is not None else None)
+        self.mcp_manager = mcp_manager
+        self.click_overlay = click_overlay if click_overlay is not None else ClickHighlightOverlay(enabled=bool(visible_shell))
         self._start_apps_cache: List[Tuple[str, str]] = []
         self._start_apps_ts = 0.0
         self._ocr_lock = threading.Lock()
@@ -1223,6 +1233,7 @@ class PcController:
             }
         cx, cy = best_line["cx"], best_line["cy"]
         btn = "right" if right_click else "left"
+        self._flash_click(cx, cy, label=f"Click: {q}", button=btn)
         ok, err, attempts = self._retry_ui(
             lambda: pyautogui.click(x=cx, y=cy, clicks=2 if double_click else 1, button=btn),
             "click_screen_text",
@@ -1407,6 +1418,7 @@ class PcController:
                     return {"ok": False, "error": "Control changed. Inspect the current screen before clicking."}
                 cx, cy = target["center"]
                 btn = "right" if right else "left"
+                self._flash_click(cx, cy, label=str(target.get("name") or query or "Element"), button=btn)
                 _before_names = {str(e.get("name") or "") for e in fresh}
                 try:
                     _before_title = self.get_active_window_title() or ""
@@ -1449,6 +1461,7 @@ class PcController:
                     y = int(raw_y)
                 button = str(args.get("button", "left")).lower()
                 clicks = int(args.get("clicks", 1))
+                self._flash_click(x, y, label="Double Click" if clicks > 1 else ("Right Click" if button == "right" else "Click"), button=button)
                 try:
                     _before_title = self.get_active_window_title() or ""
                 except Exception:
@@ -2116,11 +2129,15 @@ class PcController:
                     acceptance_criteria=criteria,
                 )
                 voice_pkg["enhancedPrompt"] = enhanced_text
+                contenders = args.get("contenders")
+                if not isinstance(contenders, list):
+                    contenders = None
                 run_rec = self.multi_agent.run(
                     enhanced_text,
                     mode=str(args.get("executionMode") or "auto"),
                     voice_enhanced=voice_pkg,
                     background=bool(args.get("background", False)),
+                    contenders=contenders,
                 )
                 status = str(run_rec.get("status") or "")
                 is_ok = status in ("COMPLETED", "RUNNING", "PARTIAL")
@@ -2160,6 +2177,9 @@ class PcController:
                 if self.on_stop_session is not None:
                     self.on_stop_session(farewell)
                 return {"ok": True, "stopping": True, "farewell": farewell}
+
+            if name.startswith("mcp__") and self.mcp_manager is not None:
+                return self.mcp_manager.call_tool(name, args)
 
             return {"ok": False, "error": f"Unknown tool: {name}"}
         except subprocess.TimeoutExpired as e:
@@ -2407,13 +2427,40 @@ class PcController:
             except Exception:
                 pass
 
+    def _flash_click(self, x: int, y: int, label: str = "", button: str = "left") -> None:
+        overlay = getattr(self, "click_overlay", None)
+        if overlay is not None:
+            try:
+                overlay.show_click(x, y, label=label, button=button)
+            except Exception:
+                pass
+
+    def get_tool_declarations(self) -> List[Dict[str, Any]]:
+        decls = list(PC_TOOL_DECLARATIONS)
+        if getattr(self, "mcp_manager", None) is not None:
+            try:
+                decls.extend(self.mcp_manager.get_tool_declarations())
+            except Exception:
+                pass
+        return decls
+
     def close(self) -> None:
-        """Close persistent PowerShell sessions cleanly."""
+        """Close persistent PowerShell sessions, MCP servers, and overlay cleanly."""
         with self._ps_lock:
             sessions = list(self._ps_sessions.values())
             self._ps_sessions.clear()
         for sess in sessions:
             self._cleanup_ps_session(sess)
+        if getattr(self, "mcp_manager", None) is not None:
+            try:
+                self.mcp_manager.close_all()
+            except Exception:
+                pass
+        if getattr(self, "click_overlay", None) is not None:
+            try:
+                self.click_overlay.close()
+            except Exception:
+                pass
 
     def _cleanup_ps_session(self, sess: Dict[str, Any]) -> None:
         try:

@@ -251,6 +251,7 @@ class PcSettings:
     # into the PC mic. While she speaks the mic is held, so barge-in
     # by voice doesn't work in this mode (dashboard stop still does).
     local_mic_input: bool = False
+    click_overlay_enabled: bool = True
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -299,6 +300,7 @@ class PcSettings:
             mic_noise_gate=float(data.get("mic_noise_gate", 0.0) or 0.0),
             local_speaker_playback=bool(data.get("local_speaker_playback", True)),
             local_mic_input=bool(data.get("local_mic_input", False)),
+            click_overlay_enabled=bool(data.get("click_overlay_enabled", True)),
         )
 
     def with_env_overrides(self, env_path: str = ENV_PATH) -> "PcSettings":
@@ -334,11 +336,12 @@ def fetch_live_models(api_key: str) -> List[str]:
 
 
 class GeminiLivePcClient:
-    def __init__(self):
+    def __init__(self, tools_getter: Optional[Callable[[], List[Dict[str, Any]]]] = None):
         self._ws: Optional[Any] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._setup_complete = False
         self._stop_requested = False
+        self.tools_getter = tools_getter or (lambda: list(PC_TOOL_DECLARATIONS))
 
         self.on_setup_complete: Optional[Callable[[], None]] = None
         self.on_audio_out: Optional[Callable[[bytes], None]] = None
@@ -495,7 +498,7 @@ How to Control the PC & Memory:
                     },
                     "inputAudioTranscription": {},
                     "outputAudioTranscription": {},
-                    "tools": [{"functionDeclarations": PC_TOOL_DECLARATIONS}],
+                    "tools": [{"functionDeclarations": self.tools_getter()}],
                 }
             }
             try:

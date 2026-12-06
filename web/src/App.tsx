@@ -3,6 +3,7 @@ import {
   Brain,
   Chrome,
   Cpu,
+  Crosshair,
   Database,
   ExternalLink,
   KeyRound,
@@ -70,6 +71,8 @@ export function App() {
     workspaceRoot,
     intelligenceOverview,
     multiAgent,
+    mcpServers,
+    setMcpServers,
     providerStatus,
     setProviderStatus,
     refreshIntelligence,
@@ -147,6 +150,25 @@ export function App() {
           ))}
         </select>
       )}
+      <button
+        type="button"
+        className={`btn ${settings.click_overlay_enabled !== false ? "btn-cyan" : "btn-ghost"}`}
+        style={{ padding: "5px 9px", fontSize: 12 }}
+        onClick={async () => {
+          const next = settings.click_overlay_enabled === false;
+          try {
+            const res = await api.saveSettings({ ...settings, click_overlay_enabled: next });
+            setSettings(res.settings);
+            pushToast("info", next ? "Click Highlight Ring ON" : "Click Highlight Ring OFF");
+          } catch (e) {
+            pushToast("error", e instanceof Error ? e.message : String(e));
+          }
+        }}
+        title="Toggle on-screen glowing click ring overlay for desktop clicks"
+      >
+        <Crosshair size={13} />
+        Click Ring {settings.click_overlay_enabled !== false ? "ON" : "OFF"}
+      </button>
       <button
         type="button"
         className={`btn ${cdpChromeConnected ? "btn-primary" : "btn-ghost"}`}
@@ -248,6 +270,8 @@ export function App() {
           envSources={envSources}
           providerStatus={providerStatus}
           onProviderStatus={setProviderStatus}
+          mcpServers={mcpServers}
+          onMcpUpdated={setMcpServers}
           browserMics={browserMics}
           chromeProfiles={chromeProfiles}
           pcAgents={pcAgents}

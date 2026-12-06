@@ -28,7 +28,7 @@ def _normalize_schema(schema: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
-def convert_pc_tools_to_openai() -> List[Dict[str, Any]]:
+def convert_pc_tools_to_openai(declarations: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
     return [
         {
             "type": "function",
@@ -38,7 +38,7 @@ def convert_pc_tools_to_openai() -> List[Dict[str, Any]]:
                 "parameters": _normalize_schema(d.get("parameters", {"type": "object", "properties": {}})),
             },
         }
-        for d in PC_TOOL_DECLARATIONS
+        for d in (declarations if declarations is not None else PC_TOOL_DECLARATIONS)
     ]
 
 
@@ -104,6 +104,7 @@ class InceptionPcClient:
         max_steps: int = 22,
         reasoning_effort: str = "high",
         cancelled: Callable[[], bool] = lambda: False,
+        declarations: Optional[List[Dict[str, Any]]] = None,
     ) -> str:
         key = api_key.strip()
         if not key:
@@ -131,7 +132,7 @@ class InceptionPcClient:
             messages.extend(prior_history)
         messages.append({"role": "user", "content": user_prompt.strip()})
 
-        tools = convert_pc_tools_to_openai()
+        tools = convert_pc_tools_to_openai(declarations)
         model = model_id.strip() or "mercury-3"
         effort = (reasoning_effort or "high").strip() or "high"
 

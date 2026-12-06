@@ -39,8 +39,14 @@ export interface MultiAgentTask {
   status: string;
   progress: number;
   error?: string | null;
-  output?: { ok?: boolean; summary?: string; provider?: string } | null;
+  output?: { ok?: boolean; summary?: string; provider?: string; battleWinner?: string; winnerTaskId?: string; winnerProvider?: string } | null;
   resourceUsage?: { modelCalls?: number; latencyMs?: number };
+}
+
+export interface BattleResultSummary {
+  winnerTaskId?: string;
+  winnerProvider?: string;
+  summary?: string;
 }
 
 export interface MultiAgentRun {
@@ -50,7 +56,14 @@ export interface MultiAgentRun {
   freeOnly?: boolean;
   status: string;
   tasks: MultiAgentTask[];
-  result?: { completedCount?: number; failedCount?: number; totalTasks?: number; modelCalls?: number; voiceSummary?: string };
+  result?: {
+    completedCount?: number;
+    failedCount?: number;
+    totalTasks?: number;
+    modelCalls?: number;
+    voiceSummary?: string;
+    battle?: BattleResultSummary | null;
+  };
   createdAt?: number;
   updatedAt?: number;
 }
@@ -162,6 +175,48 @@ export interface PcSettings {
   mic_noise_gate: number;
   local_speaker_playback: boolean;
   local_mic_input: boolean;
+  click_overlay_enabled?: boolean;
+}
+
+export interface McpToolSummary {
+  name: string;
+  mcpName: string;
+  description: string;
+}
+
+export interface McpServerInfo {
+  id: string;
+  name: string;
+  transport: "stdio" | "http";
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+  url: string;
+  headers: Record<string, string>;
+  cwd: string;
+  enabled: boolean;
+  auto_connect: boolean;
+  status: string;
+  error?: string | null;
+  toolCount: number;
+  tools: McpToolSummary[];
+}
+
+export interface McpTemplateInfo {
+  id: string;
+  name: string;
+  description: string;
+  transport: "stdio" | "http";
+  command: string;
+  args: string[];
+  envKeys: string[];
+}
+
+export interface McpServersOverview {
+  configPath: string;
+  servers: McpServerInfo[];
+  templates: McpTemplateInfo[];
+  totalTools: number;
 }
 
 export interface ChromeProfileInfo {
@@ -469,6 +524,7 @@ export interface SnapshotPayload {
   vaultEntries?: VaultEntryMeta[];
   intelligenceOverview?: IntelligenceOverview;
   multiAgent?: MultiAgentOverview;
+  mcpServers?: McpServersOverview;
   providerStatus?: ProviderModelsStatus;
   activeInput?: string;
   activeOutput?: string;

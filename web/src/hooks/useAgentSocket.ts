@@ -60,6 +60,7 @@ const DEFAULT_SETTINGS: PcSettings = {
   mic_noise_gate: 0.0,
   local_speaker_playback: true,
   local_mic_input: false,
+  click_overlay_enabled: true,
 };
 
 const DEFAULT_TELEMETRY: TelemetryData = {
@@ -144,6 +145,7 @@ export function useAgentSocket() {
   const [workspaceRoot, setWorkspaceRoot] = useState<string>("");
   const [intelligenceOverview, setIntelligenceOverview] = useState<import("../types").IntelligenceOverview | null>(null);
   const [multiAgent, setMultiAgent] = useState<import("../types").MultiAgentOverview | null>(null);
+  const [mcpServers, setMcpServers] = useState<import("../types").McpServersOverview | null>(null);
   const [goalPlans, setGoalPlans] = useState<import("../types").GoalPlan[]>([]);
   const [vaultEntries, setVaultEntries] = useState<import("../types").VaultEntryMeta[]>([]);
   const [liveVision, setLiveVision] = useState<{
@@ -218,6 +220,7 @@ export function useAgentSocket() {
     if (snap.workspaceRoot) setWorkspaceRoot(snap.workspaceRoot);
     if (snap.intelligenceOverview) setIntelligenceOverview(snap.intelligenceOverview);
     if (snap.multiAgent) setMultiAgent(snap.multiAgent);
+    if (snap.mcpServers) setMcpServers(snap.mcpServers);
     if (snap.providerStatus) setProviderStatus(snap.providerStatus);
     if (snap.vaultEntries) setVaultEntries(snap.vaultEntries);
     if (snap.activeInput) setActiveInput(snap.activeInput);
@@ -699,6 +702,13 @@ export function useAgentSocket() {
               }
               break;
             }
+            case "mcp_changed": {
+              const ms = msg.mcpServers as import("../types").McpServersOverview;
+              if (ms) {
+                setMcpServers(ms);
+              }
+              break;
+            }
             case "data_changed":
               void refreshData();
               break;
@@ -784,6 +794,8 @@ export function useAgentSocket() {
     workspaceRoot,
     intelligenceOverview,
     multiAgent,
+    mcpServers,
+    setMcpServers,
     providerStatus,
     setProviderStatus,
     refreshIntelligence,

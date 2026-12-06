@@ -37,7 +37,14 @@ export const api = {
   clearTaskHistory: () => requestJson("/api/tasks/history", { method: "DELETE" }),
   clearCommands: () => requestJson<{ ok: boolean }>("/api/commands", { method: "DELETE" }),
   getMultiAgentOverview: () => requestJson<import("./types").MultiAgentOverview>("/api/multi-agent"),
-  runMultiAgent: (payload: { objective: string; mode?: string; workingDir?: string; background?: boolean; enhance?: boolean }) =>
+  runMultiAgent: (payload: {
+    objective: string;
+    mode?: string;
+    workingDir?: string;
+    background?: boolean;
+    enhance?: boolean;
+    contenders?: string[];
+  }) =>
     requestJson<{ ok: boolean; run: import("./types").MultiAgentRun }>("/api/multi-agent/run", {
       method: "POST",
       body: JSON.stringify(payload),
@@ -285,6 +292,42 @@ export const api = {
     }),
   deleteVaultEntry: (id: number) =>
     requestJson<{ ok: boolean }>(`/api/vault/${id}`, { method: "DELETE" }),
+  listMcpServers: () =>
+    requestJson<import("./types").McpServersOverview & { ok: boolean }>("/api/mcp/servers"),
+  saveMcpServer: (payload: {
+    id?: string;
+    name: string;
+    transport?: "stdio" | "http";
+    command?: string;
+    args?: string[] | string;
+    env?: Record<string, string>;
+    url?: string;
+    headers?: Record<string, string>;
+    cwd?: string;
+    enabled?: boolean;
+    auto_connect?: boolean;
+    connect?: boolean;
+  }) =>
+    requestJson<{ ok: boolean; server?: import("./types").McpServerInfo; overview?: import("./types").McpServersOverview; error?: string }>(
+      "/api/mcp/servers",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
+  toggleMcpServer: (id: string, action: "connect" | "disconnect" = "connect") =>
+    requestJson<{ ok: boolean; error?: string; overview?: import("./types").McpServersOverview }>(
+      "/api/mcp/servers/toggle",
+      {
+        method: "POST",
+        body: JSON.stringify({ id, action }),
+      }
+    ),
+  deleteMcpServer: (id: string) =>
+    requestJson<{ ok: boolean; overview?: import("./types").McpServersOverview }>(
+      `/api/mcp/servers?id=${encodeURIComponent(id)}`,
+      { method: "DELETE" }
+    ),
   testAudio: (inputDevice: string, outputDevice: string) =>
     requestJson<{
       ok: boolean;

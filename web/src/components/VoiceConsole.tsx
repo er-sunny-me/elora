@@ -16,6 +16,7 @@ import {
   Send,
   Sparkles,
   Square,
+  Swords,
   Terminal,
   Trash2,
   Volume2,
@@ -32,7 +33,12 @@ import type {
   TelemetryData,
   UiMode,
 } from "../types";
-import { AgentRunCard, SpawnedWorkerStrip, countActiveWorkers } from "./AgentSwarmView";
+import {
+  AgentRunCard,
+  BATTLE_CONTENDER_OPTIONS,
+  SpawnedWorkerStrip,
+  countActiveWorkers,
+} from "./AgentSwarmView";
 import { JarvisOrb } from "./JarvisOrb";
 
 interface VoiceConsoleProps {
@@ -93,7 +99,13 @@ export function VoiceConsole({
   onToast,
 }: VoiceConsoleProps) {
   const [input, setInput] = useState("");
-  const [composerMode, setComposerMode] = useState<"chat" | "multi_agent" | "multi_task">("chat");
+  const [composerMode, setComposerMode] = useState<"chat" | "multi_agent" | "multi_task" | "multi_model">("chat");
+  const [battleContenders, setBattleContenders] = useState<string[]>([
+    "codex_cli",
+    "opencode_cli",
+    "openrouter",
+    "mercury",
+  ]);
   const [busy, setBusy] = useState(false);
   const [previewB64, setPreviewB64] = useState<string | null>(null);
   const [capturing, setCapturing] = useState(false);
@@ -190,23 +202,41 @@ export function VoiceConsole({
     }
   };
 
-  const handleSend = async (textToSend?: string, overrideMode?: "chat" | "multi_agent" | "multi_task") => {
+  const toggleContender = (id: string) => {
+    setBattleContenders((prev) =>
+      prev.includes(id)
+        ? prev.length > 2
+          ? prev.filter((x) => x !== id)
+          : prev
+        : prev.length < 4
+        ? [...prev, id]
+        : [...prev.slice(1), id]
+    );
+  };
+
+  const handleSend = async (
+    textToSend?: string,
+    overrideMode?: "chat" | "multi_agent" | "multi_task" | "multi_model"
+  ) => {
     const clean = (textToSend ?? input).trim();
     if (!clean || busy) return;
     const activeMode = overrideMode ?? composerMode;
     if (textToSend === undefined) setInput("");
     setBusy(true);
     try {
-      if (activeMode === "multi_agent" || activeMode === "multi_task") {
+      if (activeMode === "multi_agent" || activeMode === "multi_task" || activeMode === "multi_model") {
         await api.runMultiAgent({
           objective: clean,
           mode: activeMode,
           background: true,
           enhance: true,
+          contenders: activeMode === "multi_model" ? battleContenders : undefined,
         });
         onToast(
           "info",
-          activeMode === "multi_agent"
+          activeMode === "multi_model"
+            ? `Provider Battle launched (${battleContenders.length} contenders vs Judge)!`
+            : activeMode === "multi_agent"
             ? "Spawned Multi-Agent Team (Research -> Coding -> Testing -> Judge)."
             : "Spawned Parallel Multi-Task workers."
         );
@@ -766,8 +796,37 @@ export function VoiceConsole({
               <Layers size={12} />
               Spawn Multi-Task
             </button>
-            <span className="composer-mode-hint">Chat/Auto = fast kaam turant, bada kaam agents ko</span>
+            <button
+              type="button"
+              className={`composer-mode-pill ${composerMode === "multi_model" ? "active" : ""}`}
+              onClick={() => setComposerMode("multi_model")}
+              title="Run chosen providers side-by-side and Judge crowns a winner"
+            >
+              <Swords size={12} />
+              Provider Battle
+            </button>
+            <span className="composer-mode-hint">Chat/Auto = fast kaam turant, Battle = models race</span>
           </div>
+
+          {composerMode === "multi_model" && (
+            <div className="contender-bar">
+              <span className="contender-label">Contenders (2-4):</span>
+              {BATTLE_CONTENDER_OPTIONS.map((opt) => {
+                const picked = battleContenders.includes(opt.id);
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    className={`contender-chip ${picked ? "picked" : ""}`}
+                    onClick={() => toggleContender(opt.id)}
+                  >
+                    {picked ? "✓ " : "+ "}
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
 
           <form
             className="composer-pill"
@@ -781,7 +840,9 @@ export function VoiceConsole({
               value={input}
               onChange={(e) => setInput(e.target.value)}
               placeholder={
-                composerMode === "multi_agent"
+                composerMode === "multi_model"
+                  ? "Enter prompt to race selected providers side-by-side..."
+                  : composerMode === "multi_agent"
                   ? "Describe goal -> spawns Research, Coding, Testing & Judge agents..."
                   : composerMode === "multi_task"
                   ? "Describe parallel work -> spawns independent workers side-by-side..."

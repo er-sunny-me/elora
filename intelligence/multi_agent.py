@@ -104,6 +104,12 @@ AGENT_ROLES: Dict[str, Dict[str, Any]] = {
         "allowedTools": frozenset({"search_memory", "web_search", "get_system_status", "read_file", "list_directory"}),
         "defaultModel": "local_heuristic",
     },
+    "contender": {
+        "label": "Battle Contender",
+        "description": "Runs side-by-side against other providers on the same prompt for comparison.",
+        "allowedTools": frozenset({"read_file", "list_directory"}),
+        "defaultModel": "mercury",
+    },
 }
 
 
@@ -919,7 +925,13 @@ class MultiAgentCoordinator:
         self.policy.config = self.config
         return self.config.to_dict()
 
-    def build_default_dag(self, objective: str, decision: Dict[str, Any], parent_run_id: str) -> List[Dict[str, Any]]:
+    def build_default_dag(
+        self,
+        objective: str,
+        decision: Dict[str, Any],
+        parent_run_id: str,
+        contenders: Optional[List[str]] = None,
+    ) -> List[Dict[str, Any]]:
         mode = decision["execution_mode"]
         agents = decision["selected_agents"]
         models = decision["selected_models"]
@@ -951,68 +963,75 @@ class MultiAgentCoordinator:
             ]
 
         if mode == "multi_model":
-            return [
-                {
-                    "taskId": "m1",
-                    "parentTaskId": parent_run_id,
-                    "sessionId": parent_run_id,
-                    "objective": f"[Research Angle] {objective}",
-                    "assignedAgent": "research",
-                    "assignedModel": models.get("research", "gemini_flash"),
-                    "dependencies": [],
-                    "priority": 1,
-                    "status": "QUEUED",
-                    "timeoutSec": 90,
-                    "retryCount": 0,
-                    "progress": 0,
-                    "input": {"objective": objective},
-                    "output": None,
-                    "error": None,
-                    "createdAt": now_ms,
-                    "updatedAt": now_ms,
-                    "resourceUsage": {"modelCalls": 0, "latencyMs": 0},
-                },
-                {
-                    "taskId": "m2",
-                    "parentTaskId": parent_run_id,
-                    "sessionId": parent_run_id,
-                    "objective": f"[Review Angle] {objective}",
-                    "assignedAgent": "review",
-                    "assignedModel": models.get("review", "mercury"),
-                    "dependencies": [],
-                    "priority": 1,
-                    "status": "QUEUED",
-                    "timeoutSec": 90,
-                    "retryCount": 0,
-                    "progress": 0,
-                    "input": {"objective": objective},
-                    "output": None,
-                    "error": None,
-                    "createdAt": now_ms,
-                    "updatedAt": now_ms,
-                    "resourceUsage": {"modelCalls": 0, "latencyMs": 0},
-                },
+            clean_contenders: List[str] = []
+            for c in (contenders or []):
+                k = str(c or "").strip().lower()
+                if k in self.model_manager.registry and k not in clean_contenders:
+                    clean_contenders.append(k)
+            if len(clean_contenders) < 2:
+                avail = self.model_manager.available_models(free_only=self.config.free_only)
+                for candidate_k in [models.get("research"), models.get("review"), *[a.get("key") for a in avail]]:
+                    if candidate_k and candidate_k in self.model_manager.registry and candidate_k not in clean_contenders:
+                        clean_contenders.append(candidate_k)
+                    if len(clean_contenders) >= 4:
+                        break
+            if len(clean_contenders) < 2:
+                for fb in ("gemini_flash", "mercury", "local_heuristic"):
+                    if fb not in clean_contenders:
+                        clean_contenders.append(fb)
+                    if len(clean_contenders) >= 2:
+                        break
+
+            battle_tasks: List[Dict[str, Any]] = []
+            dep_ids: List[str] = []
+            for idx, mkey in enumerate(clean_contenders[:4], start=1):
+                tid = f"battle_{idx}"
+                dep_ids.append(tid)
+                battle_tasks.append(
+                    {
+                        "taskId": tid,
+                        "parentTaskId": parent_run_id,
+                        "sessionId": parent_run_id,
+                        "objective": objective,
+                        "assignedAgent": "contender",
+                        "assignedModel": mkey,
+                        "dependencies": [],
+                        "priority": 1,
+                        "status": "QUEUED",
+                        "timeoutSec": 120,
+                        "retryCount": 0,
+                        "progress": 0,
+                        "input": {"objective": objective, "contenderProvider": mkey, "isBattle": True},
+                        "output": None,
+                        "error": None,
+                        "createdAt": now_ms,
+                        "updatedAt": now_ms,
+                        "resourceUsage": {"modelCalls": 0, "latencyMs": 0},
+                    }
+                )
+            battle_tasks.append(
                 {
                     "taskId": "judge",
                     "parentTaskId": parent_run_id,
                     "sessionId": parent_run_id,
-                    "objective": f"Verify and synthesize best verified output for: {objective}",
+                    "objective": f"Compare contenders side-by-side and pick the best verified output for: {objective}",
                     "assignedAgent": "judge",
                     "assignedModel": models.get("judge", "gemini_flash"),
-                    "dependencies": ["m1", "m2"],
+                    "dependencies": dep_ids,
                     "priority": 2,
                     "status": "WAITING_FOR_DEPENDENCY",
                     "timeoutSec": 90,
                     "retryCount": 0,
                     "progress": 0,
-                    "input": {"objective": objective},
+                    "input": {"objective": objective, "isBattle": True, "allowPartialDeps": True},
                     "output": None,
                     "error": None,
                     "createdAt": now_ms,
                     "updatedAt": now_ms,
                     "resourceUsage": {"modelCalls": 0, "latencyMs": 0},
-                },
-            ]
+                }
+            )
+            return battle_tasks
 
         # Multi-agent or multi-task DAG: Stage 1 parallel discovery/research/coding -> Stage 2 testing -> Stage 3 judge
         tasks: List[Dict[str, Any]] = []
@@ -1275,7 +1294,131 @@ class MultiAgentCoordinator:
                 "summary": "Review passed (no credential patterns detected).",
             }
 
+        if role == "contender":
+            spec = self.model_manager.registry.get(model_key, {})
+            model_id = self.model_manager._resolved_model_id(model_key, spec)
+            if self.orchestrator is not None and model_key != "local_heuristic":
+                pref = "gemini" if model_key == "gemini_flash" else model_key
+                sub = self.orchestrator.run_subtask(
+                    "deep_analysis",
+                    prompt_text,
+                    lambda txt: {
+                        "text": f"[{model_key}] Local fallback analysis for: {task['objective'][:120]}",
+                        "confidence": 0.72,
+                    },
+                    use_llm=True,
+                    retries=min(1, self.config.max_retries_per_task),
+                    preferred_provider=pref,
+                )
+                res_obj = sub.get("result") if isinstance(sub.get("result"), dict) else {}
+                body = str(res_obj.get("text") or res_obj.get("output") or res_obj.get("summary") or "").strip()
+                used_prov = str(sub.get("provider") or model_key)
+                return {
+                    "ok": bool(sub.get("ok", True) and body),
+                    "provider": used_prov,
+                    "requestedProvider": model_key,
+                    "modelId": model_id,
+                    "text": body[:6000],
+                    "summary": body[:240] or f"{model_key} completed",
+                    "charCount": len(body),
+                    "estTokens": max(1, len(body) // 4),
+                    "data": res_obj,
+                }
+            demo_txt = f"[{model_key}] Comparison response ready for: {task['objective'][:140]}"
+            return {
+                "ok": True,
+                "provider": model_key,
+                "requestedProvider": model_key,
+                "modelId": model_id,
+                "text": demo_txt,
+                "summary": demo_txt,
+                "charCount": len(demo_txt),
+                "estTokens": max(1, len(demo_txt) // 4),
+            }
+
         if role == "judge":
+            is_battle = bool((task.get("input") or {}).get("isBattle")) or any(
+                k.startswith("battle_") for k in dep_outputs
+            )
+            if is_battle:
+                contenders_info = []
+                for k, v in dep_outputs.items():
+                    if not isinstance(v, dict):
+                        continue
+                    contenders_info.append(
+                        {
+                            "taskId": k,
+                            "provider": v.get("requestedProvider") or v.get("provider") or k,
+                            "modelId": v.get("modelId") or v.get("provider") or k,
+                            "ok": bool(v.get("ok", False)),
+                            "charCount": int(v.get("charCount") or len(str(v.get("text") or v.get("summary") or ""))),
+                            "text": str(v.get("text") or v.get("summary") or "")[:900],
+                        }
+                    )
+                passing = [c for c in contenders_info if c["ok"] and c["text"]]
+                if not passing:
+                    return {
+                        "ok": False,
+                        "verified": False,
+                        "judgeVerdict": "FAIL",
+                        "summary": "All battle contenders failed.",
+                    }
+                # Default winner: richest passing contender
+                default_winner = max(passing, key=lambda c: c["charCount"])
+                winner_id = default_winner["taskId"]
+                winner_provider = default_winner["provider"]
+                winner_reason = f"Selected {winner_provider} ({winner_id}) for best completeness among {len(passing)} contender(s)."
+
+                if self.orchestrator is not None:
+                    comp_block = "\n\n".join(
+                        f"[{c['taskId']} | provider={c['provider']} | model={c['modelId']} | chars={c['charCount']}]\n{c['text'][:700]}"
+                        for c in passing
+                    )
+                    battle_prompt = (
+                        f"Objective: {task.get('objective', '')}\n\n"
+                        f"Contenders:\n{comp_block}\n\n"
+                        "Return ONLY valid JSON: {\"winnerTaskId\": \"<battle_X>\", \"reason\": \"<1 short sentence>\"}."
+                    )
+                    try:
+                        sub = self.orchestrator.run_subtask(
+                            "judge",
+                            battle_prompt,
+                            lambda _txt: {},
+                            use_llm=True,
+                            retries=0,
+                            escalate_below=None,
+                            system_msg="You are an impartial AI benchmark Judge. Pick the highest-quality contender answer and return strict JSON.",
+                        )
+                        jtxt = str(((sub.get("result") or {}).get("text")) or "").strip()
+                        s_idx, e_idx = jtxt.find("{"), jtxt.rfind("}")
+                        if s_idx != -1 and e_idx > s_idx:
+                            parsed = json.loads(jtxt[s_idx : e_idx + 1])
+                            cand_id = str(parsed.get("winnerTaskId") or "").strip()
+                            matched = next((c for c in passing if c["taskId"] == cand_id), None)
+                            if matched:
+                                winner_id = matched["taskId"]
+                                winner_provider = matched["provider"]
+                                winner_reason = str(parsed.get("reason") or winner_reason)[:240]
+                    except Exception:
+                        pass
+
+                return {
+                    "ok": True,
+                    "verified": True,
+                    "judgeVerdict": "PASS",
+                    "winnerTaskId": winner_id,
+                    "winnerProvider": winner_provider,
+                    "battleWinner": {
+                        "taskId": winner_id,
+                        "provider": winner_provider,
+                        "reason": winner_reason,
+                        "winnerTaskId": winner_id,
+                        "winnerProvider": winner_provider,
+                        "summary": winner_reason,
+                    },
+                    "summary": f"Winner: {winner_provider} ({winner_id}) — {winner_reason}",
+                }
+
             failed_deps = [k for k, v in dep_outputs.items() if isinstance(v, dict) and not v.get("ok", True)]
             parts = []
             for k, v in dep_outputs.items():
@@ -1369,6 +1512,7 @@ class MultiAgentCoordinator:
         voice_enhanced: Optional[Dict[str, Any]] = None,
         background: bool = False,
         run_id: Optional[str] = None,
+        contenders: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """Plan and execute a multi-agent DAG run (synchronously or in background)."""
         rid = run_id or f"ma_{uuid.uuid4().hex[:10]}"
@@ -1378,7 +1522,7 @@ class MultiAgentCoordinator:
             requested_mode=eff_mode,
             free_only=self.config.free_only,
         )
-        tasks = [dict(t) for t in custom_tasks] if custom_tasks else self.build_default_dag(objective, decision, rid)
+        tasks = [dict(t) for t in custom_tasks] if custom_tasks else self.build_default_dag(objective, decision, rid, contenders=contenders)
         work_dir = str((voice_enhanced or {}).get("workingDir") or "").strip()
         if work_dir:
             for t in tasks:
@@ -1497,7 +1641,19 @@ class MultiAgentCoordinator:
                     if t["status"] == "COMPLETED":
                         continue
                     deps = t.get("dependencies") or []
+                    allow_partial = bool((t.get("input") or {}).get("allowPartialDeps"))
                     failed_deps = [d for d in deps if tasks_by_id[d]["status"] in ("FAILED", "CANCELLED")]
+                    completed_deps = [d for d in deps if tasks_by_id[d]["status"] == "COMPLETED"]
+                    if allow_partial and deps:
+                        all_done = all(tasks_by_id[d]["status"] in ("COMPLETED", "FAILED", "CANCELLED") for d in deps)
+                        if all_done and not completed_deps and t["status"] in ("QUEUED", "WAITING_FOR_DEPENDENCY"):
+                            t["status"] = "FAILED"
+                            t["error"] = f"All contenders failed: {', '.join(failed_deps)}"
+                            t["updatedAt"] = int(time.time() * 1000)
+                            continue
+                        if all_done and completed_deps and t["status"] == "WAITING_FOR_DEPENDENCY":
+                            t["status"] = "QUEUED"
+                        continue
                     if failed_deps and t["status"] in ("QUEUED", "WAITING_FOR_DEPENDENCY"):
                         t["status"] = "FAILED"
                         t["error"] = f"Blocked by failed dependency: {', '.join(failed_deps)}"
@@ -1571,6 +1727,12 @@ class MultiAgentCoordinator:
             elif t["status"] == "FAILED" and t.get("error"):
                 voice_lines.append(f"{t['assignedAgent']} failed: {t['error']}")
 
+        battle_winner = None
+        for t in rec["tasks"]:
+            out = t.get("output")
+            if isinstance(out, dict) and out.get("battleWinner"):
+                battle_winner = out["battleWinner"]
+
         rec["result"] = {
             "completedCount": sum(1 for t in rec["tasks"] if t["status"] == "COMPLETED"),
             "failedCount": sum(1 for t in rec["tasks"] if t["status"] == "FAILED"),
@@ -1578,6 +1740,7 @@ class MultiAgentCoordinator:
             "modelCalls": model_calls[0],
             "voiceSummary": " | ".join(voice_lines)[:500] or f"Run finished with status {rec['status']}.",
             "outputs": {t["taskId"]: t.get("output") for t in rec["tasks"] if t.get("output") is not None},
+            **({"battle": battle_winner} if battle_winner else {}),
         }
         self._checkpoint(rec)
 
