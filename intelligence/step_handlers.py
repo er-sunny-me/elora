@@ -485,12 +485,18 @@ _COMPARATIVE_MARKERS = (
     # too ("in place of" / "in lieu of" — the same family as
     # "instead" / "rather"): without them an ordinal fact whose only
     # marker is the phrase itself ("The first in place of the second
-    # runs.") never consults its ordinals. A marker anywhere in the
-    # fact counts, and the kind gate still protects sequence facts —
-    # "The first step runs in place of the download." stays shared
-    # because "step" is no pointer follower (pinned by test).
+    # runs.") never consults its ordinals. Run 47: "in preference
+    # to" joins them — a different family (preference, not
+    # substitution) but the same three-word shape, and the same hole:
+    # "The first in preference to the second runs." has no other
+    # marker ("preference" does not match the "prefer" pattern).
+    # A marker anywhere in the fact counts, and the kind gate still
+    # protects sequence facts — "The first step runs in place of
+    # the download." stays shared because "step" is no pointer
+    # follower (pinned by test).
     r"\bin\s+place\s+of\b",
     r"\bin\s+lieu\s+of\b",
+    r"\bin\s+preference\s+to\b",
     r"\bdifference\b",
     r"\bdiffers?\b",
     r"\badvantage\b",
@@ -653,6 +659,28 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
     facts before the semantic pass scores them — level 2 and the
     semantic pass agree, as ever.
 
+    Run 47: "in preference to" — the same three-word shape in a
+    different family (preference, not substitution), and the same
+    bug the probe measured before the change: "The former in
+    preference to the latter wins." landed on the WRONG side (B),
+    the latter misreading "wins" as its own subject while the former
+    read nothing. It joins the three-word lookback, the forward
+    parenthetical skip, the markers and the clause scrub, all in the
+    same places — "The former in preference to the latter wins."
+    is side A, "The latter in preference to the former wins." is
+    side B, and "The first in preference to the second runs." (whose
+    only marker is the phrase itself) consults its ordinals. A
+    fronted phrase ("In preference to the former, the latter wins.")
+    still leaves the latter its subject: the fronted pointer itself
+    is read as the object of its own phrase, while the fact lands
+    on B. "preference" collides with no word the gate reads
+    (verified programmatically before the edit — not in
+    ``_POINTER_VERBS`` / ``_POINTER_NOUNS`` / ``_POINTER_ADVERBS`` /
+    ``_POINTER_PRECEDERS`` / ``_POINTER_WORDS`` /
+    ``_LY_NON_ADVERBS``), and the existing "prefer" marker does not
+    match it (``\\bprefer(?:s|red|ring)?\\b`` needs a word boundary
+    after "prefer"), so the phrase needs its own marker entry.
+
     A parenthetical contrast is skipped: in "The latter, unlike the
     former, is faster." the word after "the latter" is "unlike", but the
     pointer's real follower is the verb after the parenthetical closes
@@ -675,10 +703,13 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
     # (Run 46) — same shape, same guard: only when the phrase sits
     # immediately before the pointer. A fronted phrase ("In place of
     # the former, the latter wins.") leaves other words between the
-    # phrase and the pointer, so it never fires there.
+    # phrase and the pointer, so it never fires there. Run 47: "in
+    # preference to" joins them — same three-word shape, different
+    # family (preference, not substitution).
     if len(words_before) >= 3 and words_before[-3:] in (
         ["in", "place", "of"],
         ["in", "lieu", "of"],
+        ["in", "preference", "to"],
     ):
         return "preceded"
     words_after = re.findall(r"[a-z0-9]+", text[match.end():])
@@ -694,10 +725,12 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
     # in "The former in place of the latter wins." the first pointer's
     # real follower is the verb after the phrase closes ("wins"), so
     # the phrase is skipped the same way — with adverbs re-skipped
-    # after it, so "... clearly wins." reads through as well.
+    # after it, so "... clearly wins." reads through as well. Run 47:
+    # "in preference to" is skipped the same way ("in preference to
+    # the latter" is five words, like the other two).
     if (
         len(words_after) >= 5
-        and words_after[0:3] in (["in", "place", "of"], ["in", "lieu", "of"])
+        and words_after[0:3] in (["in", "place", "of"], ["in", "lieu", "of"], ["in", "preference", "to"])
         and words_after[3] == "the"
         and words_after[4] in _POINTER_WORDS
     ):
@@ -994,9 +1027,11 @@ def _scrub_frame_words(text: str) -> str:
 # out here because the clause also has to be *removed*, not just
 # recognised. Run 46: "in place of" / "in lieu of" join them — the
 # three-word phrases are written out in full for the same reason.
+# Run 47: "in preference to" joins them too — same three-word shape,
+# different family (preference, not substitution).
 _POINTER_CLAUSE_PRECEDER = (
     r"(?:unlike|than|versus|vs\.?|against|beside|compared\s+(?:with|to)"
-    r"|in\s+contrast\s+to|as\s+opposed\s+to|in\s+place\s+of|in\s+lieu\s+of)"
+    r"|in\s+contrast\s+to|as\s+opposed\s+to|in\s+place\s+of|in\s+lieu\s+of|in\s+preference\s+to)"
 )
 _POINTER_CLAUSE_TRAILING = re.compile(
     r",?\s*" + _POINTER_CLAUSE_PRECEDER + r"\s+the\s+(?:former|latter|first|second)\b[^.,;]*[.,;]?\s*$",
