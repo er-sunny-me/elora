@@ -48,6 +48,14 @@ from src.memory.cron_events import (  # noqa: F401  (re-exported)
 )
 #: Skip reason for an active-hours skip (the only skip reason so far).
 SKIP_REASON_OUTSIDE_ACTIVE_HOURS = "outside_active_hours"
+#: Skip reason when a poll occurrence loses the race to a run of the
+#: same job that is already in flight (Run 89, manual run vs poll).
+SKIP_REASON_ALREADY_RUNNING = "already_running"
+#: Outcome recorded in cron_runs when a one-shot job's only occurrence
+#: is skipped because the same job is already running (Run 89). The
+#: poll already consumed the one-shot, so without this row it would
+#: vanish without a trace.
+SKIPPED_ALREADY_RUNNING = "skipped_already_running"
 
 
 class PcCronScheduler:
@@ -80,6 +88,13 @@ class PcCronScheduler:
         self._running = False
         self._thread: threading.Thread | None = None
         self._lifecycle_lock = threading.Lock()
+        # In-flight jobs (Run 89): the set of job ids whose on_trigger
+        # is executing right now — poll fire or manual run. One job
+        # must never run twice at once (a macro or reminder action
+        # replayed twice), so the poll loop and run_job_now both claim
+        # the slot before firing.
+        self._in_flight_jobs: set = set()
+        self._in_flight_lock = threading.Lock()
 
     # -- hook events (Run 85; every call is best-effort) ------------
 
@@ -168,7 +183,172 @@ class PcCronScheduler:
                 job.get("title"),
             )
 
-    def _handle_trigger_failure(self, job: Dict[str, Any], exc: BaseException) -> None:
+    # -- manual run (Run 89, OpenClaw ``cron.run``) ------------------
+
+    def _mark_running(self, job_id: Any) -> bool:
+        """Claim the in-flight slot for one job id; False if already running."""
+        with self._in_flight_lock:
+            if job_id in self._in_flight_jobs:
+                return False
+            self._in_flight_jobs.add(job_id)
+            return True
+
+    def _unmark_running(self, job_id: Any) -> None:
+        with self._in_flight_lock:
+            self._in_flight_jobs.discard(job_id)
+
+    def _get_job(self, job_id: int) -> Optional[Dict[str, Any]]:
+        """Fetch one job row; None when it does not exist (Run 89).
+
+        Uses the store's ``get_cron_job`` when it has one, and falls
+        back to scanning ``list_cron_jobs`` for old store doubles; a
+        store with neither fails loudly instead of pretending the job
+        is missing.
+        """
+        getter = getattr(self.store, "get_cron_job", None)
+        if getter is not None:
+            return getter(job_id)
+        lister = getattr(self.store, "list_cron_jobs", None)
+        if lister is not None:
+            for job in lister(include_disabled=True):
+                if job.get("id") == job_id:
+                    return job
+            return None
+        raise AttributeError("store has no get_cron_job")
+
+    def _fire_job(self, job: Dict[str, Any], manual: bool = False) -> Dict[str, Any]:
+        """Fire one job through ``on_trigger``; the poll loop and a manual
+        run share this path (Run 89).
+
+        Returns OpenClaw's run-result shape — ``{"ok", "ran", "reason",
+        "jobId"}``: ``ran`` says the trigger executed, ``ok`` says it
+        returned without raising. A trigger that returns and then fails
+        (a macro that errored, a Mercury submission that was refused)
+        still reports ``ok: True`` here — whether the action itself
+        succeeded is the ``cron:job:completed`` event's ``ok`` (Run 87),
+        exactly like a scheduled fire. Success recording stays with
+        ``on_trigger`` (app.py records the real outcome); only
+        failures are recorded here, because ``on_trigger`` never gets
+        to record them.
+        """
+        job_id = job.get("id")
+        if not self._mark_running(job_id):
+            # The same job is already firing — a manual run racing a
+            # poll fire, or the reverse. Never run one job twice at
+            # once (a macro or reminder action replayed twice). The
+            # manual caller gets the refusal directly; a poll
+            # occurrence that loses the race is a skip, visible to
+            # hooks (Run 85 rule: every skip is visible) — and a
+            # one-shot occurrence is recorded, because the poll
+            # already consumed it and it would otherwise vanish
+            # without a trace.
+            logger.info(
+                "cron job skipped: already running (job id=%s title=%r)",
+                job_id,
+                job.get("title"),
+            )
+            if not manual:
+                if str(job.get("schedule_type")) == "once":
+                    self._record_run(job_id, SKIPPED_ALREADY_RUNNING)
+                self._emit_event(
+                    CRON_JOB_SKIPPED,
+                    self._job_payload(job, reason=SKIP_REASON_ALREADY_RUNNING),
+                )
+            return {"ok": True, "ran": False, "reason": "already-running", "jobId": job_id}
+        try:
+            if manual:
+                # A manual run is an extra occurrence, not the scheduled
+                # one: consume a one-shot before firing (poll_due_jobs
+                # does the same when it hands a job to the loop), so a
+                # crash mid-trigger cannot leave it enabled to fire
+                # again. This runs outside the trigger's try below on
+                # purpose: a store that cannot consume is a broken
+                # store, not a failed trigger — it raises loudly
+                # instead of recording a fake "failed" run for a job
+                # that never fired. The store method is fetched the
+                # same getattr way as schedule_retry / clear_retry.
+                consume = getattr(self.store, "mark_cron_job_fired", None)
+                if consume is None:
+                    raise AttributeError("store has no mark_cron_job_fired")
+                consume(job_id)
+                job = dict(job)
+                job["manual_run"] = True
+            try:
+                if not manual and winsound is not None:
+                    try:
+                        winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
+                    except Exception:
+                        pass
+                self.on_trigger(job)
+            except Exception as exc:
+                # One crashing job must not kill the rest of the batch
+                # (poll) or hide behind a 200 (manual run). Run 81: a
+                # failed occurrence is no longer lost — a transient failure
+                # queues a bounded retry, a permanent one (or an exhausted
+                # budget) is recorded + alerted.
+                hint = self._handle_trigger_failure(job, exc)
+                return {
+                    "ok": False,
+                    "ran": True,
+                    "reason": hint.get("category") or "failed",
+                    "jobId": job_id,
+                }
+            else:
+                # The trigger ran: a hook watching cron jobs now sees the
+                # fire (Run 85) — tagged manual so a hook can tell a
+                # test-fire from a scheduled one. Success recording itself
+                # stays with on_trigger (app.py records the real outcome).
+                extra = {"manual": True} if manual else {}
+                self._emit_event(
+                    CRON_JOB_TRIGGERED, self._job_payload(job, **extra)
+                )
+                if manual or job.get("is_retry"):
+                    # A manual run that lands while a retry is pending makes
+                    # that retry moot (the action just ran); the poll path
+                    # clears only its own retries, as before.
+                    self._clear_retry(job_id)
+                return {"ok": True, "ran": True, "jobId": job_id}
+        finally:
+            self._unmark_running(job_id)
+
+    def run_job_now(self, job_id: Any) -> Dict[str, Any]:
+        """Run one job now, on demand (Run 89, OpenClaw ``cron.run``).
+
+        OpenClaw's ``cron.run(job.id, "force")`` fires a job outside
+        its schedule: a disabled job is refused (``ran: False, reason:
+        "disabled"``), a job already running is refused (``"already-
+        running"``), anything else runs through the same trigger path
+        as a scheduled fire — same ``on_trigger``, same retry /
+        final-failure handling, same ``cron:job:triggered`` event
+        (tagged ``manual: true``) and the same outcome record +
+        ``cron:job:completed`` from the app. Differences from a
+        scheduled fire, all deliberate: the active-hours window is
+        bypassed (the owner asked for *now* — OpenClaw's "force"
+        mode), the job's ``next_run_at`` is untouched (a manual run is
+        an extra occurrence), a one-shot job is consumed by firing it
+        (OpenClaw disables a one-shot after it runs), and there is no
+        Windows beep (the owner is sitting at the dashboard that asked
+        for the run). Works even while the poll loop is stopped — the
+        run does not go through the poll at all. A missing job is
+        ``{"ok": False, "ran": False, "reason": "not_found"}``.
+        """
+        try:
+            jid = int(job_id)
+        except (TypeError, ValueError):
+            return {"ok": False, "ran": False, "reason": "not_found", "jobId": job_id}
+        job = self._get_job(jid)
+        if job is None:
+            return {"ok": False, "ran": False, "reason": "not_found", "jobId": jid}
+        if not job.get("enabled"):
+            logger.info(
+                "cron manual run refused: job is disabled (job id=%s title=%r)",
+                jid,
+                job.get("title"),
+            )
+            return {"ok": True, "ran": False, "reason": "disabled", "jobId": jid}
+        return self._fire_job(job, manual=True)
+
+    def _handle_trigger_failure(self, job: Dict[str, Any], exc: BaseException) -> Dict[str, Any]:
         """Decide retry vs final failure after on_trigger raised (Run 81).
 
         Retries already used = the job's stored ``retry_count`` (0 on the
@@ -177,6 +357,10 @@ class PcCronScheduler:
         ``failed_retry_scheduled``; anything else is final: record
         ``failed``, disable a one-shot job (it has no next occurrence),
         and alert the owner via ``on_permanent_failure``.
+
+        Returns the classifier hint (``{"retryable", "category"}``) so
+        a caller that reports the run — a manual run's result dict
+        (Run 89) — can say *why* it failed; the poll loop ignores it.
         """
         error_text = f"{type(exc).__name__}: {exc}"
         hint = classify_trigger_failure(error_text)
@@ -226,7 +410,7 @@ class PcCronScheduler:
                             delaySec=delay_sec,
                         ),
                     )
-                    return
+                    return hint
                 logger.warning(
                     "cron job trigger failed (%s) but the job is gone "
                     "(job id=%s title=%r); no retry possible",
@@ -236,7 +420,7 @@ class PcCronScheduler:
                 )
                 # The job was deleted between poll and failure: there is
                 # nothing to record or alert about — its failure is moot.
-                return
+                return hint
         attempts = retries_used + 1
         logger.error(
             "cron job failed permanently (%s) after %d attempt(s) "
@@ -258,6 +442,7 @@ class PcCronScheduler:
             self._disable_job(job["id"])
         self._clear_retry(job["id"])
         self._alert_permanent_failure(job, hint["category"], attempts)
+        return hint
 
     def start(self) -> None:
         with self._lifecycle_lock:
@@ -374,33 +559,12 @@ class PcCronScheduler:
                         ),
                     )
                     continue
-                try:
-                    if winsound is not None:
-                        try:
-                            winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
-                        except Exception:
-                            pass
-                    self.on_trigger(job)
-                except Exception as exc:
-                    # One crashing job must not kill the rest of the batch.
-                    # Run 81: a failed occurrence is no longer lost — a
-                    # transient failure queues a bounded retry, a permanent
-                    # one (or an exhausted budget) is recorded + alerted.
-                    # Success recording stays with on_trigger (app.py
-                    # records the real outcome); only failures are recorded
-                    # here, because on_trigger never gets to record them.
-                    self._handle_trigger_failure(job, exc)
-                else:
-                    # The trigger ran: a hook watching cron jobs now sees
-                    # the fire (Run 85) — success recording itself stays
-                    # with on_trigger (app.py records the real outcome).
-                    self._emit_event(
-                        CRON_JOB_TRIGGERED, self._job_payload(job)
-                    )
-                    if job.get("is_retry"):
-                        # The retry landed: reset the budget so the next
-                        # failure starts clean.
-                        self._clear_retry(job["id"])
+                # Run 89: the per-job fire lives in _fire_job now, shared
+                # with a manual run — same trigger, same retry/failure
+                # handling, same triggered event. The result dict is for
+                # the manual caller; the poll loop ignores it (a
+                # crashing job must not kill the rest of the batch).
+                self._fire_job(job)
             # Sleep in 0.5s slices so stop() is noticed quickly. At least
             # one slice: a sub-0.5s poll interval used to sleep zero times
             # and busy-spin the loop.

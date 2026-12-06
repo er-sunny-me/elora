@@ -1261,6 +1261,50 @@ class MemoryVectorStore:
             out.append(d)
         return out
 
+    def get_cron_job(self, job_id: int) -> Optional[Dict[str, Any]]:
+        """Return one cron job row as a dict, or None when it does not exist.
+
+        Run 89 (OpenClaw ``cron.run``): the scheduler's manual run needs
+        the fresh row — enabled flag, schedule type, pending retry — not
+        a list scan. Same row shape as :meth:`list_cron_jobs` (plus the
+        ``nextRunFormatted`` convenience key).
+        """
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM cron_jobs WHERE id = ?", (int(job_id),)
+            ).fetchone()
+        if row is None:
+            return None
+        d = dict(row)
+        d["nextRunFormatted"] = datetime.fromtimestamp(
+            row["next_run_at"] / 1000.0
+        ).strftime("%Y-%m-%d %H:%M:%S")
+        return d
+
+    def mark_cron_job_fired(self, job_id: int, now_ms: Optional[int] = None) -> bool:
+        """Record that a job fired now; consume a one-shot job (Run 89).
+
+        Mirrors what :meth:`poll_due_jobs` does when it hands a job to
+        the scheduler — ``last_run_at`` is stamped, and a ``once`` job
+        is disabled so it can never fire a second time. A manual run
+        calls this *before* firing (same crash-safety as the poll: if
+        the trigger dies mid-flight, the one-shot is already spent; a
+        transient failure re-enables it via :meth:`schedule_retry`,
+        exactly like a polled failure). A recurring job keeps its
+        ``next_run_at`` — a manual run is an extra occurrence, not the
+        scheduled one. Returns False when the job does not exist.
+        """
+        now = now_ms if now_ms is not None else int(time.time() * 1000)
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """UPDATE cron_jobs
+                   SET last_run_at = ?,
+                       enabled = CASE WHEN schedule_type = 'once' THEN 0 ELSE enabled END
+                   WHERE id = ?""",
+                (now, int(job_id)),
+            )
+            return cur.rowcount > 0
+
     def _update_cron_job_enabled(self, job_id: int, enabled: bool) -> Optional[Dict[str, Any]]:
         """Set a job's enabled flag; return its identity row, or None if missing.
 

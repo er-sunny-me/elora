@@ -610,6 +610,10 @@ class RosePcBackend:
                 event, payload, background=True
             ),
         )
+        # Run 89: the agent tool run_reminder fires a job through this
+        # scheduler — the controller is built before it (above), so the
+        # reference is attached here, not at construction.
+        self.controller.cron_scheduler = self.cron_scheduler
         self._wire_client()
         threading.Thread(
             target=lambda: self._sync_external_sessions_bg(),
@@ -1323,7 +1327,7 @@ class RosePcBackend:
                 )
             else:
                 self._broadcast({"type": "vault_changed"})
-            if name in ("save_memory", "delete_memory", "create_reminder_or_cron", "delete_reminder", "delete_cron_job", "update_reminder", "set_user_profile"):
+            if name in ("save_memory", "delete_memory", "create_reminder_or_cron", "delete_reminder", "delete_cron_job", "update_reminder", "run_reminder", "set_user_profile"):
                 self._broadcast({"type": "data_changed"})
             if self._audio_owner is not None:
                 self._set_state("listening", self._voice_blocker or "Listening...")
@@ -2919,7 +2923,7 @@ class RosePcBackend:
                     elif not res.get("ok") and res.get("error"):
                         detail = f" {res.get('error')}"
                     self._append_log("Action", f"{status} {name}{detail}", kind="action")
-                    if name in ("save_memory", "delete_memory", "create_reminder_or_cron", "delete_reminder", "delete_cron_job", "update_reminder", "set_user_profile"):
+                    if name in ("save_memory", "delete_memory", "create_reminder_or_cron", "delete_reminder", "delete_cron_job", "update_reminder", "run_reminder", "set_user_profile"):
                         self._broadcast({"type": "data_changed"})
                     return res
 
@@ -3011,13 +3015,18 @@ class RosePcBackend:
         # instruction text — same sanitized payload discipline as
         # Runs 85/86). Fire-and-forget, after the record, so a slow
         # hook can never delay the scheduler thread; _dispatch_hook
-        # already swallows a failing registry.
+        # already swallows a failing registry. A manual run (Run 89)
+        # tags the event so a hook can tell a test-fire from a
+        # scheduled one — the flag rides on the job dict the scheduler
+        # passed to on_trigger, and is absent on scheduled fires.
+        completed_extra = {"manual": True} if job.get("manual_run") else {}
         self._dispatch_hook(
             CRON_JOB_COMPLETED,
             job_event_payload(
                 job,
                 ok=classify_trigger_outcome(outcome),
                 outcome=outcome,
+                **completed_extra,
             ),
             background=True,
         )
@@ -3781,6 +3790,29 @@ def make_http_handler(backend: RosePcBackend):
                 if ok:
                     backend._broadcast({"type": "data_changed"})
                 self._send_json(200 if ok else 404, {"ok": ok})
+                return
+
+            # Run 89 — manual run (OpenClaw cron.run): POST
+            # /api/cron/<id>/run fires the job now, outside its
+            # schedule (active hours bypassed, next_run_at untouched,
+            # a one-shot consumed). The result is OpenClaw's run
+            # shape: ok/ran/reason — a refused run (disabled,
+            # already-running) is still a 200, only a missing job is
+            # a 404. A run that actually fired broadcasts data_changed
+            # so the dashboard refreshes last-run / enabled state.
+            if path.startswith("/api/cron/") and path.endswith("/run"):
+                try:
+                    jid = int(path[: -len("/run")].rsplit("/", 1)[-1])
+                except ValueError:
+                    self._send_json(400, {"ok": False, "error": "Invalid job ID"})
+                    return
+                res = backend.cron_scheduler.run_job_now(jid)
+                if res.get("reason") == "not_found":
+                    self._send_json(404, res)
+                    return
+                if res.get("ran"):
+                    backend._broadcast({"type": "data_changed"})
+                self._send_json(200, res)
                 return
 
             if path == "/api/screenshot":

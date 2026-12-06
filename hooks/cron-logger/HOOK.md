@@ -16,7 +16,10 @@ session-logger lines. A `completed` line carries `ok` (did the
 handoff succeed) and the recorded outcome label — `triggered` only
 says the job fired. An `updated` line carries `changed` (the field
 names an update touched — names only, never values) plus the new
-schedule shape when the schedule itself moved.
+schedule shape when the schedule itself moved. A `triggered` /
+`completed` pair from a manual run (Run 89 — dashboard "Run now" /
+`run_reminder` tool) carries `manual: true`, so a manual test-fire
+can be told apart from a scheduled one.
 
 **Privacy rule (the session-logger's, kept):** a job's instruction text
 is never logged — only the event name, the job id, the schedule shape,

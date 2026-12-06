@@ -148,6 +148,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ id, enabled }),
     }),
+  runCronJob: (id: number) =>
+    requestJson<{ ok: boolean; ran?: boolean; reason?: string; jobId?: number }>(`/api/cron/${id}/run`, {
+      method: "POST",
+      body: "{}",
+    }),
   captureScreenshot: () =>
     requestJson<{ ok: boolean; imageBase64: string }>("/api/screenshot", {
       method: "POST",

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Calendar, CircleDot, Clock, Database, FileText, FolderSearch, Pause, Play, Plus, RefreshCw, Save, Search, Sparkles, Square, Trash2 } from "lucide-react";
+import { Calendar, CircleDot, Clock, Database, FileText, FolderSearch, Pause, Play, Plus, RefreshCw, Save, Search, Sparkles, Square, Trash2, Zap } from "lucide-react";
 import { api } from "../api";
 import type { CronJobItem, MacrosOverview, MemoryFilesOverview, MemoryItem, RagHit, RagStatus, UiMode } from "../types";
 
@@ -131,12 +131,40 @@ export function MemoryCronPanel({
     }
   };
 
+  const [cronRunning, setCronRunning] = useState(0);
+
   const handleToggleCron = async (id: number, nextEnabled: boolean) => {
     try {
       await api.toggleCronJob(id, nextEnabled);
       await onRefresh(memInput);
     } catch (e) {
       onToast("error", e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  // Run 89 — manual run (OpenClaw cron.run): fire a job now, outside
+  // its schedule. The button is busy while the run is in flight so a
+  // double-click cannot fire the job twice; a paused job cannot be
+  // run (the backend would refuse it as disabled).
+  const handleRunCron = async (id: number, title: string) => {
+    if (cronRunning !== 0) return;
+    setCronRunning(id);
+    try {
+      const res = await api.runCronJob(id);
+      await onRefresh(memInput);
+      if (res.ran) {
+        onToast("info", `Ran now: ${title}`);
+      } else if (res.reason === "disabled") {
+        onToast("warn", `"${title}" is paused — enable it to run it now.`);
+      } else if (res.reason === "already-running") {
+        onToast("warn", `"${title}" is already running.`);
+      } else {
+        onToast("warn", `"${title}" did not run (${res.reason || "unknown reason"}).`);
+      }
+    } catch (e) {
+      onToast("error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setCronRunning(0);
     }
   };
 
@@ -530,6 +558,16 @@ export function MemoryCronPanel({
                   )}
                 </div>
                 <div style={{ display: "flex", gap: 6 }}>
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    style={{ padding: "5px 8px" }}
+                    onClick={() => void handleRunCron(j.id, j.title)}
+                    disabled={!j.enabled || cronRunning === j.id}
+                    title={j.enabled ? "Run this job now" : "Enable the job to run it now"}
+                  >
+                    <Zap size={13} />
+                  </button>
                   <button
                     type="button"
                     className="btn btn-ghost"
