@@ -12,6 +12,8 @@ Covered here, all offline (stub search/fetch, temp workspace):
 - Compare shape (Run 34): facts are sorted by side (word-boundary
   matching, shared when both/neither side is named) and presented as a
   side-by-side comparison; one-sided results are flagged low-confidence.
+  Run 35: comparative pronouns ("the former"/"the latter") and the fact's
+  source title also attribute a fact — a bare "it" still stays shared.
 - Unknown steps fail honestly, naming the step, with earlier results kept.
 - Write shape: a real file lands under the workspace notes folder, and
   the draft is flagged low-confidence (skeleton, escalates to LLM).
@@ -90,6 +92,25 @@ _CANNED_COMPARE = [
         "title": "Claude Opus coding",
         "url": "https://example.com/c1",
         "content": "Claude Opus writes careful code. It reviews its own output.",
+    },
+    {
+        "title": "Both support long context",
+        "url": "https://example.com/b1",
+        "content": "Both Gemini 4 and Claude Opus support long context. Both models handle large files.",
+    },
+]
+
+
+_CANNED_COMPARE_PRONOUNS = [
+    {
+        "title": "Gemini 4 speed",
+        "url": "https://example.com/g1",
+        "content": "It is fast and cheap. It answers in milliseconds.",
+    },
+    {
+        "title": "Claude Opus coding",
+        "url": "https://example.com/c1",
+        "content": "The latter writes careful code. It reviews its own output.",
     },
     {
         "title": "Both support long context",
@@ -310,6 +331,105 @@ class TestCompareHandlers(unittest.TestCase):
         self.assertEqual(_fact_side("Both models are fast.", "Gemini 4", "Claude Opus"), "shared")
         # A distinctive token ("Opus") is enough to name its side.
         self.assertEqual(_fact_side("Opus reviews its own output.", "Gemini 4", "Claude Opus"), "b")
+
+    def test_fact_side_comparative_pronouns(self):
+        # "the former"/"the first" name the first-named side, "the latter"/
+        # "the second" the second — without naming either side.
+        self.assertEqual(_fact_side("The former is fast and cheap.", "Gemini 4", "Claude Opus"), "a")
+        self.assertEqual(_fact_side("The latter writes careful code.", "Gemini 4", "Claude Opus"), "b")
+        self.assertEqual(_fact_side("The first one wins on speed.", "Gemini 4", "Claude Opus"), "a")
+        self.assertEqual(_fact_side("The second model is safer.", "Gemini 4", "Claude Opus"), "b")
+        self.assertEqual(_fact_side("THE FORMER is cheaper.", "Gemini 4", "Claude Opus"), "a")
+        # Both pronouns in one fact: about both sides, stays shared.
+        self.assertEqual(
+            _fact_side("The former is faster than the latter.", "Gemini 4", "Claude Opus"), "shared"
+        )
+        # A bare "former" without "the" is not a comparison anaphor.
+        self.assertEqual(
+            _fact_side("A former CEO praised both tools.", "Gemini 4", "Claude Opus"), "shared"
+        )
+        # A bare "it" has no referent in the frame — honestly stays shared.
+        self.assertEqual(_fact_side("It is fast and cheap.", "Gemini 4", "Claude Opus"), "shared")
+
+    def test_fact_side_source_attribution(self):
+        # A fact that names nothing is attributed to the side its source
+        # names — the title it was extracted from.
+        self.assertEqual(
+            _fact_side("It is fast and cheap.", "Gemini 4", "Claude Opus", "Gemini 4 speed"), "a"
+        )
+        self.assertEqual(
+            _fact_side("It reviews its own output.", "Gemini 4", "Claude Opus", "Claude Opus coding"), "b"
+        )
+        # A URL source works the same way (word boundaries around hyphens).
+        self.assertEqual(
+            _fact_side("It is fast.", "Gemini 4", "Claude Opus", "https://example.com/claude-opus-review"),
+            "b",
+        )
+        # A source naming both sides, or neither, attributes nothing.
+        self.assertEqual(
+            _fact_side("It is fast.", "Gemini 4", "Claude Opus", "Both models compared"), "shared"
+        )
+        self.assertEqual(
+            _fact_side("It is fast.", "Gemini 4", "Claude Opus", "AI news roundup"), "shared"
+        )
+
+    def test_fact_side_precedence(self):
+        # A named side outranks a conflicting pronoun and a conflicting
+        # source — the fact's own words win.
+        self.assertEqual(
+            _fact_side("Claude Opus is slow, the former is fast.", "Gemini 4", "Claude Opus"), "b"
+        )
+        self.assertEqual(
+            _fact_side("Gemini 4 is fast.", "Gemini 4", "Claude Opus", "Claude Opus review"), "a"
+        )
+        # A pronoun outranks a conflicting source: a "former" from a
+        # Claude-titled source still means side A.
+        self.assertEqual(
+            _fact_side("The former is faster.", "Gemini 4", "Claude Opus", "Claude Opus review"), "a"
+        )
+
+    def test_compare_items_sorts_pronoun_and_source_facts(self):
+        facts = {
+            "facts": [
+                {"fact": "The former is fast and cheap.", "source": "Claude Opus review"},
+                {"fact": "It reviews its own output.", "source": "Claude Opus coding"},
+                {"fact": "It is fast and cheap.", "source": "Gemini 4 speed"},
+                {"fact": "It does something.", "source": "AI news roundup"},
+                {"fact": "Both support long context.", "source": "Both compared"},
+            ],
+            "factCount": 5,
+        }
+        out = self.registry.default_handler(
+            "compare_items",
+            _threaded_input(
+                "Compare Gemini 4 with Claude Opus — sort the gathered facts by side",
+                {"extract_facts": facts},
+            ),
+        )
+        self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (2, 1, 2))
+        self.assertEqual(out["sideAFacts"][0]["fact"], "The former is fast and cheap.")
+        self.assertEqual(out["sideAFacts"][1]["fact"], "It is fast and cheap.")
+        self.assertEqual(out["sideBFacts"][0]["fact"], "It reviews its own output.")
+        self.assertEqual(out["sharedFacts"][0]["fact"], "It does something.")
+        self.assertEqual(out["sharedFacts"][1]["fact"], "Both support long context.")
+        self.assertEqual(out["confidence"], 0.7)
+
+    def test_compare_goal_pronoun_facts_end_to_end(self):
+        pronoun_registry = _make_registry(
+            self.tmp.name, search_fn=_canned_search(_CANNED_COMPARE_PRONOUNS)
+        )
+        planner = _make_planner()
+        report = planner.plan_goal(
+            "compare Gemini 4 with Claude Opus", default_handler=pronoun_registry.default_handler
+        )
+        self.assertEqual(report["status"], "completed")
+        compared = report["results"]["compare_items"]
+        self.assertEqual((compared["sideACount"], compared["sideBCount"], compared["sharedCount"]), (1, 1, 1))
+        # "It is fast and cheap." names nothing — the "Gemini 4 speed"
+        # source title puts it on side A; "The latter ..." is the pronoun.
+        self.assertEqual(compared["sideAFacts"][0]["fact"], "It is fast and cheap.")
+        self.assertEqual(compared["sideBFacts"][0]["fact"], "The latter writes careful code.")
+        self.assertIn("It is fast and cheap.", report["results"]["present_comparison"]["summary"])
 
     def test_compare_goal_end_to_end(self):
         planner = _make_planner()

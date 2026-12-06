@@ -184,26 +184,75 @@ def _side_tokens(side: str) -> List[str]:
     return [t for t in re.split(r"[^a-z0-9]+", (side or "").lower()) if len(t) >= 4]
 
 
-def _fact_side(fact: str, a: str, b: str) -> str:
+# Comparative pronouns that name a side without naming it: in a two-side
+# comparison "the former" is always the first-named side and "the latter"
+# the second — "the first"/"the second" read the same way. The "the" is
+# part of the pattern on purpose: a bare "former" ("former CEO") is not a
+# comparison anaphor. A bare "it" has no referent in the frame and is NOT
+# here — it stays shared (pinned by test).
+_COMPARE_PRONOUNS = (
+    (r"\bthe\s+former\b", "a"),
+    (r"\bthe\s+latter\b", "b"),
+    (r"\bthe\s+first\b", "a"),
+    (r"\bthe\s+second\b", "b"),
+)
+
+
+def _fact_side(fact: str, a: str, b: str, source: str = "") -> str:
     """Which side a fact belongs to: "a", "b", or "shared" (mentions both,
     or neither — a fact about the comparison itself, e.g. "both support
-    long context", belongs to neither side alone). Full-name containment
-    wins; distinctive-token containment is the fallback. Matching is
-    word-boundary based, so a one-letter side ("A") never matches the
-    "a" inside "quantum"."""
+    long context", belongs to neither side alone). Precedence, strongest
+    signal first:
+
+    1. The fact's own words — full-name containment wins, distinctive
+       tokens are the fallback (word-boundary based, so a one-letter
+       side ("A") never matches the "a" inside "quantum").
+    2. Comparative pronouns — "the former"/"the first" name side A,
+       "the latter"/"the second" name side B. Only consulted when the
+       fact names neither side; both pronouns in one fact mean the fact
+       is about both sides, so it stays shared.
+    3. The fact's source — the title/URL it was extracted from (Run 35):
+       a source that names one side only attributes the fact to that
+       side, so "It is fast and cheap." from "Gemini 4 speed" lands on
+       side A even though the sentence itself names nothing.
+
+    A level that names both sides ends the search as shared — the fact
+    is genuinely about both, and a weaker signal must not overrule it."""
     text = (fact or "").lower()
 
-    def _mentions(side: str, tokens: List[str]) -> bool:
-        if re.search(r"\b" + re.escape(side.lower()) + r"\b", text):
+    def _mentions(haystack: str, side: str, tokens: List[str]) -> bool:
+        if re.search(r"\b" + re.escape(side.lower()) + r"\b", haystack):
             return True
-        return any(re.search(r"\b" + re.escape(tok) + r"\b", text) for tok in tokens)
+        return any(re.search(r"\b" + re.escape(tok) + r"\b", haystack) for tok in tokens)
 
-    in_a = _mentions(a, _side_tokens(a))
-    in_b = _mentions(b, _side_tokens(b))
-    if in_a and not in_b:
-        return "a"
-    if in_b and not in_a:
-        return "b"
+    def _named(haystack: str) -> str:
+        """One side, both sides, or neither — for a piece of text."""
+        in_a = _mentions(haystack, a, _side_tokens(a))
+        in_b = _mentions(haystack, b, _side_tokens(b))
+        if in_a and in_b:
+            return "both"
+        if in_a:
+            return "a"
+        if in_b:
+            return "b"
+        return "neither"
+
+    named = _named(text)
+    if named in ("a", "b"):
+        return named
+    if named == "both":
+        return "shared"
+
+    pronoun_sides = {side for pattern, side in _COMPARE_PRONOUNS if re.search(pattern, text)}
+    if len(pronoun_sides) == 1:
+        return pronoun_sides.pop()
+    if len(pronoun_sides) > 1:
+        return "shared"
+
+    if source:
+        sourced = _named(str(source).lower())
+        if sourced in ("a", "b"):
+            return sourced
     return "shared"
 
 
@@ -490,11 +539,12 @@ class StepHandlerRegistry:
 
     def _compare_items(self, text: str) -> Dict[str, Any]:
         """Sort the gathered facts by side: each fact from ``extract_facts``
-        goes to side A, side B, or "shared" (both/neither — see
-        ``_fact_side``). Standalone (no prior facts) it gathers the facts
-        itself, like ``_extract_facts`` does. Confidence is lower when one
-        side has nothing to say — a one-sided comparison is a weak result
-        and the plan report should flag it."""
+        goes to side A, side B, or "shared" — see ``_fact_side`` for the
+        precedence (the fact's own words, then comparative pronouns, then
+        the source title it was extracted from). Standalone (no prior
+        facts) it gathers the facts itself, like ``_extract_facts`` does.
+        Confidence is lower when one side has nothing to say — a one-sided
+        comparison is a weak result and the plan report should flag it."""
         a, b = _compare_sides(text)
         prior = _prior_results(text)
         facts = _prior_step(prior, "extract_facts").get("facts", []) or []
@@ -506,7 +556,9 @@ class StepHandlerRegistry:
         for item in facts:
             if not isinstance(item, dict) or not item.get("fact"):
                 continue
-            bucket = {"a": side_a, "b": side_b, "shared": shared}[_fact_side(str(item["fact"]), a, b)]
+            bucket = {"a": side_a, "b": side_b, "shared": shared}[
+                _fact_side(str(item["fact"]), a, b, str(item.get("source") or ""))
+            ]
             bucket.append({"fact": str(item["fact"]), "source": str(item.get("source") or "")[:180]})
         return {
             "confidence": 0.7 if side_a and side_b else 0.5,
