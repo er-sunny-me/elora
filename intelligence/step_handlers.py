@@ -770,6 +770,36 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
     preceder, "contrasts" stems to nothing in ``_POINTER_VERBS``,
     so the skip cannot steal a genuine verb).
 
+    Run 51: "in comparison to" / "in comparison with" — the same
+    three-word shape, and the worst version of the bug yet: the
+    fact landed on the WRONG side, not just shared — "The former
+    in comparison to the latter wins." was side B, because the
+    former read nothing while the latter misread "wins" as its
+    own subject ("comparison" is no preceder, so unlike Runs 49
+    and 50 the backward half was missing too — probe-measured,
+    /tmp/probe_run51_comparison.py). Both phrases join the
+    three-word lookback and the forward parenthetical skip — and
+    the clause scrub as well, which the earlier phrases already
+    had: the scrub did NOT write "in comparison to/with" out, so
+    "It is cheap, in comparison to the latter." was neither
+    scrubbed nor an object-pointer exclusion (probe-measured:
+    scrub returned it unchanged, ``_object_pointer_side`` "").
+    No marker entry is needed — "comparison" already is one, so
+    an ordinal fact whose only marker is the phrase itself ("The
+    first in comparison to the second runs.") already consults
+    its ordinals (probe-measured: context True before the change).
+    A fronted phrase ("In comparison to the former, the latter
+    wins.") still leaves the latter its subject: the fronted
+    pointer itself is read as the object of its own phrase (kind
+    "preceded", via the three-word lookback), while the fact
+    lands on B. "in" / "comparison" / "to" / "with" collide with
+    no word the gate reads as a verb or noun (verified
+    programmatically before the edit — "comparison" stems to
+    nothing in ``_POINTER_VERBS`` / ``_POINTER_NOUNS``; the verb
+    is "compare", and "compared" is a preceder, so the skip
+    cannot steal a genuine verb: "The former compared the
+    latter." still lands on A via the Run 41 shape rule).
+
     A parenthetical contrast is skipped: in "The latter, unlike the
     former, is faster." the word after "the latter" is "unlike", but the
     pointer's real follower is the verb after the parenthetical closes
@@ -808,6 +838,14 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
     # shape, same belt-and-braces entry: the two-word lookback
     # already catches it via "contrast" in ``_POINTER_PRECEDERS``
     # (probe-measured: the latter's kind was already "preceded").
+    # Run 51: "in comparison to" / "in comparison with" join them
+    # too — same three-word shape, but this time the entry is NOT
+    # belt and braces: "comparison" is no preceder ("compared" is,
+    # "comparison" is not), so without it the latter is not the
+    # object at all — it reads the clause's verb as its own subject
+    # and the fact lands on the WRONG side (probe-measured:
+    # "The former in comparison to the latter wins." -> B, kind of
+    # the former "", kind of the latter "verb").
     if len(words_before) >= 3 and words_before[-3:] in (
         ["in", "place", "of"],
         ["in", "lieu", "of"],
@@ -816,6 +854,8 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
         ["in", "favor", "of"],
         ["as", "opposed", "to"],
         ["in", "contrast", "to"],
+        ["in", "comparison", "to"],
+        ["in", "comparison", "with"],
     ):
         return "preceded"
     words_after = re.findall(r"[a-z0-9]+", text[match.end():])
@@ -854,9 +894,21 @@ def _pointer_use_kind(text: str, match: "re.Match[str]") -> str:
     # "contrast" is a preceder, not a verb ("contrasts" stems to
     # nothing in ``_POINTER_VERBS``), so the skip can never steal a
     # genuine verb.
+    # Run 51: "in comparison to" / "in comparison with" are skipped
+    # the same way — "in comparison to the latter" is five words
+    # too, and here BOTH halves were missing: the backward check
+    # did not make the latter the object either ("comparison" is no
+    # preceder), so without the skip the former read nothing AND the
+    # latter misread "wins" as its own subject — the fact landed on
+    # the wrong side, not just shared. "comparison" is not a verb
+    # ("comparison" stems to nothing in ``_POINTER_VERBS`` — the
+    # verb is "compare", and "compared" is a preceder, not a phrase
+    # word), so the skip can never steal a genuine verb: "The
+    # former compared the latter." still lands on A via the Run 41
+    # shape rule, pinned by test.
     if (
         len(words_after) >= 5
-        and words_after[0:3] in (["in", "place", "of"], ["in", "lieu", "of"], ["in", "preference", "to"], ["in", "favour", "of"], ["in", "favor", "of"], ["as", "opposed", "to"], ["in", "contrast", "to"])
+        and words_after[0:3] in (["in", "place", "of"], ["in", "lieu", "of"], ["in", "preference", "to"], ["in", "favour", "of"], ["in", "favor", "of"], ["as", "opposed", "to"], ["in", "contrast", "to"], ["in", "comparison", "to"], ["in", "comparison", "with"])
         and words_after[3] == "the"
         and words_after[4] in _POINTER_WORDS
     ):
@@ -1157,9 +1209,15 @@ def _scrub_frame_words(text: str) -> str:
 # different family (preference, not substitution). Run 48: "in
 # favour of" / "in favor of" join them too — same three-word
 # shape, preference family, British and American spellings both.
+# Run 51: "in comparison to" / "in comparison with" join them too —
+# same three-word shape, both prepositions ("to" and "with"). Unlike
+# the earlier phrases the scrub did NOT already write this one out:
+# before this run "It is cheap, in comparison to the latter." came
+# back unchanged and was no object-pointer exclusion either
+# (probe-measured), so the entry is load-bearing here, not a pin.
 _POINTER_CLAUSE_PRECEDER = (
     r"(?:unlike|than|versus|vs\.?|against|beside|compared\s+(?:with|to)"
-    r"|in\s+contrast\s+to|as\s+opposed\s+to|in\s+place\s+of|in\s+lieu\s+of|in\s+preference\s+to|in\s+favour\s+of|in\s+favor\s+of)"
+    r"|in\s+contrast\s+to|as\s+opposed\s+to|in\s+place\s+of|in\s+lieu\s+of|in\s+preference\s+to|in\s+favour\s+of|in\s+favor\s+of|in\s+comparison\s+(?:to|with))"
 )
 _POINTER_CLAUSE_TRAILING = re.compile(
     r",?\s*" + _POINTER_CLAUSE_PRECEDER + r"\s+the\s+(?:former|latter|first|second)\b[^.,;]*[.,;]?\s*$",

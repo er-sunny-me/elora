@@ -1421,6 +1421,186 @@ class TestCompareHandlers(unittest.TestCase):
             "shared",
         )
 
+    def test_fact_side_in_comparison_to_with_contrast(self):
+        # Run 51: Run 50 limitation (9) — "in comparison to" /
+        # "in comparison with" were not a three-word lookback phrase
+        # at all, so "The former in comparison to the latter wins."
+        # landed on the WRONG side (B): the latter was not even the
+        # object ("comparison" is no preceder — "compared" is, so the
+        # two-word lookback never caught it), it misread "wins" as
+        # its own subject, and the former read nothing. The probe
+        # measured it before the change (side B, detail ("b",
+        # "pronoun"), kind of the former "", kind of the latter
+        # "verb"). Both phrases now join the three-word lookback and
+        # the forward parenthetical skip — and the clause scrub too,
+        # which the earlier phrases already had: the scrub did not
+        # write "in comparison to/with" out, so "It is cheap, in
+        # comparison to the latter." was neither scrubbed nor an
+        # object-pointer exclusion. No marker entry is needed:
+        # "comparison" already is one. The true subject is now
+        # recovered, both directions, both prepositions:
+        for phrase in ("in comparison to", "in comparison with"):
+            self.assertEqual(
+                _fact_side(
+                    f"The former {phrase} the latter wins.", "Gemini 4", "Claude Opus"
+                ),
+                "a",
+            )
+            self.assertEqual(
+                _fact_side(
+                    f"The latter {phrase} the former wins.", "Gemini 4", "Claude Opus"
+                ),
+                "b",
+            )
+            self.assertEqual(
+                _fact_side_detail(
+                    f"The former {phrase} the latter wins.", "Gemini 4", "Claude Opus"
+                ),
+                ("a", "pronoun"),
+            )
+            self.assertEqual(
+                _fact_side_detail(
+                    f"The latter {phrase} the former wins.", "Gemini 4", "Claude Opus"
+                ),
+                ("b", "pronoun"),
+            )
+        # Same shape via a parenthetical contrast, and with other verbs:
+        self.assertEqual(
+            _fact_side(
+                "The former, in comparison to the latter, wins.", "Gemini 4", "Claude Opus"
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The latter, in comparison with the former, is faster.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former in comparison with the latter is faster.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The latter in comparison to the former writes careful code.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "b",
+        )
+        # Adverbs on either side of the phrase still read through:
+        self.assertEqual(
+            _fact_side(
+                "The former clearly in comparison to the latter wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former in comparison with the latter clearly wins.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "a",
+        )
+        # Ordinals, including one whose only comparative marker is
+        # the phrase itself — which needs no new marker entry here,
+        # because "comparison" already is one ("runs" is a verb, not
+        # a marker, so the phrase has to supply the context, Run 51):
+        self.assertEqual(
+            _fact_side(
+                "The first in comparison to the second wins.", "Gemini 4", "Claude Opus"
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The first in comparison with the second runs.", "Gemini 4", "Claude Opus"
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The second in comparison to the first runs.", "Gemini 4", "Claude Opus"
+            ),
+            "b",
+        )
+        # A fronted phrase does not steal the subject — the latter
+        # really wins here:
+        self.assertEqual(
+            _fact_side(
+                "In comparison to the former, the latter wins.", "Gemini 4", "Claude Opus"
+            ),
+            "b",
+        )
+        self.assertEqual(
+            _fact_side(
+                "In comparison with the latter, the former wins.", "Gemini 4", "Claude Opus"
+            ),
+            "a",
+        )
+        # An object pointer on its own still attributes nothing:
+        self.assertEqual(
+            _fact_side(
+                "It is cheap, in comparison to the latter.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side_detail(
+                "It is cheap, in comparison with the latter.", "Gemini 4", "Claude Opus"
+            ),
+            ("shared", "unattributed"),
+        )
+        # The marker does not leak onto sequence language: "step" is
+        # no pointer follower, so the phrase alone cannot attribute.
+        self.assertEqual(
+            _fact_side(
+                "The first step runs in comparison to the download.",
+                "Gemini 4",
+                "Claude Opus",
+            ),
+            "shared",
+        )
+        # The phrase only skips when it points at the other side —
+        # "the download" is not a pointer, and neither is "the
+        # other" (the skip names pointer words only, same as every
+        # earlier phrase), so nothing is read through.
+        self.assertEqual(
+            _fact_side(
+                "The former in comparison to the download wins.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The former in comparison with the other wins.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        # A bare phrase with no verb after it fails closed.
+        self.assertEqual(
+            _fact_side(
+                "The former in comparison to the latter.", "Gemini 4", "Claude Opus"
+            ),
+            "shared",
+        )
+        # "compared" as a genuine verb is not stolen by the phrase:
+        # the Run 41 shape rule still reads it.
+        self.assertEqual(
+            _fact_side("The former compared the latter.", "Gemini 4", "Claude Opus"),
+            "a",
+        )
+
     def test_fact_side_pointer_unknown_verb_structural_object(self):
         # Run 41: Run 40 limitation (9) — a verb the list does not know
         # ("The latter outshines the other.") failed closed to shared.
@@ -2053,6 +2233,44 @@ class TestCompareHandlers(unittest.TestCase):
         self.assertEqual(kind("The former in contrast to the other wins.", "former"), "")
         self.assertEqual(kind("The former in contrast to the latter.", "former"), "")
         self.assertEqual(kind("The former in contrast to the latter.", "latter"), "preceded")
+        # Run 51: "in comparison to" / "in comparison with" — same
+        # three-word shape, but the worst version of the bug: the
+        # probe measured the latter reading "wins" as its own verb
+        # while the former read nothing, so the fact landed on the
+        # wrong side. Both halves were missing — "comparison" is no
+        # preceder — so the three-word lookback is load-bearing
+        # here, not belt and braces.
+        for phrase in ("in comparison to", "in comparison with"):
+            self.assertEqual(kind(f"The former {phrase} the latter wins.", "former"), "verb")
+            self.assertEqual(kind(f"The former {phrase} the latter wins.", "latter"), "preceded")
+            self.assertEqual(kind(f"The latter {phrase} the former wins.", "latter"), "verb")
+            self.assertEqual(kind(f"The latter {phrase} the former wins.", "former"), "preceded")
+        self.assertEqual(kind("The former in comparison to the latter is faster.", "former"), "verb")
+        self.assertEqual(kind("The former in comparison to the latter is faster.", "latter"), "preceded")
+        # The object half of a parenthetical "in comparison to/with"
+        # is "preceded" too; the subject half reads its verb through it.
+        self.assertEqual(kind("The former, in comparison to the latter, wins.", "former"), "verb")
+        self.assertEqual(kind("The former, in comparison to the latter, wins.", "latter"), "preceded")
+        self.assertEqual(kind("The latter, in comparison with the former, is faster.", "latter"), "verb")
+        self.assertEqual(kind("The latter, in comparison with the former, is faster.", "former"), "preceded")
+        # Adverbs on either side of the phrase still read through.
+        self.assertEqual(kind("The former clearly in comparison to the latter wins.", "former"), "verb")
+        self.assertEqual(kind("The former in comparison with the latter clearly wins.", "former"), "verb")
+        # A fronted "in comparison to/with" phrase does not steal
+        # the subject: the latter reads its verb, and the fronted
+        # pointer itself is the object of its own phrase.
+        self.assertEqual(kind("In comparison to the former, the latter wins.", "latter"), "verb")
+        self.assertEqual(kind("In comparison to the former, the latter wins.", "former"), "preceded")
+        self.assertEqual(kind("In comparison with the latter, the former wins.", "former"), "verb")
+        # The phrase only skips when it points at the other side, and
+        # a bare phrase with no verb after it fails closed.
+        self.assertEqual(kind("The former in comparison to the download wins.", "former"), "")
+        self.assertEqual(kind("The former in comparison with the other wins.", "former"), "")
+        self.assertEqual(kind("The former in comparison to the latter.", "former"), "")
+        self.assertEqual(kind("The former in comparison to the latter.", "latter"), "preceded")
+        # "compared" as a genuine verb is not stolen: the Run 41 shape
+        # rule still reads it ("compared" followed by "the latter").
+        self.assertEqual(kind("The former compared the latter.", "former"), "verb")
         # The phrase only skips when it points at the other side, and
         # a bare phrase with no verb after it fails closed.
         self.assertEqual(kind("The former in favour of the download wins.", "former"), "")
@@ -2860,6 +3078,34 @@ class TestCompareHandlers(unittest.TestCase):
         self.assertEqual(
             _scrub_pointer_clause("As opposed to the latter."), "As opposed to the latter."
         )
+        # Run 51: "in comparison to" / "in comparison with" clauses
+        # scrub the same way, trailing and leading, both prepositions
+        # — and this one is load-bearing, not a pin: before this run
+        # the scrub returned these facts unchanged (probe-measured).
+        self.assertEqual(
+            _scrub_pointer_clause("It is cheap, in comparison to the latter."), "It is cheap"
+        )
+        self.assertEqual(
+            _scrub_pointer_clause("In comparison to the latter, it is cheap."), "it is cheap."
+        )
+        self.assertEqual(
+            _scrub_pointer_clause("It is cheap, in comparison with the former."), "It is cheap"
+        )
+        self.assertEqual(
+            _scrub_pointer_clause("In comparison with the former, it is cheap."), "it is cheap."
+        )
+        # A mid-sentence "in comparison to" clause is NOT stripped — fail closed.
+        self.assertEqual(
+            _scrub_pointer_clause("It is cheap, in comparison to the latter, and fast."),
+            "It is cheap, in comparison to the latter, and fast.",
+        )
+        # A bare "in comparison to" clause leaves nothing meaningful:
+        # the original comes back, so the fact degrades to the old
+        # behaviour.
+        self.assertEqual(
+            _scrub_pointer_clause("In comparison to the latter."),
+            "In comparison to the latter.",
+        )
         # A mid-sentence "in place of" clause is NOT stripped — fail closed.
         self.assertEqual(
             _scrub_pointer_clause("It is cheap, in place of the latter, and fast."),
@@ -2919,6 +3165,16 @@ class TestCompareHandlers(unittest.TestCase):
         # level-2 change cannot silently break it.
         self.assertEqual(_object_pointer_side("It is cheap, in contrast to the latter.", a, b), "b")
         self.assertEqual(_object_pointer_side("It is cheap, in contrast to the former.", a, b), "a")
+        # Run 51: the "in comparison to" / "in comparison with"
+        # object pointer is an exclusion the same way — and this one
+        # is load-bearing, not a pin: before this run the latter was
+        # no object pointer at all ("comparison" is no preceder) and
+        # the scrub did not write the phrase out, so the exclusion
+        # returned "" (probe-measured).
+        self.assertEqual(_object_pointer_side("It is cheap, in comparison to the latter.", a, b), "b")
+        self.assertEqual(_object_pointer_side("It is cheap, in comparison to the former.", a, b), "a")
+        self.assertEqual(_object_pointer_side("It is cheap, in comparison with the latter.", a, b), "b")
+        self.assertEqual(_object_pointer_side("It is cheap, in comparison with the former.", a, b), "a")
         # A subject pointer is not an object pointer, even with an
         # object pointer in the same fact — level 2 owns those.
         self.assertEqual(_object_pointer_side("The former is faster than the latter.", a, b), "")
@@ -3293,6 +3549,36 @@ class TestCompareHandlers(unittest.TestCase):
         self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (2, 2, 1))
         self.assertEqual(out["sideAFacts"][1]["fact"], "The former in contrast to the latter wins.")
         self.assertEqual(out["sideBFacts"][1]["fact"], "The latter in contrast to the former wins.")
+        self.assertEqual(out["sharedFacts"][0]["fact"], "It does something.")
+        self.assertEqual(out["confidence"], 0.7)
+
+    def test_compare_items_in_comparison_to_with_pointer_facts(self):
+        # Run 51, end to end: a subject pointer plus an "in
+        # comparison to/with" object pointer lands on the subject's
+        # side through level 2 — no embedder needed. Before Run 51
+        # these facts landed on the WRONG side (the object pointer
+        # was not an object at all, and the subject pointer read
+        # nothing, probe-measured).
+        facts = {
+            "facts": [
+                {"fact": "Gemini 4 is fast and cheap.", "source": "Gemini 4 speed"},
+                {"fact": "Claude Opus writes careful code.", "source": "Claude Opus coding"},
+                {"fact": "The former in comparison to the latter wins.", "source": "AI news roundup"},
+                {"fact": "The latter in comparison with the former wins.", "source": "AI news roundup"},
+                {"fact": "It does something.", "source": "AI news roundup"},
+            ],
+            "factCount": 5,
+        }
+        out = self.registry.default_handler(
+            "compare_items",
+            _threaded_input(
+                "Compare Gemini 4 with Claude Opus — sort the gathered facts by side",
+                {"extract_facts": facts},
+            ),
+        )
+        self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (2, 2, 1))
+        self.assertEqual(out["sideAFacts"][1]["fact"], "The former in comparison to the latter wins.")
+        self.assertEqual(out["sideBFacts"][1]["fact"], "The latter in comparison with the former wins.")
         self.assertEqual(out["sharedFacts"][0]["fact"], "It does something.")
         self.assertEqual(out["confidence"], 0.7)
 
