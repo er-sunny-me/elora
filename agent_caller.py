@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -55,7 +56,11 @@ def _get_start_apps(force: bool = False) -> List[Tuple[str, str]]:
         )
         raw = (proc.stdout or "").strip()
         if raw:
-            parsed = json.loads(raw)
+            # PowerShell ConvertTo-Json may emit literal control chars.
+            try:
+                parsed = json.loads(raw)
+            except ValueError:
+                parsed = json.loads(raw, strict=False)
             if isinstance(parsed, dict):
                 parsed = [parsed]
             out: List[Tuple[str, str]] = []
@@ -148,6 +153,21 @@ AGENT_CATALOG: List[Dict[str, Any]] = [
         "headless": True,
         "priorityByDomain": {"coding": 88},
         "summary": "OpenCode CLI (`opencode run`) and OpenCode Desktop app.",
+    },
+    {
+        "id": "codex",
+        "label": "Muse",
+        "aliases": ["codex", "gpt codex", "codex cli"],
+        "domains": ["coding", "research", "writing"],
+        "cliNames": ["codex", "codex.ps1", "codex.cmd"],
+        "extraPaths": [
+            r"%APPDATA%\npm\codex.ps1",
+            r"%APPDATA%\npm\codex.cmd",
+        ],
+        "appNames": ["Codex"],
+        "headless": True,
+        "priorityByDomain": {"coding": 92, "research": 70, "writing": 75},
+        "summary": "Muse via ChatGPT subscription auth (`codex exec`) — no API key needed when logged in. Falls back to OPENAI_API_KEY auth if configured.",
     },
     {
         "id": "cursor",
@@ -707,6 +727,53 @@ def call_pc_agent(
         if entry.get("appName") and app_launcher is not None:
             res = app_launcher(entry["appName"])
             return {**res, "selectedAgent": "opencode", "mode": "interactive"}
+
+    # --- 3b. Muse (ChatGPT subscription auth — no API key needed) ---
+    if chosen_id == "codex":
+        codex_cli = entry.get("cliPath")
+        if clean_prompt and clean_mode != "interactive" and codex_cli:
+            out_path = ""
+            try:
+                with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as tf:
+                    out_path = tf.name
+            except Exception:
+                out_path = ""
+            if clean_session.lower() in ("latest", "continue", "last"):
+                args = ["exec", "resume", "--last"]
+            elif clean_session and clean_session.lower() != "new":
+                args = ["exec", "resume", clean_session]
+            else:
+                args = ["exec", "--skip-git-repo-check"]
+            if clean_dir and os.path.isdir(os.path.expanduser(clean_dir)):
+                args.extend(["-C", os.path.expanduser(clean_dir)])
+            if out_path:
+                args.extend(["-o", out_path])
+            args.append(clean_prompt)
+            run_res = _run_headless_cli(_wrap_cli_cmd(codex_cli, args), working_dir=clean_dir, timeout=300)
+            output = ""
+            if out_path:
+                try:
+                    with open(out_path, "r", encoding="utf-8", errors="replace") as f:
+                        output = f.read().strip()
+                except Exception:
+                    output = ""
+                finally:
+                    try:
+                        os.unlink(out_path)
+                    except Exception:
+                        pass
+            if output:
+                run_res = {**run_res, "output": output[:12000]}
+            return {
+                **run_res,
+                "selectedAgent": "codex",
+                "mode": "headless",
+                "taskType": domain,
+                "session": clean_session or "default",
+            }
+        if entry.get("appName") and app_launcher is not None:
+            res = app_launcher(entry["appName"])
+            return {**res, "selectedAgent": "codex", "mode": "interactive"}
 
     # --- 4. IDE / DESKTOP APPS (Antigravity, Cursor, VS Code, ChatGPT, OBS, Discord, etc.) ---
     if chosen_id in ("antigravity", "cursor", "vscode") and clean_dir and entry.get("cliPath"):

@@ -77,6 +77,22 @@ def _is_long_running_ps_cmd(cmd: str) -> bool:
     return bool(_LONG_PS_CMD_RE.search(cmd or ""))
 
 
+def _loads_json_lenient(raw: str) -> Any:
+    """Parse JSON from a subprocess (PowerShell/CLI) even when it contains
+    literal control characters inside strings.
+
+    Windows PowerShell 5.1's ConvertTo-Json and some CLIs emit raw tabs /
+    newlines inside string values, which strict json.loads rejects with
+    "Invalid control character at: line 1 column N" — that error used to
+    kill OCR/click_screen_text outright. strict=False allows control
+    characters in strings while keeping all other validation.
+    """
+    try:
+        return json.loads(raw)
+    except Exception:
+        return json.loads(raw, strict=False)
+
+
 def _check_unsafe_powershell(cmd: str) -> Optional[str]:
     """Fail fast on known blind/hanging PowerShell patterns before spawning a 90s shell."""
     low = (cmd or "").lower()
@@ -1083,7 +1099,10 @@ class PcController:
             raw = proc.stdout.readline().strip()
         if not raw:
             return {"ok": False, "error": "Empty OCR worker response"}
-        parsed = json.loads(raw)
+        try:
+            parsed = _loads_json_lenient(raw)
+        except Exception as e:
+            return {"ok": False, "error": f"OCR worker returned unreadable output: {e}"}
         if isinstance(parsed, dict) and parsed.get("error"):
             return {"ok": False, "error": str(parsed["error"])}
         items = [parsed] if isinstance(parsed, dict) else (parsed or [])
@@ -1125,6 +1144,35 @@ class PcController:
                     os.unlink(tmp_path)
                 except Exception:
                     pass
+
+    def _safe_window_titles(self):
+        try:
+            return {str(w.get("title") or "") for w in (self.list_open_windows() or [])}
+        except Exception:
+            return set()
+
+    def _click_verify_fields(self, before_title: str, before_titles) -> Dict[str, Any]:
+        """Post-click honesty check: did anything observable change?
+
+        A dispatched pyautogui click that missed its target still returns
+        ok from the OS — without this, the agent told the user "click kar
+        diya" when nothing happened. verified=True only when the
+        foreground window title changed or the window set changed.
+        Never raises: any probe failure simply means unverified.
+        """
+        try:
+            after_title = self.get_active_window_title() or ""
+        except Exception:
+            after_title = ""
+        try:
+            after_titles = self._safe_window_titles()
+        except Exception:
+            after_titles = set()
+        verified = bool(
+            (after_title and after_title != before_title)
+            or (after_titles and before_titles and after_titles != before_titles)
+        )
+        return {"verified": verified, "foregroundWindow": after_title}
 
     def _click_screen_text(self, query: str, double_click: bool = False, right_click: bool = False) -> Dict[str, Any]:
         q = (query or "").strip()
@@ -1183,7 +1231,20 @@ class PcController:
             return {"ok": False, "error": err, "attempts": attempts, "retried": True}
         time.sleep(0.4)
         self._push_screen_frame()
-        res = {"ok": True, "provider": "windows-ocr", "matched": best_line["text"], "x": cx, "y": cy, "score": round(best_score, 2)}
+        # Verify the click actually changed the screen (OCR text set before
+        # vs after). A missed click leaves the text unchanged -> verified
+        # False, and the annotation layer then forbids claiming success.
+        before_texts = {str(l.get("text") or "") for l in lines}
+        screen_changed = False
+        try:
+            ocr_after = self._ocr_screen_lines()
+            if ocr_after.get("ok"):
+                after_texts = {str(l.get("text") or "") for l in (ocr_after.get("lines") or [])}
+                screen_changed = bool(after_texts and after_texts != before_texts)
+        except Exception:
+            screen_changed = False
+        res = {"ok": True, "provider": "windows-ocr", "matched": best_line["text"], "x": cx, "y": cy, "score": round(best_score, 2),
+               "verified": screen_changed, "screenChanged": screen_changed}
         if attempts > 1:
             res.update(attempts=attempts, retried=True)
         return res
@@ -1346,6 +1407,11 @@ class PcController:
                     return {"ok": False, "error": "Control changed. Inspect the current screen before clicking."}
                 cx, cy = target["center"]
                 btn = "right" if right else "left"
+                _before_names = {str(e.get("name") or "") for e in fresh}
+                try:
+                    _before_title = self.get_active_window_title() or ""
+                except Exception:
+                    _before_title = ""
                 ok, err, attempts = self._retry_ui(
                     lambda: pyautogui.click(x=cx, y=cy, clicks=2 if dbl else 1, button=btn),
                     "click_element",
@@ -1354,7 +1420,18 @@ class PcController:
                     return {"ok": False, "error": err, "attempts": attempts, "retried": True}
                 time.sleep(0.35)
                 self._push_screen_frame()
-                res = {"ok": True, "clicked": target}
+                # Verify observable change (UI element set or foreground
+                # window) so a missed coordinate click is not reported as
+                # a confirmed click.
+                _verified = False
+                try:
+                    _after_names = {str(e.get("name") or "") for e in self._collect_ui_elements()}
+                    _after_title = self.get_active_window_title() or ""
+                    _verified = bool((_after_names and _after_names != _before_names)
+                                     or (_after_title and _after_title != _before_title))
+                except Exception:
+                    _verified = False
+                res = {"ok": True, "clicked": target, "verified": _verified}
                 if attempts > 1:
                     res.update(attempts=attempts, retried=True)
                 return res
@@ -1372,6 +1449,11 @@ class PcController:
                     y = int(raw_y)
                 button = str(args.get("button", "left")).lower()
                 clicks = int(args.get("clicks", 1))
+                try:
+                    _before_title = self.get_active_window_title() or ""
+                except Exception:
+                    _before_title = ""
+                _before_titles = self._safe_window_titles()
                 ok, err, attempts = self._retry_ui(
                     lambda: pyautogui.click(x=x, y=y, clicks=clicks, button=button),
                     "click_coordinates",
@@ -1380,7 +1462,7 @@ class PcController:
                     return {"ok": False, "error": err, "attempts": attempts, "retried": True}
                 time.sleep(0.35)
                 self._push_screen_frame()
-                res = {"ok": True, "x": x, "y": y, "button": button}
+                res = {"ok": True, "x": x, "y": y, "button": button, **self._click_verify_fields(_before_title, _before_titles)}
                 if attempts > 1:
                     res.update(attempts=attempts, retried=True)
                 return res
@@ -1466,7 +1548,7 @@ class PcController:
                     pyautogui.press("enter")
                 time.sleep(0.3)
                 self._push_screen_frame()
-                res = {"ok": True, "typed": text}
+                res = {"ok": True, "typed": text, "verified": False}
                 if attempts > 1:
                     res.update(attempts=attempts, retried=True)
                 return res
@@ -1489,7 +1571,7 @@ class PcController:
                     return {"ok": False, "error": err, "attempts": attempts, "retried": True}
                 time.sleep(0.3)
                 self._push_screen_frame()
-                res = {"ok": True, "keys": keys}
+                res = {"ok": True, "keys": keys, "verified": False}
                 if attempts > 1:
                     res.update(attempts=attempts, retried=True)
                 return res
@@ -2116,7 +2198,7 @@ class PcController:
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
             if proc.returncode == 0 and proc.stdout.strip():
-                data = json.loads(proc.stdout)
+                data = _loads_json_lenient(proc.stdout)
                 if isinstance(data, dict):
                     data = [data]
                 items: List[Tuple[str, str]] = []
@@ -2188,6 +2270,19 @@ class PcController:
         # afterwards (None when enumeration is unavailable, e.g. Linux).
         before_windows = self._safe_list_windows()
 
+        # Windows protocol URIs (ms-settings:system, ms-settings:display,
+        # spotify:, whatsapp:) launch directly — fuzzy app matching can
+        # never resolve them ("Could not find installed app matching
+        # 'ms-settings:system'"). A drive path like C:\... is not a URI.
+        if re.match(r"^[a-z][a-z0-9+.\-]*:", raw, re.IGNORECASE) and not re.match(r"^[a-z]:[\\/]", raw, re.IGNORECASE):
+            try:
+                os.startfile(raw)  # type: ignore[attr-defined]
+                time.sleep(0.9)
+                self._push_screen_frame()
+                return self._launch_result(raw, raw, before_windows)
+            except Exception as e:
+                return {"ok": False, "error": f"Failed to launch URI '{raw}': {e}"}
+
         q = self._normalize_app_query(raw)
         aliases = {
             "chrome": "chrome.exe",
@@ -2207,6 +2302,10 @@ class PcController:
             "vs code": "code",
             "vscode": "code",
             "settings": "ms-settings:",
+            "settings system": "ms-settings:system",
+            "system settings": "ms-settings:system",
+            "display settings": "ms-settings:display",
+            "settings display": "ms-settings:display",
             "task manager": "taskmgr.exe",
             "paint": "mspaint.exe",
             "spotify": "spotify:",
@@ -2216,7 +2315,7 @@ class PcController:
         target = aliases.get(q)
         if target:
             try:
-                if target.endswith(":"):
+                if target.endswith(":") or re.match(r"^[a-z][a-z0-9+.\-]*:", target, re.IGNORECASE):
                     os.startfile(target)  # type: ignore[attr-defined]
                     time.sleep(0.8)
                     self._push_screen_frame()

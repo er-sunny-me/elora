@@ -156,12 +156,17 @@ class ClickScreenTextRescanTests(unittest.TestCase):
         ctrl = _ctrl()
         first = self._fake_ocr([{"text": "Something else", "cx": 10, "cy": 10}])
         second = self._fake_ocr([{"text": "Join Voice", "cx": 210, "cy": 460}])
+        # Third scan = post-click verification: screen content changed.
+        after = self._fake_ocr([{"text": "Voice connected", "cx": 210, "cy": 460}])
         with patch.object(ctrl, "_ocr_screen_lines",
-                          side_effect=[first, second]) as ocr_mock, \
+                          side_effect=[first, second, after]) as ocr_mock, \
                 patch("pc_controller.pyautogui.click") as clk:
             res = ctrl.execute("click_screen_text", {"query": "Join Voice"})
         self.assertTrue(res["ok"], res)
-        self.assertEqual(ocr_mock.call_count, 2)
+        # 2 pre-click scans (find text) + 1 post-click verification scan.
+        self.assertEqual(ocr_mock.call_count, 3)
+        self.assertTrue(res["verified"], res)
+        self.assertTrue(res["screenChanged"], res)
         clk.assert_called_once_with(x=210, y=460, clicks=1, button="left")
 
     def test_ocr_not_found_after_rescans(self):

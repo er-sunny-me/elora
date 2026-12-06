@@ -17,7 +17,8 @@ class DesktopProvider:
                 capture_output=True, encoding="utf-8", errors="replace", timeout=15,
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
-            return json.loads(proc.stdout)
+            # strict=False: CLIs may emit literal control chars in UI text.
+            return json.loads(proc.stdout or "null", strict=False)
         except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
             return {"ok": False, "error": {"code": type(exc).__name__}}
 

@@ -196,6 +196,33 @@ DEFAULT_MODEL_REGISTRY: Dict[str, Dict[str, Any]] = {
         "roles": ["judge", "review", "planner", "research", "coding"],
         "healthy": True,
     },
+    # Local CLI agents with the user's own subscription login — no API key
+    # (OpenCode CLI; Muse via ChatGPT auth). Pricing "local": they run
+    # on this PC under the user's login, so FREE_ONLY allows them.
+    "opencode_cli": {
+        "modelId": "opencode-cli (local login)",
+        "provider": "opencode_cli",
+        "pricing": "local",
+        "contextWindow": 200000,
+        "supportsTools": True,
+        "supportsStructured": True,
+        "supportsVision": False,
+        "reasoning": "high",
+        "roles": ["judge", "review", "planner", "research", "coding"],
+        "healthy": True,
+    },
+    "codex_cli": {
+        "modelId": "codex-cli (ChatGPT auth)",
+        "provider": "codex_cli",
+        "pricing": "local",
+        "contextWindow": 200000,
+        "supportsTools": True,
+        "supportsStructured": True,
+        "supportsVision": False,
+        "reasoning": "high",
+        "roles": ["judge", "review", "planner", "research", "coding"],
+        "healthy": True,
+    },
     "ollama_local": {
         "modelId": "qwen2.5-coder",
         "provider": "ollama",
@@ -343,8 +370,11 @@ class ModelManager:
                     continue
                 prov = spec.get("provider", key)
                 is_up = bool(spec.get("healthy", True))
-                if prov in ("gemini", "mercury", "hermes"):
-                    is_up = is_up and bool(avail_map.get(prov, True))
+                if prov in ("gemini", "mercury", "hermes", "openrouter", "opencode", "openai", "opencode_cli", "codex_cli"):
+                    # Legacy providers default up when the matrix has no say;
+                    # new external/CLI providers default DOWN (no phantom
+                    # availability when they were never reported available).
+                    is_up = is_up and bool(avail_map.get(prov, prov in ("gemini", "mercury", "hermes")))
                 if is_up:
                     out.append({**spec, "key": key})
         return out
@@ -362,6 +392,9 @@ class ModelManager:
         """
         env_keys = {"openrouter": "OPENROUTER_API_KEY", "opencode": "OPENCODE_API_KEY", "openai": "OPENAI_API_KEY"}
         env_models = {"openrouter": "ELORA_OPENROUTER_MODEL", "opencode": "ELORA_OPENCODE_MODEL", "openai": "ELORA_OPENAI_MODEL"}
+        # API-key providers first, then local CLI logins (no API key):
+        # OpenCode CLI, then Muse (ChatGPT auth).
+        order = ("openrouter", "opencode", "openai", "opencode_cli", "codex_cli")
         forced = os.environ.get("ELORA_JUDGE_MODEL", "").strip().lower() or "auto"
         avail: Dict[str, Any] = {}
         if self.orchestrator is not None:
@@ -377,21 +410,26 @@ class ModelManager:
                 pass
         pool: List[Dict[str, Any]] = []
         with self._lock:
-            for key in EXTERNAL_JUDGE_PROVIDERS:
+            for key in order:
                 spec = self.registry.get(key)
                 if not spec:
                     continue
-                up = avail.get(key, bool(os.environ.get(env_keys[key], "").strip()))
+                if key in env_keys:
+                    up = avail.get(key, bool(os.environ.get(env_keys[key], "").strip()))
+                else:
+                    # CLI providers: availability comes from CLI discovery
+                    # in the routing matrix; no env key involved.
+                    up = bool(avail.get(key, False))
                 if not up:
                     continue
                 entry = {**spec, "key": key}
-                override = os.environ.get(env_models[key], "").strip()
+                override = os.environ.get(env_models.get(key, ""), "").strip() if env_models.get(key) else ""
                 if override:
                     entry["modelId"] = override
                 pool.append(entry)
         if not pool:
             return None
-        if forced in EXTERNAL_JUDGE_PROVIDERS:
+        if forced in order:
             pool.sort(key=lambda e: 0 if e["key"] == forced else 1)
         return pool[0]
 
@@ -1090,7 +1128,7 @@ class MultiAgentCoordinator:
                     "deep_analysis",
                     f"{prompt_text}\n\nDirectory items: {', '.join(dir_items)}",
                     lambda txt: {"summary": f"[coding] inspected {len(dir_items)} workspace items", "confidence": 0.75},
-                    use_llm=(model_key in ("mercury", "gemini_flash", "hermes", "openrouter", "opencode", "openai")),
+                    use_llm=(model_key in ("mercury", "gemini_flash", "hermes", "openrouter", "opencode", "openai", "opencode_cli", "codex_cli")),
                     retries=min(1, self.config.max_retries_per_task),
                 )
                 return {
@@ -1216,7 +1254,7 @@ class MultiAgentCoordinator:
                 capability,
                 prompt_text,
                 lambda txt: {"summary": f"[{role}] analyzed: {txt[:140]}", "confidence": 0.75},
-                use_llm=(model_key in ("mercury", "gemini_flash", "hermes", "openrouter", "opencode", "openai")),
+                use_llm=(model_key in ("mercury", "gemini_flash", "hermes", "openrouter", "opencode", "openai", "opencode_cli", "codex_cli")),
                 retries=min(1, self.config.max_retries_per_task),
             )
             return {

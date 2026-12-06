@@ -112,10 +112,12 @@ TASK_PROVIDER_PREFERENCE: Dict[str, List[str]] = {
     "pattern_analysis": ["local_heuristic", "mercury"],
     "prediction": ["local_heuristic", "mercury"],
     "recommendation_ranking": ["local_heuristic"],
-    "deep_analysis": ["hermes", "mercury", "gemini", "openrouter", "opencode", "openai", "local_heuristic"],
+    "deep_analysis": ["hermes", "mercury", "gemini", "openrouter", "opencode", "openai", "opencode_cli", "codex_cli", "local_heuristic"],
     # Judge verification prefers strong external GPT-class providers when
-    # the user has authed them (keys in .env), then Gemini, then Mercury.
-    "judge": ["local_heuristic", "openrouter", "opencode", "openai", "gemini", "mercury"],
+    # the user has authed them (API keys in .env, or local CLI logins —
+    # OpenCode CLI / Muse with ChatGPT auth, no API key), then Gemini,
+    # then Mercury.
+    "judge": ["local_heuristic", "openrouter", "opencode", "openai", "opencode_cli", "codex_cli", "gemini", "mercury"],
 }
 
 # OpenAI-compatible external agent providers. Each entry:
@@ -137,8 +139,9 @@ OPENAI_COMPATIBLE_PROVIDERS: Dict[str, Any] = {
         "ELORA_OPENAI_MODEL", "openai_model", "gpt-5-mini",
     ),
 }
-# Judge preference order among authed external providers.
-EXTERNAL_PROVIDER_ORDER = ("openrouter", "opencode", "openai")
+# Judge preference order among authed external providers (API-key first,
+# then local CLI logins which need no API key).
+EXTERNAL_PROVIDER_ORDER = ("openrouter", "opencode", "openai", "opencode_cli", "codex_cli")
 
 
 class IntelligenceModelOrchestrator:
@@ -187,9 +190,15 @@ class IntelligenceModelOrchestrator:
 
     def get_routing_matrix(self) -> Dict[str, Any]:
         keys = self._get_keys()
-        hermes_ready = agent_caller.discover_pc_agents(
+        _disc = agent_caller.discover_pc_agents(
             task_type="research", include_windows=False, include_sessions=False
-        ).get("hermesInstalled", False)
+        )
+        hermes_ready = _disc.get("hermesInstalled", False)
+        _cli_avail = {
+            d.get("id"): bool(d.get("cliPath"))
+            for d in (_disc.get("allDetected") or [])
+            if isinstance(d, dict)
+        }
         available = {
             "local_heuristic": True,
             "local_vector": True,
@@ -200,6 +209,9 @@ class IntelligenceModelOrchestrator:
             "openrouter": bool(keys.get("openrouter")),
             "opencode": bool(keys.get("opencode")),
             "openai": bool(keys.get("openai")),
+            # Local CLI logins (subscription auth) — no API key required.
+            "opencode_cli": bool(_cli_avail.get("opencode")),
+            "codex_cli": bool(_cli_avail.get("codex")),
         }
         return {
             "availableProviders": available,
@@ -375,6 +387,22 @@ class IntelligenceModelOrchestrator:
                         attempts.append({"provider": provider, "outcome": "ok", "attempt": attempt})
                         return h_res
                     raise _ProviderFailure("transient", f"hermes agent failed: {h_res.get('error', 'unknown')}")
+                elif provider in ("opencode_cli", "codex_cli"):
+                    # Local CLI with the user's own login (OpenCode / Codex
+                    # ChatGPT auth) — no API key involved. The CLI process
+                    # itself enforces its timeout (120s/300s in agent_caller).
+                    cli_agent = "codex" if provider == "codex_cli" else "opencode"
+                    full_prompt = f"{sys_msg}\n\n{text}" if sys_msg else text
+                    c_res = agent_caller.call_pc_agent(agent=cli_agent, task_type="coding", prompt=full_prompt)
+                    cli_text = str(c_res.get("output") or "").strip()
+                    if c_res.get("ok") and cli_text:
+                        self.circuit_breaker.record_success(provider)
+                        attempts.append({"provider": provider, "outcome": "ok", "attempt": attempt})
+                        return {"text": cli_text}
+                    raise _ProviderFailure(
+                        "transient",
+                        f"{provider} failed: {c_res.get('error') or (c_res.get('stderr') or '')[:200] or 'empty output'}",
+                    )
                 else:
                     return None
                 if out:

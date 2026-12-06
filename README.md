@@ -56,6 +56,8 @@ ELORA_JUDGE_MODEL=auto        # force one: openrouter | opencode | openai
 
 A configured key is the explicit opt-in, so the Judge may use these providers even under `FREE_ONLY` (all other roles still respect FREE_ONLY). No keys = previous behaviour, unchanged.
 
+**No-API-key CLI agents:** if you have local logins instead of API keys, Elora also uses the **OpenCode CLI** (`opencode run`) and **Muse** (`codex exec`, ChatGPT subscription auth) as agent providers for Judge, review, research and coding — discovered automatically when the CLIs are installed (`opencode_cli` / `codex_cli` in the provider list, set `ELORA_JUDGE_MODEL=codex_cli` to force one). They run locally under your login, so they are treated as `local` pricing.
+
 ---
 
 ## System Architecture

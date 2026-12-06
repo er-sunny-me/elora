@@ -290,7 +290,11 @@ class BrowserProvider:
             raw_out = (proc.stdout or "").strip()
             if raw_out:
                 try:
-                    parsed = json.loads(raw_out)
+                    try:
+                        parsed = json.loads(raw_out)
+                    except ValueError:
+                        # CLI may emit literal control chars inside strings.
+                        parsed = json.loads(raw_out, strict=False)
                     if isinstance(parsed, dict) and "success" in parsed:
                         if parsed.get("success"):
                             return {"ok": True, "provider": "agent-browser", "data": parsed.get("data") or {}}
