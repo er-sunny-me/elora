@@ -25,6 +25,11 @@ Covered here, all offline (stub search/fetch, temp workspace):
   "careful") match too; the local level stays as the fallback when the
   API is unavailable or fails, and the token guard is skipped on the
   API path because it would block exactly those wins.
+  Run 38: ordinal pronouns ("the first"/"the second") only count inside
+  a comparison — a comparative marker ("than", "faster", "wins", ...) must
+  be in the fact, or "The first step is to install it." is a step in a
+  sequence, not side A. The semantic profiles scrub the same frame words,
+  so the gate cannot leak back through a profile built from a pronoun fact.
 - Unknown steps fail honestly, naming the step, with earlier results kept.
 - Write shape: a real file lands under the workspace notes folder, and
   the draft is flagged low-confidence (skeleton, escalates to LLM).
@@ -57,6 +62,7 @@ from intelligence.step_handlers import (
     _fact_side_detail,
     _prior_results,
     _profile_tokens,
+    _scrub_frame_words,
     _semantic_side,
     _side_profile,
     _topic_of,
@@ -464,6 +470,70 @@ class TestCompareHandlers(unittest.TestCase):
         # A bare "it" has no referent in the frame — honestly stays shared.
         self.assertEqual(_fact_side("It is fast and cheap.", "Gemini 4", "Claude Opus"), "shared")
 
+    def test_fact_side_ordinal_pronouns_need_comparative_context(self):
+        # Run 38: "the first"/"the second" are ordinals as well as
+        # anaphors. Without a comparative marker they are steps in a
+        # sequence, not a side — "The first step is to install it."
+        # must not land on A.
+        self.assertEqual(
+            _fact_side("The first step is to install it.", "Gemini 4", "Claude Opus"), "shared"
+        )
+        self.assertEqual(
+            _fact_side("The second step is to open the app.", "Gemini 4", "Claude Opus"),
+            "shared",
+        )
+        # A gated-out ordinal falls through as "unattributed" (no
+        # source), so the semantic pass may still rescue it on content
+        # — it is NOT "both", which would lock it out of that pass.
+        self.assertEqual(
+            _fact_side_detail("The first step is to install it.", "Gemini 4", "Claude Opus"),
+            ("shared", "unattributed"),
+        )
+        # With a comparative marker the same ordinal is a real anaphor.
+        self.assertEqual(_fact_side("The first is faster.", "Gemini 4", "Claude Opus"), "a")
+        self.assertEqual(_fact_side("The second costs less.", "Gemini 4", "Claude Opus"), "b")
+        self.assertEqual(
+            _fact_side("The first is cheaper than the other.", "Gemini 4", "Claude Opus"), "a"
+        )
+        self.assertEqual(_fact_side("THE SECOND is better.", "Gemini 4", "Claude Opus"), "b")
+        self.assertEqual(
+            _fact_side_detail("The first is faster.", "Gemini 4", "Claude Opus"),
+            ("a", "pronoun"),
+        )
+        # Both ordinals in one comparative fact: about both sides, shared.
+        self.assertEqual(
+            _fact_side("The first is faster than the second.", "Gemini 4", "Claude Opus"),
+            "shared",
+        )
+        # Deliberate trade-off, pinned: a bare comparative-free "the
+        # first" as subject ("The first writes careful code.") no
+        # longer attributes by pronoun — it falls through to
+        # source/semantic instead. A wrong attribution is worse than
+        # shared, and the semantic pass rescues this one on content.
+        self.assertEqual(
+            _fact_side("The first writes careful code.", "Gemini 4", "Claude Opus"), "shared"
+        )
+        # "free" alone is not a comparison — no marker, no attribution.
+        self.assertEqual(_fact_side("The first is free.", "Gemini 4", "Claude Opus"), "shared")
+        # A gated-out ordinal still lets the source speak: the source
+        # level is consulted after the pronoun level, in both directions.
+        self.assertEqual(
+            _fact_side(
+                "The first step is to install it.", "Gemini 4", "Claude Opus", "Gemini 4 setup"
+            ),
+            "a",
+        )
+        self.assertEqual(
+            _fact_side(
+                "The first step is to install it.", "Gemini 4", "Claude Opus", "Claude Opus setup"
+            ),
+            "b",
+        )
+        # "the former"/"the latter" stay ungated — they are anaphors by
+        # nature, and Run 35's behaviour for them is unchanged.
+        self.assertEqual(_fact_side("The latter writes careful code.", "Gemini 4", "Claude Opus"), "b")
+        self.assertEqual(_fact_side("The former is free.", "Gemini 4", "Claude Opus"), "a")
+
     def test_fact_side_source_attribution(self):
         # A fact that names nothing is attributed to the side its source
         # names — the title it was extracted from.
@@ -524,6 +594,36 @@ class TestCompareHandlers(unittest.TestCase):
         self.assertEqual(out["sideAFacts"][1]["fact"], "It is fast and cheap.")
         self.assertEqual(out["sideBFacts"][0]["fact"], "It reviews its own output.")
         self.assertEqual(out["sharedFacts"][0]["fact"], "It does something.")
+        self.assertEqual(out["sharedFacts"][1]["fact"], "Both support long context.")
+        self.assertEqual(out["confidence"], 0.7)
+
+    def test_compare_items_ordinal_facts_need_comparative_context(self):
+        # Run 38, end to end: a generic "first step" fact stays shared
+        # while a comparative ordinal fact lands on its side — and the
+        # semantic pass must not rescue the gated-out fact on the word
+        # "first" alone (it shares nothing else with either side).
+        facts = {
+            "facts": [
+                {"fact": "Gemini 4 is fast and cheap.", "source": "Gemini 4 speed"},
+                {"fact": "Claude Opus writes careful code.", "source": "Claude Opus coding"},
+                {"fact": "The first is faster.", "source": "AI news roundup"},
+                {"fact": "The second costs less.", "source": "AI news roundup"},
+                {"fact": "The first step is to install it.", "source": "AI news roundup"},
+                {"fact": "Both support long context.", "source": "Both compared"},
+            ],
+            "factCount": 6,
+        }
+        out = self.registry.default_handler(
+            "compare_items",
+            _threaded_input(
+                "Compare Gemini 4 with Claude Opus — sort the gathered facts by side",
+                {"extract_facts": facts},
+            ),
+        )
+        self.assertEqual((out["sideACount"], out["sideBCount"], out["sharedCount"]), (2, 2, 2))
+        self.assertEqual(out["sideAFacts"][1]["fact"], "The first is faster.")
+        self.assertEqual(out["sideBFacts"][1]["fact"], "The second costs less.")
+        self.assertEqual(out["sharedFacts"][0]["fact"], "The first step is to install it.")
         self.assertEqual(out["sharedFacts"][1]["fact"], "Both support long context.")
         self.assertEqual(out["confidence"], 0.7)
 
@@ -637,6 +737,56 @@ class TestCompareHandlers(unittest.TestCase):
         self.assertEqual(_semantic_side("It is fast and cheap.", None, None, set(), set()), "shared")
         self.assertIsNone(_side_profile([]))
         self.assertIsNone(_side_profile(["   "]))
+
+    def test_semantic_profiles_scrub_frame_words(self):
+        # Run 38: the comparison's own frame words are not side content.
+        # The pointer is dropped, the content stays.
+        self.assertEqual(_scrub_frame_words("The first is faster."), "is faster.")
+        self.assertEqual(
+            _scrub_frame_words("The latter writes careful code."), "writes careful code."
+        )
+        self.assertEqual(_scrub_frame_words("Gemini 4 is fast."), "Gemini 4 is fast.")
+        self.assertEqual(
+            _scrub_frame_words("The former CEO praised the tool."), "CEO praised the tool."
+        )
+        # A bare "former" without "the" is not a frame phrase — untouched.
+        self.assertEqual(_scrub_frame_words("A former CEO praised it."), "A former CEO praised it.")
+        # Profile tokens never carry the frame words, so the token guard
+        # cannot pass on "first" alone.
+        self.assertNotIn("first", _profile_tokens(["The first is faster."]))
+        self.assertIn("faster", _profile_tokens(["The first is faster."]))
+        self.assertNotIn("second", _profile_tokens(["The second costs less."]))
+        self.assertNotIn("former", _profile_tokens(["The former is fast."]))
+        # A profile built from a pronoun fact still exists — its content
+        # ("is faster.") is real evidence; a frame-only fact is not.
+        self.assertIsNotNone(_side_profile(["The first is faster."]))
+        self.assertIsNone(_side_profile(["The first."]))
+        self.assertIsNone(_side_profile(["The latter."]))
+
+    def test_semantic_side_does_not_reattribute_gated_ordinal(self):
+        # Run 38, the measured leak: before the scrub, a 1-fact profile
+        # from "The first is faster." re-attributed "The first step is
+        # to install it." to side A (local sim 0.60, margin 0.31) — the
+        # level-2 gate undone by the semantic pass on the word "first"
+        # alone. With the frame words scrubbed it honestly stays shared.
+        prof_a = _side_profile(["The first is faster."])
+        prof_b = _side_profile(["The second costs less."])
+        tok_a = _profile_tokens(["The first is faster."])
+        tok_b = _profile_tokens(["The second costs less."])
+        self.assertEqual(
+            _semantic_side("The first step is to install it.", prof_a, prof_b, tok_a, tok_b),
+            "shared",
+        )
+        # And the gate's rescue path still works: a gated-out ordinal
+        # fact whose CONTENT matches a side lands there semantically.
+        prof_a2 = _side_profile(["Gemini 4 is fast and cheap.", "The first is faster."])
+        prof_b2 = _side_profile(["Claude Opus writes careful code.", "The second costs less."])
+        tok_a2 = _profile_tokens(["Gemini 4 is fast and cheap.", "The first is faster."])
+        tok_b2 = _profile_tokens(["Claude Opus writes careful code.", "The second costs less."])
+        self.assertEqual(
+            _semantic_side("The first writes careful code.", prof_a2, prof_b2, tok_a2, tok_b2),
+            "b",
+        )
 
     def test_compare_items_sorts_semantic_facts(self):
         facts = {

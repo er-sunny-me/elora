@@ -188,16 +188,101 @@ def _side_tokens(side: str) -> List[str]:
 
 # Comparative pronouns that name a side without naming it: in a two-side
 # comparison "the former" is always the first-named side and "the latter"
-# the second — "the first"/"the second" read the same way. The "the" is
-# part of the pattern on purpose: a bare "former" ("former CEO") is not a
-# comparison anaphor. A bare "it" has no referent in the frame and is NOT
-# here — it stays shared (pinned by test).
+# the second. "the former"/"the latter" are anaphors by nature — they only
+# make sense pointing at a previously mentioned pair — so they count
+# ungated. "the first"/"the second" are ordinals as well as anaphors:
+# "The first step is to install it." is a step in a sequence, not side A,
+# so they only count when the fact is actually comparing the two sides
+# (see ``_has_comparative_context`` below). The "the" is part of every
+# pattern on purpose: a bare "former" ("former CEO") is not a comparison
+# anaphor. A bare "it" has no referent in the frame and is NOT here — it
+# stays shared (pinned by test).
 _COMPARE_PRONOUNS = (
     (r"\bthe\s+former\b", "a"),
     (r"\bthe\s+latter\b", "b"),
+)
+
+# Ordinal pronouns: same reading as above, but gated on comparative
+# context — without a marker these are just steps in a list.
+_COMPARE_ORDINALS = (
     (r"\bthe\s+first\b", "a"),
     (r"\bthe\s+second\b", "b"),
 )
+
+# Words that show a fact is comparing the two sides rather than listing
+# steps: the canonical "than" construction, more/less and the comparative
+# adjectives, and the comparison/contrast vocabulary. Deliberately NOT
+# here: "while"/"whereas" — "The first step runs while the download
+# finishes." is a sequence, not a comparison, and would slip through the
+# gate on those. A marker anywhere in the fact counts — facts are single
+# sentences, and the ordinal + marker together are the signal.
+_COMPARATIVE_MARKERS = (
+    r"\bthan\b",
+    r"\bmore\b",
+    r"\bless\b",
+    r"\bmost\b",
+    r"\bleast\b",
+    r"\bbetter\b",
+    r"\bworse\b",
+    r"\bbest\b",
+    r"\bworst\b",
+    r"\bfaster\b",
+    r"\bslower\b",
+    r"\bcheaper\b",
+    r"\bhigher\b",
+    r"\blower\b",
+    r"\blonger\b",
+    r"\bshorter\b",
+    r"\bstronger\b",
+    r"\bweaker\b",
+    r"\beasier\b",
+    r"\bharder\b",
+    r"\bsafer\b",
+    r"\bnewer\b",
+    r"\bolder\b",
+    r"\bbigger\b",
+    r"\bsmaller\b",
+    r"\blarger\b",
+    r"\bquicker\b",
+    r"\bsimpler\b",
+    r"\bfastest\b",
+    r"\bslowest\b",
+    r"\bcheapest\b",
+    r"\bhighest\b",
+    r"\blowest\b",
+    r"\blongest\b",
+    r"\bshortest\b",
+    r"\bstrongest\b",
+    r"\bweakest\b",
+    r"\beasiest\b",
+    r"\bgreatest\b",
+    r"\bcompared\b",
+    r"\bcomparison\b",
+    r"\bversus\b",
+    r"\bvs\b",
+    r"\binstead\b",
+    r"\brather\b",
+    r"\bunlike\b",
+    r"\bcontrast\b",
+    r"\bdifference\b",
+    r"\bdiffers?\b",
+    r"\badvantage\b",
+    r"\boutperform\w*\b",
+    r"\bbeat\w*\b",
+    r"\bwins?\b",
+    r"\bwinning\b",
+    r"\bwon\b",
+    r"\bwinner\b",
+    r"\bprefer(?:s|red|ring)?\b",
+)
+
+
+def _has_comparative_context(text: str) -> bool:
+    """True when a (lowercased) fact is making a comparison — the gate
+    that keeps ordinal pronouns ("the first"/"the second") from firing
+    on plain sequence language like "The first step is to install it."
+    (Run 38)."""
+    return any(re.search(pattern, text) for pattern in _COMPARATIVE_MARKERS)
 
 
 def _fact_side_detail(fact: str, a: str, b: str, source: str = "") -> "tuple[str, str]":
@@ -214,10 +299,15 @@ def _fact_side_detail(fact: str, a: str, b: str, source: str = "") -> "tuple[str
     1. The fact's own words — full-name containment wins, distinctive
        tokens are the fallback (word-boundary based, so a one-letter
        side ("A") never matches the "a" inside "quantum").
-    2. Comparative pronouns — "the former"/"the first" name side A,
-       "the latter"/"the second" name side B. Only consulted when the
-       fact names neither side; both pronouns in one fact mean the fact
-       is about both sides, so it stays shared.
+    2. Comparative pronouns — "the former" names side A, "the latter"
+       side B, and so do "the first"/"the second" — but only when the
+       fact carries a comparative marker ("than", "faster", "wins", ...):
+       without one, "The first step is to install it." is a step in a
+       sequence, not side A (Run 38). A gated-out ordinal falls through
+       to the source level, and then to "unattributed" so the semantic
+       pass may still rescue it. Only consulted when the fact names
+       neither side; both pronouns in one fact mean the fact is about
+       both sides, so it stays shared.
     3. The fact's source — the title/URL it was extracted from (Run 35):
        a source that names one side only attributes the fact to that
        side, so "It is fast and cheap." from "Gemini 4 speed" lands on
@@ -251,6 +341,11 @@ def _fact_side_detail(fact: str, a: str, b: str, source: str = "") -> "tuple[str
         return "shared", "both"
 
     pronoun_sides = {side for pattern, side in _COMPARE_PRONOUNS if re.search(pattern, text)}
+    if _has_comparative_context(text):
+        # Ordinals only count inside a comparison — "The first step is
+        # to install it." has no marker, so "the first" there is a step
+        # in a sequence and must not claim side A (Run 38).
+        pronoun_sides |= {side for pattern, side in _COMPARE_ORDINALS if re.search(pattern, text)}
     if len(pronoun_sides) == 1:
         return pronoun_sides.pop(), "pronoun"
     if len(pronoun_sides) > 1:
@@ -277,7 +372,12 @@ def _fact_side(fact: str, a: str, b: str, source: str = "") -> str:
 # The side NAME is deliberately not in the profile — names are level 1's
 # job, and the name vector only dilutes the facts (measured in Run 36:
 # with the name included, "It is fast and cheap." scores 0.41 vs 0.73
-# without it, while the noise floor barely moves).
+# without it, while the noise floor barely moves). The comparison's own
+# frame words ("the first"/"the second"/"the former"/"the latter") are
+# excluded the same way (Run 38): they point at a side, they are not
+# what the side is about — a profile built from "The first is faster."
+# must say "is faster.", or the semantic pass re-attributes every
+# "first step ..." fact to side A on that one word.
 #
 # Two vector sources, in order (Run 37):
 #
@@ -323,6 +423,29 @@ _API_SEMANTIC_MARGIN = 0.04
 _API_SEMANTIC_MIN_SIM = 0.50
 
 
+# Frame words of the comparison itself — "the first"/"the second"/
+# "the former"/"the latter" point at a side (level 2's job), they say
+# nothing about what the side IS. They are excluded from the semantic
+# profiles for the same reason the side NAME is (Run 36): a profile is
+# what a side is about, and a pointer is not content. Without this,
+# the level-2 gate leaks through the back door: "The first is faster."
+# attributed to A by pronoun would put "first" in side A's profile,
+# and the semantic pass would then re-attribute "The first step is to
+# install it." to A on that one word — measured before this fix:
+# local 1-fact profile sim 0.60 / margin 0.31, API 1-fact margin
+# 0.061, both past their bars. Scrubbing keeps the content ("is
+# faster.") and drops only the pointer.
+_FRAME_WORDS = frozenset({"first", "second", "former", "latter"})
+
+
+def _scrub_frame_words(text: str) -> str:
+    """Drop the ordinal/pronoun frame phrases from a profile text, so
+    only what the fact says about the side is vectorised."""
+    return re.sub(
+        r"\bthe\s+(?:first|second|former|latter)\b", " ", text or "", flags=re.IGNORECASE
+    ).strip()
+
+
 def _mean_vector(vecs: List[List[float]]) -> Optional[List[float]]:
     """Unit-normalised mean of a list of vectors; None when empty, zero,
     or mixed-dimension — no evidence, so the caller must not attribute
@@ -347,8 +470,12 @@ def _side_profile(
     when the side has no attributed facts yet (no evidence, so the
     semantic pass must not attribute anything to it) — or, on the API
     path, when any fact fails to embed, so the caller can fall back to
-    the local vectors instead of scoring one side 0.0."""
-    texts = [t for t in fact_texts if (t or "").strip()]
+    the local vectors instead of scoring one side 0.0. Frame words are
+    scrubbed first (see ``_scrub_frame_words``): the pointer "the
+    first" is not content, and leaving it in would let a gated-out
+    ordinal fact match the profile on that word alone."""
+    texts = [_scrub_frame_words(t) for t in fact_texts]
+    texts = [t for t in texts if (t or "").strip()]
     if not texts:
         return None
     if embed_fn is not None:
@@ -365,10 +492,17 @@ def _side_profile(
 def _profile_tokens(fact_texts: List[str]) -> set:
     """Distinctive words (len >= 4, same cut as ``_side_tokens``) of a
     side's attributed facts — the grounding vocabulary the semantic
-    pass must share at least one word with."""
+    pass must share at least one word with. Frame words ("first",
+    "second", "former", "latter") are excluded: they point at a side,
+    they are not what the side is about, and counting them would let a
+    gated-out ordinal fact pass the guard on that word alone."""
     tokens: set = set()
     for text in fact_texts:
-        tokens.update(t for t in re.split(r"[^a-z0-9]+", (text or "").lower()) if len(t) >= 4)
+        tokens.update(
+            t
+            for t in re.split(r"[^a-z0-9]+", (text or "").lower())
+            if len(t) >= 4 and t not in _FRAME_WORDS
+        )
     return tokens
 
 
