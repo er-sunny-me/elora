@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Calendar, CircleDot, Clock, Database, FileText, FolderSearch, Pause, Play, Plus, RefreshCw, Save, Search, Sparkles, Square, Trash2, Zap } from "lucide-react";
+import { Calendar, CircleDot, Clock, Database, FileText, FolderSearch, Pause, Pencil, Play, Plus, RefreshCw, Save, Search, Sparkles, Square, Trash2, Zap } from "lucide-react";
 import { api } from "../api";
 import type { CronJobItem, MacrosOverview, MemoryFilesOverview, MemoryItem, RagHit, RagStatus, UiMode } from "../types";
 
@@ -132,6 +132,76 @@ export function MemoryCronPanel({
   };
 
   const [cronRunning, setCronRunning] = useState(0);
+
+  // Run 90 — dashboard edit UI (OpenClaw cron.update, Run 88 endpoint).
+  // One job editable at a time; the draft is prefilled from the job and
+  // Save sends only the fields that actually changed, so an untouched
+  // edit is a no-op (the backend would return changed == [] anyway).
+  // A blank timezone/active-hours clears that field (null); the store
+  // normalises a blank string to None the same way.
+  const [editingCronId, setEditingCronId] = useState<number | null>(null);
+  const [editTitle, setEditTitle] = useState("");
+  const [editInstruction, setEditInstruction] = useState("");
+  const [editType, setEditType] = useState("once");
+  const [editVal, setEditVal] = useState("");
+  const [editAuto, setEditAuto] = useState(false);
+  const [editTz, setEditTz] = useState("");
+  const [editHours, setEditHours] = useState("");
+  const [cronSaving, setCronSaving] = useState(0);
+
+  const startEditCron = (j: CronJobItem) => {
+    setEditingCronId(j.id);
+    setEditTitle(j.title);
+    setEditInstruction(j.instruction);
+    setEditType(j.schedule_type);
+    setEditVal(j.schedule_value);
+    setEditAuto(Boolean(j.auto_execute));
+    setEditTz(j.timezone ?? "");
+    setEditHours(j.active_hours ?? "");
+  };
+
+  const handleSaveCronEdit = async (j: CronJobItem) => {
+    const title = editTitle.trim();
+    const instruction = editInstruction.trim();
+    const val = editVal.trim();
+    const tz = editTz.trim();
+    const hours = editHours.trim();
+    if (!title) {
+      onToast("error", "Title cannot be empty.");
+      return;
+    }
+    if (!instruction) {
+      onToast("error", "Instruction cannot be empty.");
+      return;
+    }
+    if (!val) {
+      onToast("error", "Schedule value cannot be empty.");
+      return;
+    }
+    const patch: Parameters<typeof api.updateCronJob>[1] = {};
+    if (title !== j.title) patch.title = title;
+    if (instruction !== j.instruction) patch.instruction = instruction;
+    if (editType !== j.schedule_type) patch.scheduleType = editType;
+    if (val !== j.schedule_value) patch.scheduleValue = val;
+    if (editAuto !== Boolean(j.auto_execute)) patch.autoExecute = editAuto;
+    if (tz !== (j.timezone ?? "")) patch.timezone = tz === "" ? null : tz;
+    if (hours !== (j.active_hours ?? "")) patch.activeHours = hours === "" ? null : hours;
+    if (Object.keys(patch).length === 0) {
+      setEditingCronId(null);
+      return;
+    }
+    setCronSaving(j.id);
+    try {
+      await api.updateCronJob(j.id, patch);
+      setEditingCronId(null);
+      await onRefresh(memInput);
+      onToast("info", `Updated: ${title}`);
+    } catch (e) {
+      onToast("error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setCronSaving(0);
+    }
+  };
 
   const handleToggleCron = async (id: number, nextEnabled: boolean) => {
     try {
@@ -526,7 +596,8 @@ export function MemoryCronPanel({
             <div style={{ color: "var(--text-muted)", fontSize: 13 }}>No scheduled reminders or cron jobs.</div>
           ) : (
             cronJobs.map((j) => (
-              <div key={j.id} className="list-card">
+              <div key={j.id} style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <div className="list-card">
                 <div style={{ flex: 1 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 3 }}>
                     <span
@@ -562,6 +633,16 @@ export function MemoryCronPanel({
                     type="button"
                     className="btn btn-ghost"
                     style={{ padding: "5px 8px" }}
+                    onClick={() => void startEditCron(j)}
+                    disabled={editingCronId !== null}
+                    title="Edit job"
+                  >
+                    <Pencil size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    style={{ padding: "5px 8px" }}
                     onClick={() => void handleRunCron(j.id, j.title)}
                     disabled={!j.enabled || cronRunning === j.id}
                     title={j.enabled ? "Run this job now" : "Enable the job to run it now"}
@@ -587,6 +668,92 @@ export function MemoryCronPanel({
                     <Trash2 size={13} />
                   </button>
                 </div>
+              </div>
+              {editingCronId === j.id && (
+                <div className="list-card" style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}>
+                  <input
+                    className="field"
+                    value={editTitle}
+                    onChange={(e) => setEditTitle(e.target.value)}
+                    placeholder="Title"
+                    aria-label="Job title"
+                  />
+                  <input
+                    className="field"
+                    value={editInstruction}
+                    onChange={(e) => setEditInstruction(e.target.value)}
+                    placeholder="What should Rose do when this fires?"
+                    aria-label="Job instruction"
+                  />
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                    <select
+                      className="select-field"
+                      style={{ width: 105 }}
+                      value={editType}
+                      onChange={(e) => setEditType(e.target.value)}
+                      aria-label="Schedule type"
+                    >
+                      <option value="once">once</option>
+                      <option value="daily">daily</option>
+                      <option value="interval">interval</option>
+                      <option value="cron">cron</option>
+                    </select>
+                    <input
+                      className="field"
+                      style={{ width: 96 }}
+                      value={editVal}
+                      onChange={(e) => setEditVal(e.target.value)}
+                      placeholder="10m"
+                      aria-label="Schedule value"
+                    />
+                    <label className="toggle-row" style={{ marginBottom: 0 }}>
+                      <input
+                        type="checkbox"
+                        checked={editAuto}
+                        onChange={(e) => setEditAuto(e.target.checked)}
+                      />
+                      Auto-execute
+                    </label>
+                  </div>
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                    <input
+                      className="field"
+                      style={{ flex: 1, minWidth: 140 }}
+                      value={editTz}
+                      onChange={(e) => setEditTz(e.target.value)}
+                      placeholder="Timezone, e.g. Asia/Kolkata (blank = PC local)"
+                      aria-label="Timezone"
+                    />
+                    <input
+                      className="field"
+                      style={{ flex: 1, minWidth: 140 }}
+                      value={editHours}
+                      onChange={(e) => setEditHours(e.target.value)}
+                      placeholder="Active hours, e.g. 09:00-17:00 (blank = always)"
+                      aria-label="Active hours"
+                    />
+                  </div>
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={cronSaving === j.id}
+                      onClick={() => void handleSaveCronEdit(j)}
+                    >
+                      <Save size={13} />
+                      {cronSaving === j.id ? "Saving..." : "Save"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={cronSaving === j.id}
+                      onClick={() => setEditingCronId(null)}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
               </div>
             ))
           )}

@@ -153,6 +153,24 @@ export const api = {
       method: "POST",
       body: "{}",
     }),
+  // Run 90 — dashboard edit UI for the Run 88 PUT /api/cron/<id>
+  // endpoint (OpenClaw cron.update). A partial patch: only the fields
+  // present change; explicit null clears activeHours / timezone.
+  // requestJson throws the backend's error string on a 400, so a bad
+  // schedule/timezone/window surfaces as the toast message.
+  updateCronJob: (id: number, patch: {
+    title?: string;
+    instruction?: string;
+    scheduleType?: string;
+    scheduleValue?: string;
+    autoExecute?: boolean;
+    activeHours?: string | null;
+    timezone?: string | null;
+  }) =>
+    requestJson<CronJobItem & { changed?: string[] }>(`/api/cron/${id}`, {
+      method: "PUT",
+      body: JSON.stringify(patch),
+    }),
   captureScreenshot: () =>
     requestJson<{ ok: boolean; imageBase64: string }>("/api/screenshot", {
       method: "POST",

@@ -366,6 +366,12 @@ export interface CronJobItem {
   auto_execute: number;
   action_type: string;
   action_target: string;
+  // Run 90 — edit form fields (Run 80 active hours, Run 82 timezone,
+  // Run 84 stagger). GET /api/cron already returns the raw columns;
+  // the type just did not declare them yet.
+  active_hours?: string | null;
+  timezone?: string | null;
+  stagger_ms?: number | null;
   next_run_at: number;
   nextRunFormatted: string;
   lastOutcome?: string | null;
