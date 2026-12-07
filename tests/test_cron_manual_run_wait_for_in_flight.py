@@ -8,10 +8,12 @@ more); Elora's queued worker does the same for every queued run —
 a "run now" the owner explicitly asked for should not die just
 because the scheduled occurrence fired a second earlier. The wait is
 bounded (``MANUAL_RUN_WAIT_FOR_IN_FLIGHT_SEC``); a fire that
-outlasts it still ends honestly as already-running. The synchronous
-``run_job_now`` path still refuses at once (Run 91 limitation (69),
-unchanged — pinned here), and a job paused or deleted while the run
-waited is refused by the re-validation after the wait.
+outlasts it still ends honestly as already-running. Run 104
+extended the same wait-and-retry to the synchronous ``run_job_now``
+path (Run 91 limitation (69) fixed), so a sync "run now" also waits
+for the slot, re-validates, and fires — a job paused or deleted
+while the run waited is refused by the re-validation after the
+wait, and a one-shot the poll just consumed is never re-fired.
 """
 
 import os
@@ -258,9 +260,54 @@ class TestManualRunWaitsForInFlight(unittest.TestCase):
             self.assertEqual(len(fired), 1)
             sched.stop(timeout=2.0)
 
-    # --- the sync path still refuses at once (limitation (69) pin) ---
+    # --- the sync path waits too (Run 104, limitation (69) fixed) ---
 
-    def test_sync_run_now_still_refuses_while_poll_fires(self):
+    def test_sync_run_now_waits_for_poll_fire_then_fires(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._store(tmp)
+            res = self._due_daily(store)
+            release = threading.Event()
+            fired = []
+            stamps = []
+
+            def trigger(job):
+                fired.append(dict(job))
+                stamps.append(time.time())
+                if len(fired) == 1:
+                    release.wait(5.0)
+
+            sched = self._sched(store, trigger)
+            sched.start()
+            # The poll claims the job and blocks in the trigger.
+            self.assertTrue(_wait_for(lambda: len(fired) == 1))
+            result = {}
+
+            def call_sync():
+                result["res"] = sched.run_job_now(res["id"])
+
+            sync = threading.Thread(target=call_sync, daemon=True)
+            sync.start()
+            # Still waiting — no refusal, no second fire yet.
+            time.sleep(0.3)
+            self.assertTrue(sync.is_alive())
+            self.assertEqual(len(fired), 1)
+            released_at = time.time()
+            release.set()
+            sync.join(timeout=5.0)
+            self.assertFalse(sync.is_alive())
+            # Poll fired first, the manual run second — never twice
+            # at once, and the manual run fired after the release.
+            self.assertEqual(len(fired), 2)
+            self.assertNotIn("manual_run", fired[0])
+            self.assertTrue(fired[1].get("manual_run"))
+            self.assertGreaterEqual(stamps[1], released_at)
+            self.assertEqual(
+                result["res"],
+                {"ok": True, "ran": True, "jobId": res["id"]},
+            )
+            sched.stop(timeout=2.0)
+
+    def test_sync_run_now_times_out_when_poll_fire_never_ends(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = self._store(tmp)
             res = self._due_daily(store)
@@ -269,24 +316,129 @@ class TestManualRunWaitsForInFlight(unittest.TestCase):
 
             def trigger(job):
                 fired.append(dict(job))
-                release.wait(5.0)
+                release.wait(10.0)
 
             sched = self._sched(store, trigger)
             sched.start()
             self.assertTrue(_wait_for(lambda: len(fired) == 1))
             started = time.monotonic()
-            result = sched.run_job_now(res["id"])
+            with mock.patch.object(
+                cron_sched_mod, "MANUAL_RUN_WAIT_FOR_IN_FLIGHT_SEC", 0.3
+            ):
+                result = sched.run_job_now(res["id"])
             elapsed = time.monotonic() - started
-            # Immediate refusal, no waiting for the poll fire.
+            # Honest already-running, not a second fire — and the wait
+            # was the bounded one, not the trigger's 10s block.
             self.assertEqual(
                 result,
                 {"ok": True, "ran": False, "reason": "already-running",
                  "jobId": res["id"]},
             )
-            self.assertLess(elapsed, 1.0)
-            release.set()
-            self.assertTrue(_wait_for(lambda: len(fired) == 1))
             self.assertEqual(len(fired), 1)
+            self.assertLess(elapsed, 3.0)
+            release.set()
+            sched.stop(timeout=2.0)
+
+    def test_sync_run_now_disabled_during_wait_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._store(tmp)
+            res = self._due_daily(store)
+            release = threading.Event()
+            fired = []
+
+            def trigger(job):
+                fired.append(dict(job))
+                if len(fired) == 1:
+                    release.wait(5.0)
+
+            sched = self._sched(store, trigger)
+            sched.start()
+            self.assertTrue(_wait_for(lambda: len(fired) == 1))
+            result = {}
+
+            def call_sync():
+                result["res"] = sched.run_job_now(res["id"])
+
+            sync = threading.Thread(target=call_sync, daemon=True)
+            sync.start()
+            time.sleep(0.3)
+            self.assertTrue(sync.is_alive())
+            # The owner pauses the job while the run waits for the slot.
+            store.update_cron_job(res["id"], enabled=False)
+            release.set()
+            sync.join(timeout=5.0)
+            self.assertFalse(sync.is_alive())
+            self.assertEqual(
+                result["res"],
+                {"ok": True, "ran": False, "reason": "disabled",
+                 "jobId": res["id"]},
+            )
+            self.assertEqual(len(fired), 1)
+            sched.stop(timeout=2.0)
+
+    def test_sync_run_now_deleted_during_wait_is_not_found(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._store(tmp)
+            res = self._due_daily(store)
+            release = threading.Event()
+            fired = []
+
+            def trigger(job):
+                fired.append(dict(job))
+                if len(fired) == 1:
+                    release.wait(5.0)
+
+            sched = self._sched(store, trigger)
+            sched.start()
+            self.assertTrue(_wait_for(lambda: len(fired) == 1))
+            result = {}
+
+            def call_sync():
+                result["res"] = sched.run_job_now(res["id"])
+
+            sync = threading.Thread(target=call_sync, daemon=True)
+            sync.start()
+            time.sleep(0.3)
+            self.assertTrue(sync.is_alive())
+            store.delete_cron_job(res["id"])
+            release.set()
+            sync.join(timeout=5.0)
+            self.assertFalse(sync.is_alive())
+            self.assertEqual(
+                result["res"],
+                {"ok": False, "ran": False, "reason": "not_found",
+                 "jobId": res["id"]},
+            )
+            self.assertEqual(len(fired), 1)
+            sched.stop(timeout=2.0)
+
+    def test_sync_run_now_one_shot_consumed_by_poll_is_not_refired(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._store(tmp)
+            res = store.create_cron_job("Once", "do it", "once", "2020-01-01 00:00")
+            release = threading.Event()
+            fired = []
+
+            def trigger(job):
+                fired.append(dict(job))
+                if len(fired) == 1:
+                    release.wait(5.0)
+
+            sched = self._sched(store, trigger)
+            sched.start()
+            self.assertTrue(_wait_for(lambda: len(fired) == 1))
+            # The poll already disabled the one-shot when it claimed
+            # it, so the first check refuses the sync run as disabled
+            # at once — the same occurrence never runs twice, and the
+            # call never even reaches the wait.
+            result = sched.run_job_now(res["id"])
+            self.assertEqual(
+                result,
+                {"ok": True, "ran": False, "reason": "disabled",
+                 "jobId": res["id"]},
+            )
+            self.assertEqual(len(fired), 1)
+            release.set()
             sched.stop(timeout=2.0)
 
     # --- the wait primitive itself ------------------------------------

@@ -360,10 +360,60 @@ class TestManualRunScheduler(unittest.TestCase):
 
     # --- in-flight guard ----------------------------------------------
 
-    def test_second_manual_run_while_first_runs_is_refused(self):
+    def test_second_manual_run_waits_for_first_then_fires(self):
+        # Run 104: the second synchronous run no longer dies as
+        # already-running — it waits for the slot, then fires, so two
+        # back-to-back "run now" calls serialize instead of one
+        # refusing.
         with tempfile.TemporaryDirectory() as tmp:
             store = self._store(tmp)
             res = self._due_daily(store)
+            entered = threading.Event()
+            release = threading.Event()
+            calls = []
+
+            def blocking(job):
+                calls.append(job["id"])
+                if len(calls) == 1:
+                    entered.set()
+                    self.assertTrue(release.wait(5.0))
+
+            sched = self._sched(store, blocking)
+            first = threading.Thread(
+                target=lambda: setattr(
+                    self, "_first_res", sched.run_job_now(res["id"])
+                )
+            )
+            first.start()
+            self.assertTrue(_wait(entered))
+            second = threading.Thread(
+                target=lambda: setattr(
+                    self, "_second_res", sched.run_job_now(res["id"])
+                )
+            )
+            second.start()
+            # The second run is still waiting — no refusal, no fire yet.
+            time.sleep(0.3)
+            self.assertTrue(second.is_alive())
+            self.assertEqual(calls, [res["id"]])
+            release.set()
+            first.join(timeout=5.0)
+            second.join(timeout=5.0)
+            self.assertFalse(first.is_alive())
+            self.assertFalse(second.is_alive())
+            self.assertEqual(getattr(self, "_first_res"), {"ok": True, "ran": True, "jobId": res["id"]})
+            self.assertEqual(getattr(self, "_second_res"), {"ok": True, "ran": True, "jobId": res["id"]})
+            self.assertEqual(calls, [res["id"], res["id"]])
+
+    def test_second_sync_run_of_once_job_is_not_a_double_fire(self):
+        # Run 104: two synchronous runs of a one-shot — the first
+        # consumes it, the second is refused as disabled (by the
+        # first check, or by the re-validation after the wait if it
+        # read the job before the first run consumed it) — either
+        # way the same occurrence never fires twice.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._store(tmp)
+            res = self._past_once(store)
             entered = threading.Event()
             release = threading.Event()
             calls = []
@@ -381,18 +431,28 @@ class TestManualRunScheduler(unittest.TestCase):
             )
             first.start()
             self.assertTrue(_wait(entered))
-            got = sched.run_job_now(res["id"])
-            self.assertEqual(
-                got, {"ok": True, "ran": False, "reason": "already-running",
-                      "jobId": res["id"]}
+            second = threading.Thread(
+                target=lambda: setattr(
+                    self, "_second_res", sched.run_job_now(res["id"])
+                )
             )
+            second.start()
             release.set()
             first.join(timeout=5.0)
+            second.join(timeout=5.0)
+            self.assertFalse(first.is_alive())
+            self.assertFalse(second.is_alive())
             self.assertEqual(getattr(self, "_first_res"), {"ok": True, "ran": True, "jobId": res["id"]})
+            self.assertEqual(
+                getattr(self, "_second_res"),
+                {"ok": True, "ran": False, "reason": "disabled",
+                 "jobId": res["id"]},
+            )
             self.assertEqual(calls, [res["id"]])
 
-    def test_poll_fire_blocks_manual_run(self):
-        # The poll fires first; a manual run in the same window is refused.
+    def test_poll_fire_then_sync_manual_run_fires_after(self):
+        # Run 104: the poll fires first; the synchronous manual run
+        # waits for the slot instead of being refused, then fires.
         with tempfile.TemporaryDirectory() as tmp:
             store = self._store(tmp)
             res = self._due_daily(store)
@@ -402,19 +462,29 @@ class TestManualRunScheduler(unittest.TestCase):
 
             def blocking(job):
                 calls.append(job["id"])
-                entered.set()
-                self.assertTrue(release.wait(5.0))
+                if len(calls) == 1:
+                    entered.set()
+                    self.assertTrue(release.wait(5.0))
 
             sched = self._sched(store, blocking)
             sched.start()
             self.assertTrue(_wait(entered))
-            got = sched.run_job_now(res["id"])
-            self.assertEqual(got["reason"], "already-running")
-            self.assertFalse(got["ran"])
-            release.set()
+            manual = threading.Thread(
+                target=lambda: setattr(
+                    self, "_manual_res", sched.run_job_now(res["id"])
+                )
+            )
+            manual.start()
+            # Still waiting — the poll fire is the only call so far.
             time.sleep(0.3)
-            sched.stop(timeout=2.0)
+            self.assertTrue(manual.is_alive())
             self.assertEqual(calls, [res["id"]])
+            release.set()
+            manual.join(timeout=5.0)
+            self.assertFalse(manual.is_alive())
+            self.assertEqual(getattr(self, "_manual_res"), {"ok": True, "ran": True, "jobId": res["id"]})
+            sched.stop(timeout=2.0)
+            self.assertEqual(calls, [res["id"], res["id"]])
 
     def test_manual_run_blocks_poll_fire(self):
         # The manual run holds the slot; the poll occurrence is skipped

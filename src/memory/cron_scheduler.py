@@ -91,9 +91,12 @@ MAX_QUEUED_MANUAL_RUNS_PER_JOB = 3
 #: that is watching it. A fire longer than that still ends honestly
 #: as already-running — the wait only removes the race, it never
 #: runs two fires of one job at once (``_fire_job`` still claims
-#: the slot first). The synchronous ``run_job_now`` path does NOT
-#: wait (Run 91 limitation (69), unchanged): its caller wants an
-#: immediate answer, not a queue.
+#: the slot first). Run 104: the synchronous ``run_job_now`` path
+#: waits the same way now (Run 91 limitation (69) fixed) — its only
+#: production caller is the old-double fallback in the agent tool,
+#: which already waits 120s for a queued run to settle, so waiting
+#: here keeps the two paths consistent instead of one refusing
+#: what the other would patiently run.
 MANUAL_RUN_WAIT_FOR_IN_FLIGHT_SEC = 120.0
 
 #: How fresh a queued manual run must be to resume after a restart
@@ -354,16 +357,17 @@ class PcCronScheduler:
         if not self._mark_running(job_id):
             # The same job is already firing — a manual run racing a
             # poll fire, or the reverse. Never run one job twice at
-            # once (a macro or reminder action replayed twice). The
-            # queued worker waits for the slot first (Run 97), so a
-            # manual run only lands here when the in-flight fire
-            # outlasted that wait; the synchronous run_job_now path
-            # never waits (Run 91 limitation (69)). The manual caller
-            # gets the refusal directly; a poll occurrence that loses
-            # the race is a skip, visible to hooks (Run 85 rule: every
-            # skip is visible) — and a one-shot occurrence is
-            # recorded, because the poll already consumed it and it
-            # would otherwise vanish without a trace.
+            # once (a macro or reminder action replayed twice). Both
+            # manual paths wait for the slot first (Run 97 for the
+            # queued worker, Run 104 for the synchronous
+            # ``run_job_now``), so a manual run only lands here when
+            # the in-flight fire outlasted that wait. The manual
+            # caller gets the refusal directly; a poll occurrence
+            # that loses the race is a skip, visible to hooks (Run 85
+            # rule: every skip is visible) — and a one-shot
+            # occurrence is recorded, because the poll already
+            # consumed it and it would otherwise vanish without a
+            # trace.
             logger.info(
                 "cron job skipped: already running (job id=%s title=%r)",
                 job_id,
@@ -453,6 +457,20 @@ class PcCronScheduler:
         for the run). Works even while the poll loop is stopped — the
         run does not go through the poll at all. A missing job is
         ``{"ok": False, "ran": False, "reason": "not_found"}``.
+
+        Run 104 — wait-and-retry (Run 91 limitation (69) fixed):
+        OpenClaw only waits and retries on its on-exit path
+        (``runOnExit`` waits for the active run with
+        ``waitForCronJobRun``, then tries once more); Elora's queued
+        worker already does the same for every queued run (Run 97),
+        and this path now does it too. A job already firing no
+        longer means an instant ``"already-running"`` refusal: the
+        call waits up to ``MANUAL_RUN_WAIT_FOR_IN_FLIGHT_SEC`` for
+        the slot, then re-reads the job (a pause, delete, or a
+        one-shot the poll just consumed is honoured — the run is
+        refused instead of firing the same occurrence twice) and
+        fires. A fire that outlasts the wait still ends honestly
+        as ``"already-running"`` — the wait only removes the race.
         """
         try:
             jid = int(job_id)
@@ -464,6 +482,24 @@ class PcCronScheduler:
         if not job.get("enabled"):
             logger.info(
                 "cron manual run refused: job is disabled (job id=%s title=%r)",
+                jid,
+                job.get("title"),
+            )
+            return {"ok": True, "ran": False, "reason": "disabled", "jobId": jid}
+        # The poll may be firing this job right now — wait for the
+        # slot (Run 97's wait, same bound as the queued worker),
+        # then re-read: the owner may have paused or deleted the job
+        # while waiting, and a one-shot the poll just fired is
+        # already consumed (disabled) by then, so re-firing it here
+        # would run the same occurrence twice.
+        self._wait_for_job_free(jid, MANUAL_RUN_WAIT_FOR_IN_FLIGHT_SEC)
+        job = self._get_job(jid)
+        if job is None:
+            return {"ok": False, "ran": False, "reason": "not_found", "jobId": jid}
+        if not job.get("enabled"):
+            logger.info(
+                "cron manual run refused: job was disabled while waiting "
+                "for an in-flight fire (job id=%s title=%r)",
                 jid,
                 job.get("title"),
             )
