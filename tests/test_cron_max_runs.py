@@ -8,30 +8,49 @@ exhaustion. OpenClaw's contract (local clone
 1–100, the stored job keeps a run counter, and once the count reaches
 the budget the job is exhausted and retired (disabled, no next run).
 Elora generalizes the budget from plugin command schedules to every
-cron job; the count spends one run per *occurrence claimed* (poll or
-manual), never per retry attempt.
+cron job; the count spends one run per *occurrence fired* (poll or
+manual), never per retry attempt — and never for an occurrence the
+active-hours gate skipped (Run 106).
 """
 
 import os
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src.memory.cron_events import CRON_JOB_UPDATED  # noqa: E402
+from src.memory.cron_events import CRON_JOB_SKIPPED, CRON_JOB_UPDATED  # noqa: E402
 from src.memory.cron_max_runs import (  # noqa: E402
     MAX_RUNS,
     MIN_RUNS,
     is_exhausted,
     normalize_max_runs,
 )
-from src.memory.cron_scheduler import PcCronScheduler  # noqa: E402
+from src.memory.cron_scheduler import (  # noqa: E402
+    SKIP_REASON_OUTSIDE_ACTIVE_HOURS,
+    PcCronScheduler,
+)
 from src.memory.memory_store import MemoryVectorStore  # noqa: E402
 
 PAST_ONCE = "2020-01-01 00:00"
+
+
+def _dt(hour, minute=0):
+    return datetime(2026, 12, 7, hour, minute, 0)
+
+
+def _force_due(store, job_id, when_ms):
+    """Test-only hand-edit: move a job's next run into the past."""
+    with store._connect() as conn:
+        conn.execute(
+            "UPDATE cron_jobs SET next_run_at = ? WHERE id = ?",
+            (when_ms, job_id),
+        )
 
 
 def _store(tmp, on_event=None):
@@ -137,42 +156,86 @@ class TestCreateMaxRuns(unittest.TestCase):
 
 
 class TestPollMaxRuns(unittest.TestCase):
+    def setUp(self):
+        self._schedulers = []
+
+    def tearDown(self):
+        for sched in self._schedulers:
+            try:
+                sched.stop(timeout=2.0)
+            except Exception:
+                pass
+
+    def _sched(self, store, on_trigger):
+        sched = PcCronScheduler(
+            store,
+            on_trigger,
+            poll_interval_sec=60.0,
+            now_fn=lambda: datetime.now(),
+        )
+        self._schedulers.append(sched)
+        return sched
+
     def _interval_job(self, store, max_runs):
         res = store.create_cron_job(
             "Ping", "ping", "interval", "1m", max_runs=max_runs
         )
         return res["id"], res["nextRunAt"]
 
-    def test_poll_claim_spends_one_run_per_occurrence(self):
+    def test_poll_claim_spends_nothing_the_fire_spends(self):
+        # Run 106 (deliberate semantic change — Run 105 pinned the
+        # opposite): the poll claim only advances the schedule now;
+        # the run is spent in _fire_job when the job actually fires.
+        # A poll that is never fired (gate skip, crash between poll
+        # and fire) charges nothing.
         with tempfile.TemporaryDirectory() as tmp:
             store = _store(tmp)
             jid, nxt = self._interval_job(store, 5)
             due = store.poll_due_jobs(now_ms=nxt + 1000)
             self.assertEqual([d["id"] for d in due], [jid])
-            self.assertEqual(due[0]["run_count"], 1)
+            self.assertEqual(due[0]["run_count"], 0)
             job = _row(store, jid)
-            self.assertEqual(job["run_count"], 1)
+            self.assertEqual(job["run_count"], 0)
             self.assertEqual(job["enabled"], 1)
             self.assertGreater(job["next_run_at"], nxt)
+            # Firing that same claim spends run 1.
+            fired = []
+            sched = self._sched(store, lambda j: fired.append(j["id"]))
+            result = sched._fire_job(due[0])
+            self.assertTrue(result["ran"])
+            self.assertEqual(fired, [jid])
+            self.assertEqual(_row(store, jid)["run_count"], 1)
 
     def test_poll_retires_at_the_last_run_and_never_fires_again(self):
+        # Run 106 rewrite: the poll no longer retires — the fire
+        # does. The retiring spend also puts next_run_at back to the
+        # pre-advance value (Run 105's display invariant: the card
+        # always shows the next run, so a dead job must not show a
+        # tomorrow that will never come).
         with tempfile.TemporaryDirectory() as tmp:
             store = _store(tmp)
             jid, nxt = self._interval_job(store, 2)
-            # First occurrence: spends run 1, still enabled, next advanced.
+            fired = []
+            sched = self._sched(store, lambda j: fired.append(j["id"]))
+            # First occurrence: poll advances, fire spends run 1.
             due = store.poll_due_jobs(now_ms=nxt + 1000)
             self.assertEqual(len(due), 1)
             first_next = _row(store, jid)["next_run_at"]
             self.assertGreater(first_next, nxt)
-            # Second occurrence: spends run 2 — the last — and retires.
+            self.assertEqual(_row(store, jid)["run_count"], 0)
+            self.assertTrue(sched._fire_job(due[0])["ran"])
+            self.assertEqual(_row(store, jid)["run_count"], 1)
+            self.assertEqual(_row(store, jid)["enabled"], 1)
+            # Second occurrence: poll advances again, fire spends run
+            # 2 — the last — and retires; next_run_at goes back to
+            # where the second claim found it.
             due = store.poll_due_jobs(now_ms=first_next + 1000)
             self.assertEqual(len(due), 1)
-            self.assertEqual(due[0]["run_count"], 2)
+            self.assertEqual(due[0]["run_count"], 1)
+            self.assertTrue(sched._fire_job(due[0])["ran"])
             job = _row(store, jid)
             self.assertEqual(job["run_count"], 2)
             self.assertEqual(job["enabled"], 0)
-            # The exhausting claim does NOT advance next_run_at onto a
-            # dead job: it stays where the first claim left it.
             self.assertEqual(job["next_run_at"], first_next)
             # A third poll far in the future finds nothing to fire.
             due = store.poll_due_jobs(now_ms=first_next + 600_000)
@@ -183,7 +246,13 @@ class TestPollMaxRuns(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             store = _store(tmp)
             jid, nxt = self._interval_job(store, 5)
-            store.poll_due_jobs(now_ms=nxt + 1000)
+            fired = []
+            sched = self._sched(store, lambda j: fired.append(j["id"]))
+            due = store.poll_due_jobs(now_ms=nxt + 1000)
+            self.assertEqual(len(due), 1)
+            # The poll alone spends nothing; the fire spends run 1.
+            self.assertEqual(_row(store, jid)["run_count"], 0)
+            self.assertTrue(sched._fire_job(due[0])["ran"])
             self.assertEqual(_row(store, jid)["run_count"], 1)
             # The occurrence failed transiently: its retry is due a
             # second later, long before the next occurrence.
@@ -192,7 +261,10 @@ class TestPollMaxRuns(unittest.TestCase):
             self.assertEqual(len(due), 1)
             self.assertTrue(due[0]["is_retry"])
             self.assertEqual(due[0]["run_count"], 1)
+            # The retry fire spends nothing — same occurrence.
+            self.assertTrue(sched._fire_job(due[0])["ran"])
             self.assertEqual(_row(store, jid)["run_count"], 1)
+            self.assertEqual(len(fired), 2)
 
     def test_poll_retires_a_hand_edited_exhausted_row_without_firing(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -213,13 +285,24 @@ class TestPollMaxRuns(unittest.TestCase):
             self.assertEqual(job["next_run_at"], nxt)
 
     def test_once_job_with_budget_of_one_counts_its_only_run(self):
+        # Run 106 rewrite: the poll still consumes the one-shot
+        # (disables it — it has no next occurrence), but its one run
+        # is spent by the fire, not the claim. A one-shot the gate
+        # skips is recorded as skipped with its budget untouched.
         with tempfile.TemporaryDirectory() as tmp:
             store = _store(tmp)
             res = store.create_cron_job(
                 "Once", "do it", "once", PAST_ONCE, max_runs=1
             )
+            fired = []
+            sched = self._sched(store, lambda j: fired.append(j["id"]))
             due = store.poll_due_jobs()
             self.assertEqual([d["id"] for d in due], [res["id"]])
+            job = _row(store, res["id"])
+            self.assertEqual(job["run_count"], 0)
+            self.assertEqual(job["enabled"], 0)
+            self.assertTrue(sched._fire_job(due[0])["ran"])
+            self.assertEqual(fired, [res["id"]])
             job = _row(store, res["id"])
             self.assertEqual(job["run_count"], 1)
             self.assertEqual(job["enabled"], 0)
@@ -296,8 +379,51 @@ class TestManualMaxRuns(unittest.TestCase):
             self.assertEqual(job["run_count"], 2)
             self.assertEqual(job["enabled"], 0)
 
+    def test_mark_cron_job_fired_restores_next_run_on_retire(self):
+        # Run 106: when the spend retires the job, the passed
+        # next_run_at_ms (the poll dict's pre-advance value) is put
+        # back — the card always shows the next run, so a dead job
+        # must not show a future one. A non-retiring spend, and a
+        # call without the value, leave next_run_at alone.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            res = store.create_cron_job(
+                "Ping", "ping", "interval", "1m", max_runs=2
+            )
+            jid = res["id"]
+            advanced = _row(store, jid)["next_run_at"]
+            future = advanced + 3_600_000
+            _force_due(store, jid, future)
+            # First spend: not retiring — next_run_at untouched.
+            self.assertTrue(
+                store.mark_cron_job_fired(jid, next_run_at_ms=advanced)
+            )
+            job = _row(store, jid)
+            self.assertEqual(job["run_count"], 1)
+            self.assertEqual(job["enabled"], 1)
+            self.assertEqual(job["next_run_at"], future)
+            # Second spend: retires — next_run_at goes back.
+            self.assertTrue(
+                store.mark_cron_job_fired(jid, next_run_at_ms=advanced)
+            )
+            job = _row(store, jid)
+            self.assertEqual(job["run_count"], 2)
+            self.assertEqual(job["enabled"], 0)
+            self.assertEqual(job["next_run_at"], advanced)
+            # Without the value the row is untouched the same way.
+            res2 = store.create_cron_job(
+                "Pong", "pong", "interval", "1m", max_runs=1
+            )
+            jid2 = res2["id"]
+            before = _row(store, jid2)["next_run_at"]
+            self.assertTrue(store.mark_cron_job_fired(jid2))
+            job2 = _row(store, jid2)
+            self.assertEqual(job2["run_count"], 1)
+            self.assertEqual(job2["enabled"], 0)
+            self.assertEqual(job2["next_run_at"], before)
+
     def test_transient_failure_of_the_final_run_still_retries(self):
-        # The claim retired the job (its only run is spent) — but the
+        # The fire spent the job's only run and retired it — but the
         # trigger failed transiently, so the same occurrence must still
         # get its retry (Run 81), and only after the retry fires does
         # the job retire for good. Without the Run 105 schedule_retry
@@ -319,7 +445,10 @@ class TestManualMaxRuns(unittest.TestCase):
             sched = self._sched(store, flaky_trigger)
             due = store.poll_due_jobs(now_ms=nxt + 1000)
             self.assertEqual(len(due), 1)
-            self.assertEqual(_row(store, jid)["enabled"], 0)
+            # Run 106: the poll no longer disables or spends — the
+            # fire does that, below.
+            self.assertEqual(_row(store, jid)["enabled"], 1)
+            self.assertEqual(_row(store, jid)["run_count"], 0)
             first = sched._fire_job(due[0])
             self.assertTrue(first["ran"])
             self.assertFalse(first["ok"])
@@ -344,7 +473,228 @@ class TestManualMaxRuns(unittest.TestCase):
             self.assertEqual(_row(store, jid)["enabled"], 0)
 
 
+class _StoreWithoutSpend:
+    """Pre-Run-105 store double: no ``mark_cron_job_fired`` at all."""
+
+
+class TestSkippedOccurrenceSpendsNothing(unittest.TestCase):
+    """Run 106 — a skipped occurrence spends no run of the budget.
+
+    The spend moved from the poll claim to the fire: the
+    active-hours gate and the already-running race both sit before
+    the spend, so neither charges the job. The spend itself is the
+    same atomic method the manual path uses — so a store that
+    cannot spend must not fire, and a store that cannot count at
+    all still fires the way it used to.
+    """
+
+    def setUp(self):
+        self._schedulers = []
+
+    def tearDown(self):
+        for sched in self._schedulers:
+            try:
+                sched.stop(timeout=2.0)
+            except Exception:
+                pass
+
+    def _sched(self, store, on_trigger):
+        sched = PcCronScheduler(
+            store,
+            on_trigger,
+            poll_interval_sec=60.0,
+            now_fn=lambda: datetime.now(),
+        )
+        self._schedulers.append(sched)
+        return sched
+
+    def test_active_hours_skip_spends_no_run_then_fires_inside_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            res = store.create_cron_job(
+                "Day job", "ping", "interval", "1s",
+                active_hours="08:00-22:00", max_runs=5,
+            )
+            jid = res["id"]
+            _force_due(store, jid, int(time.time() * 1000) - 5000)
+            skipped = []
+            fired = []
+            fired_event = threading.Event()
+
+            def on_trigger(job):
+                fired.append(job["id"])
+                fired_event.set()
+
+            def on_event(event, payload):
+                if event == CRON_JOB_SKIPPED:
+                    skipped.append(payload)
+
+            # 03:00 is outside the window: the loop claims the job
+            # again and again, and every claim is skipped — none of
+            # them spends a run.
+            sched = PcCronScheduler(
+                store, on_trigger, poll_interval_sec=0.05,
+                now_fn=lambda: _dt(3, 0), on_event=on_event,
+            )
+            self._schedulers.append(sched)
+            sched.start()
+            deadline = time.time() + 5.0
+            while time.time() < deadline and not any(
+                p.get("reason") == SKIP_REASON_OUTSIDE_ACTIVE_HOURS
+                for p in skipped
+            ):
+                time.sleep(0.05)
+            sched.stop(timeout=2.0)
+            self.assertEqual(fired, [])
+            self.assertTrue(
+                any(
+                    p.get("reason") == SKIP_REASON_OUTSIDE_ACTIVE_HOURS
+                    for p in skipped
+                ),
+                f"no outside-active-hours skip seen: {skipped}",
+            )
+            job = _row(store, jid)
+            self.assertEqual(job["run_count"], 0)
+            self.assertEqual(job["enabled"], 1)
+            # The same job fires once the window opens — its budget is
+            # intact, so this is run 1 of 5, not 2 of 5.
+            _force_due(store, jid, int(time.time() * 1000) - 5000)
+            sched2 = PcCronScheduler(
+                store, on_trigger, poll_interval_sec=0.05,
+                now_fn=lambda: _dt(10, 0), on_event=on_event,
+            )
+            self._schedulers.append(sched2)
+            sched2.start()
+            self.assertTrue(fired_event.wait(5.0))
+            time.sleep(0.2)
+            sched2.stop(timeout=2.0)
+            self.assertEqual(fired, [jid])
+            self.assertEqual(_row(store, jid)["run_count"], 1)
+            self.assertEqual(_row(store, jid)["enabled"], 1)
+
+    def test_already_running_skip_spends_no_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            res = store.create_cron_job(
+                "Ping", "ping", "interval", "1m", max_runs=5
+            )
+            jid, nxt = res["id"], res["nextRunAt"]
+            due = store.poll_due_jobs(now_ms=nxt + 1000)
+            self.assertEqual(len(due), 1)
+            entered = threading.Event()
+            release = threading.Event()
+            fired = []
+
+            def on_trigger(job):
+                fired.append(job["id"])
+                entered.set()
+                release.wait(10.0)
+
+            sched = self._sched(store, on_trigger)
+            thread = threading.Thread(
+                target=lambda: sched._fire_job(due[0]), daemon=True
+            )
+            try:
+                thread.start()
+                self.assertTrue(entered.wait(5.0))
+                # The poll fire is in flight (run 1 spent). A racing
+                # manual fire refuses at once and spends nothing.
+                result = sched._fire_job(due[0], manual=True)
+                self.assertFalse(result["ran"])
+                self.assertEqual(result["reason"], "already-running")
+                self.assertEqual(fired, [jid])
+                self.assertEqual(_row(store, jid)["run_count"], 1)
+            finally:
+                release.set()
+                thread.join(timeout=5.0)
+
+    def test_spend_failure_does_not_fire(self):
+        # A store that cannot record the spend is a broken store —
+        # firing anyway would run the job without counting it and
+        # silently overrun the budget, so the fire is refused.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            res = store.create_cron_job(
+                "Ping", "ping", "interval", "1m", max_runs=5
+            )
+            jid, nxt = res["id"], res["nextRunAt"]
+            fired = []
+            sched = self._sched(store, lambda j: fired.append(j["id"]))
+            due = store.poll_due_jobs(now_ms=nxt + 1000)
+            self.assertEqual(len(due), 1)
+
+            def _raising_spend(job_id, **kwargs):
+                raise RuntimeError("store is broken")
+
+            store.mark_cron_job_fired = _raising_spend
+            result = sched._fire_job(due[0])
+            self.assertFalse(result["ran"])
+            self.assertEqual(result["reason"], "budget-spend-failed")
+            self.assertEqual(fired, [])
+            self.assertEqual(_row(store, jid)["run_count"], 0)
+
+    def test_deleted_between_poll_and_fire_does_not_fire(self):
+        # The spend is the commit point: if it reports the job gone
+        # (deleted from the dashboard after the poll), the fire is
+        # refused instead of running an action the owner cancelled.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            res = store.create_cron_job(
+                "Ping", "ping", "interval", "1m", max_runs=5
+            )
+            jid, nxt = res["id"], res["nextRunAt"]
+            fired = []
+            sched = self._sched(store, lambda j: fired.append(j["id"]))
+            due = store.poll_due_jobs(now_ms=nxt + 1000)
+            self.assertEqual(len(due), 1)
+            self.assertTrue(store.delete_cron_job(jid))
+            result = sched._fire_job(due[0])
+            self.assertFalse(result["ran"])
+            self.assertEqual(result["reason"], "not_found")
+            self.assertEqual(fired, [])
+
+    def test_old_store_without_spend_method_still_fires(self):
+        # Run 81's getattr-guard precedent: a store double from
+        # before the budget existed has no way to count runs — the
+        # job fires uncounted rather than refusing a job that used
+        # to run.
+        fired = []
+        sched = PcCronScheduler(
+            _StoreWithoutSpend(),
+            lambda j: fired.append(j["id"]),
+            poll_interval_sec=60.0,
+            now_fn=lambda: datetime.now(),
+        )
+        self._schedulers.append(sched)
+        job = {"id": 7, "title": "Old", "schedule_type": "daily",
+               "next_run_at": 123}
+        result = sched._fire_job(job)
+        self.assertTrue(result["ran"])
+        self.assertTrue(result["ok"])
+        self.assertEqual(fired, [7])
+
+
 class TestUpdateMaxRuns(unittest.TestCase):
+    def setUp(self):
+        self._schedulers = []
+
+    def tearDown(self):
+        for sched in self._schedulers:
+            try:
+                sched.stop(timeout=2.0)
+            except Exception:
+                pass
+
+    def _sched(self, store, on_trigger):
+        sched = PcCronScheduler(
+            store,
+            on_trigger,
+            poll_interval_sec=60.0,
+            now_fn=lambda: datetime.now(),
+        )
+        self._schedulers.append(sched)
+        return sched
+
     def test_set_and_clear_budget(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = _store(tmp)
@@ -415,6 +765,12 @@ class TestUpdateMaxRuns(unittest.TestCase):
             job = store.get_cron_job(res["id"])
             due = store.poll_due_jobs(now_ms=job["next_run_at"] + 1000)
             self.assertEqual([d["id"] for d in due], [res["id"]])
+            # Run 106: the poll spends nothing — the fire spends run 2.
+            self.assertEqual(_row(store, res["id"])["run_count"], 1)
+            fired = []
+            sched = self._sched(store, lambda j: fired.append(j["id"]))
+            self.assertTrue(sched._fire_job(due[0])["ran"])
+            self.assertEqual(fired, [res["id"]])
             self.assertEqual(_row(store, res["id"])["run_count"], 2)
 
     def test_clearing_budget_on_an_exhausted_job_resumes_it(self):
@@ -447,10 +803,17 @@ class TestUpdateMaxRuns(unittest.TestCase):
             res = store.create_cron_job(
                 "Once", "do it", "once", PAST_ONCE, max_runs=1
             )
-            store.poll_due_jobs()
+            due = store.poll_due_jobs()
+            self.assertEqual([d["id"] for d in due], [res["id"]])
             job = _row(store, res["id"])
             self.assertEqual(job["enabled"], 0)
-            self.assertEqual(job["run_count"], 1)
+            self.assertEqual(job["run_count"], 0)
+            # Run 106: the fire spends the one-shot's only run.
+            fired = []
+            sched = self._sched(store, lambda j: fired.append(j["id"]))
+            self.assertTrue(sched._fire_job(due[0])["ran"])
+            self.assertEqual(fired, [res["id"]])
+            self.assertEqual(_row(store, res["id"])["run_count"], 1)
             # A bigger budget alone is not a reschedule: the one-shot
             # has no future occurrence, so it stays spent.
             store.update_cron_job(res["id"], max_runs=3)
@@ -463,19 +826,34 @@ class TestUpdateMaxRuns(unittest.TestCase):
                 "Ping", "ping", "interval", "1m", max_runs=1
             )
             jid, nxt = res["id"], res["nextRunAt"]
-            # The only occurrence fired and spent the budget; it failed
-            # transiently, so a retry is pending and the job is enabled
-            # again for it (Run 81).
-            store.poll_due_jobs(now_ms=nxt + 1000)
-            self.assertEqual(_row(store, jid)["enabled"], 0)
-            store.schedule_retry(jid, 1000, now_ms=nxt + 1000)
+
+            def flaky_trigger(job):
+                raise TimeoutError("connection timed out")
+
+            sched = self._sched(store, flaky_trigger)
+            # The only occurrence fires and spends the budget; it
+            # fails transiently, so a retry is pending and the job is
+            # enabled again for it (Run 81). Run 106: the spend (and
+            # retire) happens in the fire, not the poll — the poll
+            # alone leaves the job enabled and unspent.
+            due = store.poll_due_jobs(now_ms=nxt + 1000)
+            self.assertEqual(len(due), 1)
             self.assertEqual(_row(store, jid)["enabled"], 1)
+            self.assertEqual(_row(store, jid)["run_count"], 0)
+            first = sched._fire_job(due[0])
+            self.assertTrue(first["ran"])
+            self.assertFalse(first["ok"])
+            job = _row(store, jid)
+            self.assertEqual(job["enabled"], 1)
+            self.assertIsNotNone(job["retry_at"])
+            self.assertEqual(job["run_count"], 1)
             # A title-only edit must not retire the job mid-retry.
             store.update_cron_job(jid, title="Ping louder")
             self.assertEqual(_row(store, jid)["enabled"], 1)
             self.assertEqual(_row(store, jid)["title"], "Ping louder")
             # The retry still fires, and does not spend a second run.
-            due = store.poll_due_jobs(now_ms=nxt + 2001)
+            retry_at = _row(store, jid)["retry_at"]
+            due = store.poll_due_jobs(now_ms=retry_at + 1)
             self.assertEqual(len(due), 1)
             self.assertTrue(due[0]["is_retry"])
             self.assertEqual(_row(store, jid)["run_count"], 1)

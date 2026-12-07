@@ -1324,7 +1324,8 @@ class MemoryVectorStore:
         ).strftime("%Y-%m-%d %H:%M:%S")
         return d
 
-    def mark_cron_job_fired(self, job_id: int, now_ms: Optional[int] = None) -> bool:
+    def mark_cron_job_fired(self, job_id: int, now_ms: Optional[int] = None,
+                          next_run_at_ms: Optional[int] = None) -> bool:
         """Record that a job fired now; consume a one-shot job (Run 89).
 
         Mirrors what :meth:`poll_due_jobs` does when it hands a job to
@@ -1342,6 +1343,19 @@ class MemoryVectorStore:
         last run the job retires here (disabled, like a spent one-shot),
         so the next manual attempt is honestly refused as ``disabled``
         instead of firing a (max+1)-th time.
+
+        Run 106: the scheduler's poll path spends here too — a
+        scheduled fire spends its run at fire time, not at poll-claim
+        time, so an occurrence the active-hours gate skipped never
+        spends a run (Run 105 limitation (80)). ``next_run_at_ms`` is
+        for that path only: the poll already advanced the next run
+        before the gate ran, so when the spend retires the job the
+        stored next run is set back to the passed (pre-advance) value
+        instead of leaving a future next run on a dead job — the
+        dashboard card always shows the next run, so a retired job
+        must show its last scheduled time, not a tomorrow that will
+        never come (Run 105's display invariant). A manual run passes
+        nothing and its ``next_run_at`` is untouched.
         """
         now = now_ms if now_ms is not None else int(time.time() * 1000)
         with self._lock, self._connect() as conn:
@@ -1353,9 +1367,15 @@ class MemoryVectorStore:
                            WHEN schedule_type = 'once' THEN 0
                            WHEN max_runs IS NOT NULL
                                 AND run_count + 1 >= max_runs THEN 0
-                           ELSE enabled END
+                           ELSE enabled END,
+                       next_run_at = CASE
+                           WHEN ? IS NOT NULL
+                                AND schedule_type <> 'once'
+                                AND max_runs IS NOT NULL
+                                AND run_count + 1 >= max_runs THEN ?
+                           ELSE next_run_at END
                    WHERE id = ?""",
-                (now, int(job_id)),
+                (now, next_run_at_ms, next_run_at_ms, int(job_id)),
             )
             return cur.rowcount > 0
 
@@ -1932,8 +1952,8 @@ class MemoryVectorStore:
         (deleted between poll and failure).
 
         Run 105 (OpenClaw cron maxRuns): the same re-enable applies to
-        a job whose budget was spent by the claim that fired it — the
-        claim retired it, so without this the retry of its final
+        a job whose budget was spent by the fire that failed it — the
+        spend retired it, so without this the retry of its final
         occurrence could never be polled and would be silently lost.
         A job the owner paused mid-trigger is NOT re-enabled: its
         count is still below its budget, so the ``ELSE enabled`` arm
@@ -2037,18 +2057,21 @@ class MemoryVectorStore:
                     or r["next_run_at"] > now
                     or is_exhausted(run_count, max_runs)
                 )
-                # Run budget (Run 105, OpenClaw cron maxRuns): a job
-                # whose spent count already reached its budget never
-                # fires again — retire it here (disabled, like a spent
-                # one-shot) instead of handing it to the loop. This is
-                # purely defensive: the claim below retires atomically
+                # Run budget (Run 105, OpenClaw cron maxRuns; spend
+                # moved to fire time by Run 106): a job whose spent
+                # count already reached its budget never fires again —
+                # retire it here (disabled, like a spent one-shot)
+                # instead of handing it to the loop. This is purely
+                # defensive: the spend in _fire_job retires atomically
                 # with the increment, and update_cron_job retires when
                 # the budget is lowered onto the count, so an enabled
                 # job can only reach this state through a hand-edited
                 # row or a retry that re-enabled an exhausted job whose
-                # final occurrence then succeeded. A due retry is the
-                # one exception — it is the same occurrence's re-attempt,
-                # already counted at its fresh claim, so it still fires.
+                # final occurrence then succeeded (its next poll finds
+                # it spent and retires it). A due retry is the one
+                # exception — it is the same occurrence's re-attempt,
+                # already counted when it first fired, so it still
+                # fires.
                 if (
                     not is_retry_poll
                     and is_exhausted(run_count, max_runs)
@@ -2090,37 +2113,21 @@ class MemoryVectorStore:
                         (now, r["id"]),
                     )
                 elif stype == "once":
-                    # Run budget (Run 105): the claim spends one run,
-                    # in the same write as the disable.
-                    due[-1]["run_count"] = run_count + 1
+                    # A one-shot is consumed by the claim itself (its
+                    # only occurrence is now): disable it so it can
+                    # never fire a second time. Its run of the budget
+                    # is NOT spent here — the scheduler spends it in
+                    # _fire_job when the job actually fires (Run 106),
+                    # so a one-shot the active-hours gate skips is
+                    # recorded as skipped with its budget untouched.
+                    # (The one-shot itself is still gone — it has no
+                    # next occurrence to wait for — only its budget
+                    # count is no longer charged for a fire that never
+                    # happened.)
                     conn.execute(
-                        "UPDATE cron_jobs SET enabled = 0, last_run_at = ?, run_count = run_count + 1 WHERE id = ?",
+                        "UPDATE cron_jobs SET enabled = 0, last_run_at = ? WHERE id = ?",
                         (now, r["id"]),
                     )
-                elif is_exhausted(run_count + 1, max_runs):
-                    # Run budget (Run 105): this claim spends the last
-                    # run of the budget — the job retires here, disabled
-                    # like a spent one-shot, and next_run_at is left
-                    # alone (there is no next occurrence) instead of
-                    # advancing it onto a dead job.
-                    due[-1]["run_count"] = run_count + 1
-                    conn.execute(
-                        """UPDATE cron_jobs
-                           SET enabled = 0, last_run_at = ?,
-                               run_count = run_count + 1
-                           WHERE id = ?""",
-                        (now, r["id"]),
-                    )
-                    if retry_due:
-                        # Same subsumption as the fresh-claim branch
-                        # below: the stale retry belongs to an older
-                        # occurrence of a job that is now dead.
-                        due[-1]["retry_count"] = 0
-                        due[-1]["retry_at"] = None
-                        conn.execute(
-                            "UPDATE cron_jobs SET retry_count = 0, retry_at = NULL WHERE id = ?",
-                            (r["id"],),
-                        )
                 else:
                     try:
                         nxt = compute_next_run_ms(
@@ -2136,13 +2143,17 @@ class MemoryVectorStore:
                             stagger_ms=r["stagger_ms"] if "stagger_ms" in r.keys() else None,
                         )
                         conn.execute(
-                            "UPDATE cron_jobs SET next_run_at = ?, last_run_at = ?, run_count = run_count + 1 WHERE id = ?",
+                            "UPDATE cron_jobs SET next_run_at = ?, last_run_at = ? WHERE id = ?",
                             (nxt, now, r["id"]),
                         )
-                        # Run budget (Run 105): the fresh claim spends
-                        # one run; the dict the loop fires from carries
-                        # the spent count.
-                        due[-1]["run_count"] = run_count + 1
+                        # Run budget (Run 106): the claim advances the
+                        # schedule but spends NOTHING — the run is spent
+                        # in _fire_job when the job actually fires, so
+                        # an occurrence the active-hours gate skips (or
+                        # one that loses the already-running race) never
+                        # charges the budget. The dict the loop fires
+                        # from therefore carries the pre-claim count;
+                        # the spend updates the row, not this dict.
                     except Exception:
                         conn.execute(
                             "UPDATE cron_jobs SET enabled = 0, last_run_at = ? WHERE id = ?",

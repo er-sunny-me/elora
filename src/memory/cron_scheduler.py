@@ -367,7 +367,9 @@ class PcCronScheduler:
             # rule: every skip is visible) — and a one-shot
             # occurrence is recorded, because the poll already
             # consumed it and it would otherwise vanish without a
-            # trace.
+            # trace. The losing occurrence spends no run of the
+            # budget (Run 106): the spend happens below, after this
+            # claim, so only the fire that actually runs is counted.
             logger.info(
                 "cron job skipped: already running (job id=%s title=%r)",
                 job_id,
@@ -399,6 +401,79 @@ class PcCronScheduler:
                 consume(job_id)
                 job = dict(job)
                 job["manual_run"] = True
+            elif not job.get("is_retry"):
+                # Run 106 (OpenClaw cron maxRuns, Run 105 limitation
+                # (80)): a scheduled fire spends one run of the budget
+                # HERE, at fire time — after the active-hours gate (the
+                # loop) and after the in-flight claim above — so an
+                # occurrence the gate skipped, or one that lost the
+                # already-running race, never spends a run. OpenClaw
+                # counts the same way: its counter increments at launch
+                # (run-queue.worker.ts), and a job filtered out before
+                # launch never reaches the counter. A retry spends
+                # nothing: it is the same occurrence's re-attempt,
+                # already counted when it first fired. The store method
+                # is the same atomic increment + retire the manual path
+                # uses; the poll dict's next_run_at is the pre-advance
+                # value, so a retiring spend puts it back instead of
+                # leaving a future next run on a dead job (Run 105's
+                # display invariant — the card always shows it).
+                spend = getattr(self.store, "mark_cron_job_fired", None)
+                if spend is not None:
+                    restore = job.get("next_run_at")
+                    try:
+                        if isinstance(restore, int):
+                            try:
+                                spent = spend(
+                                    job_id, next_run_at_ms=restore
+                                )
+                            except TypeError:
+                                # An old store double without the
+                                # keyword — spend without the restore.
+                                spent = spend(job_id)
+                        else:
+                            spent = spend(job_id)
+                    except Exception:
+                        logger.exception(
+                            "cron job budget spend failed (job id=%s); "
+                            "not firing",
+                            job_id,
+                        )
+                        return {
+                            "ok": False,
+                            "ran": False,
+                            "reason": "budget-spend-failed",
+                            "jobId": job_id,
+                        }
+                    if spent is False:
+                        # The job vanished between the poll and the
+                        # fire (deleted from the dashboard) — the
+                        # spend is the commit point, so a refused
+                        # spend means the fire is refused too, instead
+                        # of running an action the owner just
+                        # cancelled. A double that returns None (no
+                        # answer) still fires, as before.
+                        logger.info(
+                            "cron job not fired: job is gone "
+                            "(job id=%s)",
+                            job_id,
+                        )
+                        return {
+                            "ok": False,
+                            "ran": False,
+                            "reason": "not_found",
+                            "jobId": job_id,
+                        }
+                else:
+                    # An old store double (pre-Run-105) cannot count
+                    # runs at all — fire uncounted rather than refuse
+                    # a job that used to run (Run 81's getattr-guard
+                    # precedent for the retry methods).
+                    logger.warning(
+                        "cron job budget spend unavailable (job id=%s); "
+                        "firing without spending a run",
+                        job_id,
+                    )
             try:
                 if not manual and winsound is not None:
                     try:
@@ -1436,9 +1511,14 @@ class PcCronScheduler:
                 # occurrence. A one-shot job has no next occurrence (poll
                 # already disabled it), so the skip is recorded in
                 # cron_runs — otherwise it would vanish without a trace.
-                # A stored window that no longer parses (hand-edited DB)
-                # fails OPEN with a warning: a corrupt string must not
-                # silently kill a job forever.
+                # Run 106: the skip spends no run of the budget — the
+                # spend happens in _fire_job, which this branch never
+                # reaches — so a job whose occurrences keep falling
+                # outside its window keeps its full budget for the
+                # occurrences that do land inside it. A stored window
+                # that no longer parses (hand-edited DB) fails OPEN
+                # with a warning: a corrupt string must not silently
+                # kill a job forever.
                 window_raw = job.get("active_hours")
                 window = None
                 if window_raw:
