@@ -1417,7 +1417,8 @@ class MemoryVectorStore:
             return False
 
     def restore_cron_job_claim(self, job_id: int,
-                               next_run_at_ms: Optional[int] = None) -> bool:
+                               next_run_at_ms: Optional[int] = None,
+                               expected_next_run_at_ms: Optional[int] = None) -> bool:
         """Undo a poll claim whose fire never happened (Run 109).
 
         OpenClaw never needs this: its claim, budget check and
@@ -1447,14 +1448,23 @@ class MemoryVectorStore:
         ``last_run_at`` is left as the claim stamped it — it is only
         a stamp, the job has not run. Returns True when a row was
         actually put back; False when the job is missing, already
-        due/enabled, or ``next_run_at_ms`` was not given. One
-        residual edge is honest, not hidden: if the owner edited
-        the job to a *later* next run in the milliseconds between
-        the claim and the failed spend, this moves it back to the
-        claimed time — the edit is clobbered, because the store
-        cannot tell a claim advance from a later edit with the
-        values it has. (A store that is broken enough to fail a
-        spend is unlikely to have persisted such an edit.)
+        due/enabled, or ``next_run_at_ms`` was not given.
+
+        Run 111 (Run 109 limitation (86)): ``expected_next_run_at_ms``
+        is the value the claim advanced the job to — the poll records
+        it in the dict as ``claimed_next_run_at``. When it is given,
+        the restore is a compare-and-swap: a recurring job is only
+        put back when the stored next run still equals it. If the
+        owner edited the job to a different (later) next run in the
+        milliseconds between the claim and the failed spend, the
+        stored value no longer matches, the restore refuses, and the
+        edit stands — the occurrence it superseded stays lost instead
+        of firing at a time the owner moved away from. Without the
+        expected value the old behaviour stands, so old callers keep
+        working. The one-shot branch never consults it: the claim's
+        only write there was the disable, and re-enabling never
+        touches ``next_run_at``, so a time edit on a one-shot is
+        never clobbered either way.
         """
         if next_run_at_ms is None:
             return False
@@ -1475,6 +1485,11 @@ class MemoryVectorStore:
                 )
                 return True
             if row["next_run_at"] <= next_run_at_ms:
+                return False
+            if (
+                isinstance(expected_next_run_at_ms, int)
+                and row["next_run_at"] != expected_next_run_at_ms
+            ):
                 return False
             conn.execute(
                 "UPDATE cron_jobs SET next_run_at = ? WHERE id = ?",
@@ -2349,6 +2364,15 @@ class MemoryVectorStore:
                             "UPDATE cron_jobs SET next_run_at = ?, last_run_at = ? WHERE id = ?",
                             (nxt, now, r["id"]),
                         )
+                        # Run 111 (Run 109 limitation (86)): the dict
+                        # carries the value the claim advanced the job
+                        # to, so a later restore can tell the claim's
+                        # own write from a later owner edit — the
+                        # restore is a compare-and-swap on this value
+                        # (see restore_cron_job_claim). The dict's
+                        # next_run_at stays the pre-advance value,
+                        # as before.
+                        due[-1]["claimed_next_run_at"] = nxt
                         # Run budget (Run 106): the claim advances the
                         # schedule but spends NOTHING — the run is spent
                         # in _fire_job when the job actually fires, so

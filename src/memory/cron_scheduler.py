@@ -275,7 +275,8 @@ class PcCronScheduler:
                 "cron scheduler could not retire spent job (job id=%s)", job_id
             )
 
-    def _restore_claim(self, job_id: Any, next_run_at_ms: Any) -> None:
+    def _restore_claim(self, job_id: Any, next_run_at_ms: Any,
+                       expected_next_run_at_ms: Any = None) -> None:
         # Run 109 — best-effort like _retire_if_exhausted: the
         # store's restore_cron_job_claim puts a poll claim back
         # (next_run_at to its pre-advance value, a claimed
@@ -288,16 +289,31 @@ class PcCronScheduler:
         # turn a refused fire into a different outcome. Only an
         # int pre-advance value restores anything: a poll dict
         # without one (an old double) has nothing to put back.
+        # Run 111 (Run 109 limitation (86)): the expected value is
+        # the poll dict's claimed_next_run_at — the value the claim
+        # advanced the job to — so the store only undoes the claim
+        # when the row still holds exactly that value; a later owner
+        # edit stands instead of being pulled back. An old store
+        # double whose restore takes only two arguments gets the
+        # two-argument call (the TypeError fallback, same shape as
+        # the spend call in _fire_job).
         if not isinstance(next_run_at_ms, int):
             return
         try:
             restore = getattr(self.store, "restore_cron_job_claim", None)
-            if restore is not None and restore(job_id, next_run_at_ms):
-                logger.info(
-                    "cron job claim restored: occurrence due again "
-                    "(job id=%s)",
-                    job_id,
-                )
+            if restore is not None:
+                try:
+                    restored = restore(
+                        job_id, next_run_at_ms, expected_next_run_at_ms
+                    )
+                except TypeError:
+                    restored = restore(job_id, next_run_at_ms)
+                if restored:
+                    logger.info(
+                        "cron job claim restored: occurrence due again "
+                        "(job id=%s)",
+                        job_id,
+                    )
         except Exception:
             logger.exception(
                 "cron scheduler could not restore claim (job id=%s)", job_id
@@ -594,8 +610,14 @@ class PcCronScheduler:
                         # Best-effort (see _restore_claim): a store
                         # that cannot restore either leaves the
                         # occurrence lost, exactly as before — the
-                        # refusal itself never changes.
-                        self._restore_claim(job_id, restore)
+                        # refusal itself never changes. Run 111: the
+                        # poll dict's claimed_next_run_at is passed
+                        # through, so the restore is a compare-and-
+                        # swap on the claim's own write and a later
+                        # owner edit is never pulled back.
+                        self._restore_claim(
+                            job_id, restore, job.get("claimed_next_run_at")
+                        )
                         return {
                             "ok": False,
                             "ran": False,
