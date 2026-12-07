@@ -934,6 +934,99 @@ PC_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
             "required": ["query"],
         },
     },
+    {
+        "name": "get_agent_configuration",
+        "description": "Inspect Rose's active voice, language, live/chat/judge/coding models, available voices, .env-pinned fields, installed skills count, and MCP plugins.",
+        "parameters": {"type": "OBJECT", "properties": {}},
+    },
+    {
+        "name": "configure_agent_settings",
+        "description": "Safely change Rose's own non-secret runtime settings: voiceName (Aoede/Charon/Fenrir/Kore/Puck), languageMode, modelId, inceptionModelId, nonVoiceProvider, role models (judgeModel/codingModel/researchModel/reviewModel/openrouterModel/openaiModel/opencodeModel/opencodeCliModel/codexCliModel), wakeWordEnabled, wakeWordMode, wakeWordThreshold, localMicInput, localSpeakerPlayback, clickOverlayEnabled, floatingHudOnStart, browserHeaded, chromeProfile, textSessionResetMode, sendScreenshots. NEVER modifies approval_level, API keys, vault, or Telegram whitelist.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "voiceName": {"type": "STRING", "description": "Aoede, Charon, Fenrir, Kore, or Puck"},
+                "languageMode": {"type": "STRING", "description": "Hinglish (Hindi + English), Hindi, or English"},
+                "modelId": {"type": "STRING", "description": "Gemini Live model ID"},
+                "inceptionModelId": {"type": "STRING", "description": "Inception Mercury model ID"},
+                "nonVoiceProvider": {"type": "STRING", "description": "mercury, openrouter, opencode_cli, codex_cli, gemini_flash, etc."},
+                "judgeModel": {"type": "STRING"},
+                "codingModel": {"type": "STRING"},
+                "researchModel": {"type": "STRING"},
+                "reviewModel": {"type": "STRING"},
+                "openrouterModel": {"type": "STRING"},
+                "openaiModel": {"type": "STRING"},
+                "opencodeModel": {"type": "STRING"},
+                "opencodeCliModel": {"type": "STRING"},
+                "codexCliModel": {"type": "STRING"},
+                "mercuryReasoningEffort": {"type": "STRING"},
+                "wakeWordEnabled": {"type": "BOOLEAN"},
+                "wakeWordMode": {"type": "STRING"},
+                "wakeWordThreshold": {"type": "NUMBER"},
+                "localMicInput": {"type": "BOOLEAN"},
+                "localSpeakerPlayback": {"type": "BOOLEAN"},
+                "clickOverlayEnabled": {"type": "BOOLEAN"},
+                "floatingHudOnStart": {"type": "BOOLEAN"},
+                "browserHeaded": {"type": "BOOLEAN"},
+                "chromeProfile": {"type": "STRING"},
+                "sessionResetMode": {"type": "STRING", "description": "manual, daily, or idle"},
+                "sendScreenshots": {"type": "BOOLEAN"},
+                "updates": {"type": "OBJECT", "description": "Optional key-value map of allowlisted settings."},
+            },
+        },
+    },
+    {
+        "name": "manage_skills",
+        "description": "List, read, create, update, delete, or refresh Rose's SKILL.md workflow skills inside Rose_AI_Workspace/skills (automatically hot-reloaded for GoalDecomposer and TaskPlanner).",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "action": {"type": "STRING", "description": "list, get, create, update, delete, or refresh"},
+                "slug": {"type": "STRING", "description": "Lowercase hyphenated skill name (e.g. 'daily-standup')"},
+                "description": {"type": "STRING", "description": "When & why this skill triggers (<=512 chars)"},
+                "body": {"type": "STRING", "description": "Markdown instructions/workflow steps for the skill"},
+                "metadata": {"type": "OBJECT", "description": "Optional OpenClaw gating metadata ({os, requires: {bins, env}, always})"},
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "manage_mcp_plugins",
+        "description": "Inspect MCP plugin templates (filesystem, github, playwright, fetch, memory), list installed MCP servers, install/configure a template or custom MCP server, connect/disconnect, or remove one.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "action": {"type": "STRING", "description": "list, templates, install, connect, disconnect, or remove"},
+                "id": {"type": "STRING", "description": "Server ID (for connect/disconnect/remove or custom install)"},
+                "templateId": {"type": "STRING", "description": "Template ID from MCP_TEMPLATES: filesystem, github, playwright, fetch, or memory"},
+                "name": {"type": "STRING", "description": "Display name for custom or template server"},
+                "transport": {"type": "STRING", "description": "stdio or http"},
+                "command": {"type": "STRING", "description": "Executable for stdio (e.g. npx, uvx, python)"},
+                "args": {"type": "ARRAY", "items": {"type": "STRING"}},
+                "url": {"type": "STRING", "description": "Endpoint URL for http transport"},
+                "env": {"type": "OBJECT"},
+                "headers": {"type": "OBJECT"},
+                "cwd": {"type": "STRING"},
+                "autoConnect": {"type": "BOOLEAN"},
+                "connect": {"type": "BOOLEAN", "description": "Connect immediately after install (default true)"},
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "manage_persona_memory",
+        "description": "Read, update, or trigger compression on Rose's persona/long-term markdown files (SOUL.md, IDENTITY.md, MEMORY.md).",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "action": {"type": "STRING", "description": "read, update, or consolidate"},
+                "file": {"type": "STRING", "description": "soul, identity, memory, or all (for read)"},
+                "content": {"type": "STRING", "description": "New markdown content when action='update'"},
+                "reason": {"type": "STRING", "description": "Optional note for consolidate"},
+            },
+            "required": ["action"],
+        },
+    },
 ]
 
 
@@ -969,6 +1062,7 @@ class PcController:
         # app.py attaches it after construction (the scheduler is built
         # after the controller); without it the tool honestly refuses.
         cron_scheduler: Any = None,
+        self_config_bridge: Optional[Any] = None,
     ):
         self.should_send_screenshots = should_send_screenshots
         self.send_video_frame = send_video_frame
@@ -1001,6 +1095,7 @@ class PcController:
         self.mcp_manager = mcp_manager
         self.click_overlay = click_overlay if click_overlay is not None else ClickHighlightOverlay(enabled=bool(visible_shell))
         self.rag_index = rag_index
+        self.self_config_bridge = self_config_bridge
         self._start_apps_cache: List[Tuple[str, str]] = []
         self._start_apps_ts = 0.0
         self._ocr_lock = threading.Lock()
@@ -2370,6 +2465,21 @@ class PcController:
                     top_k=int(args.get("top_k") or 8),
                 )
 
+            if name == "get_agent_configuration":
+                return self._handle_get_agent_configuration()
+
+            if name == "configure_agent_settings":
+                return self._handle_configure_agent_settings(args)
+
+            if name == "manage_skills":
+                return self._handle_manage_skills(args)
+
+            if name == "manage_mcp_plugins":
+                return self._handle_manage_mcp_plugins(args)
+
+            if name == "manage_persona_memory":
+                return self._handle_manage_persona_memory(args)
+
             if name.startswith("mcp__") and self.mcp_manager is not None:
                 return self.mcp_manager.call_tool(name, args)
 
@@ -2906,6 +3016,300 @@ class PcController:
             keep_dir=bool(args.get("keepDir")),
             extra_env=extra_env,
         )
+
+    # ------------------------------------------------------------------
+    # Safe self-configuration handlers (settings, skills, MCP, persona)
+    # ------------------------------------------------------------------
+
+    _SELF_CONFIG_KEY_MAP = {
+        "modelId": "model_id",
+        "model_id": "model_id",
+        "voiceName": "voice_name",
+        "voice_name": "voice_name",
+        "languageMode": "language_mode",
+        "language_mode": "language_mode",
+        "inceptionModelId": "inception_model_id",
+        "inception_model_id": "inception_model_id",
+        "useInceptionForNonVoice": "use_inception_for_non_voice",
+        "use_inception_for_non_voice": "use_inception_for_non_voice",
+        "nonVoiceProvider": "non_voice_provider",
+        "non_voice_provider": "non_voice_provider",
+        "judgeModel": "judge_model",
+        "judge_model": "judge_model",
+        "codingModel": "coding_model",
+        "coding_model": "coding_model",
+        "researchModel": "research_model",
+        "research_model": "research_model",
+        "reviewModel": "review_model",
+        "review_model": "review_model",
+        "openrouterModel": "openrouter_model",
+        "openrouter_model": "openrouter_model",
+        "openaiModel": "openai_model",
+        "openai_model": "openai_model",
+        "opencodeModel": "opencode_model",
+        "opencode_model": "opencode_model",
+        "opencodeCliModel": "opencode_cli_model",
+        "opencode_cli_model": "opencode_cli_model",
+        "codexCliModel": "codex_cli_model",
+        "codex_cli_model": "codex_cli_model",
+        "mercuryReasoningEffort": "mercury_reasoning_effort",
+        "mercury_reasoning_effort": "mercury_reasoning_effort",
+        "wakeWordEnabled": "wake_word_enabled",
+        "wake_word_enabled": "wake_word_enabled",
+        "wakeWordMode": "wake_word_mode",
+        "wake_word_mode": "wake_word_mode",
+        "wakeWordThreshold": "wake_word_threshold",
+        "wake_word_threshold": "wake_word_threshold",
+        "localMicInput": "local_mic_input",
+        "local_mic_input": "local_mic_input",
+        "localSpeakerPlayback": "local_speaker_playback",
+        "local_speaker_playback": "local_speaker_playback",
+        "clickOverlayEnabled": "click_overlay_enabled",
+        "click_overlay_enabled": "click_overlay_enabled",
+        "floatingHudOnStart": "floating_hud_on_start",
+        "floating_hud_on_start": "floating_hud_on_start",
+        "browserHeaded": "browser_headed",
+        "browser_headed": "browser_headed",
+        "chromeProfile": "chrome_profile",
+        "chrome_profile": "chrome_profile",
+        "sessionResetMode": "session_reset_mode",
+        "session_reset_mode": "session_reset_mode",
+        "textSessionResetMode": "session_reset_mode",
+        "text_session_reset_mode": "session_reset_mode",
+        "sessionResetAtHour": "session_reset_at_hour",
+        "session_reset_at_hour": "session_reset_at_hour",
+        "sessionResetIdleMinutes": "session_reset_idle_minutes",
+        "session_reset_idle_minutes": "session_reset_idle_minutes",
+        "sendScreenshots": "send_screenshots",
+        "send_screenshots": "send_screenshots",
+    }
+
+    def _get_bridge(self, key: str):
+        b = getattr(self, "self_config_bridge", None)
+        if b is None:
+            return None
+        if isinstance(b, dict):
+            return b.get(key)
+        return getattr(b, key, None)
+
+    def _handle_get_agent_configuration(self) -> Dict[str, Any]:
+        get_cfg = self._get_bridge("get_config")
+        if callable(get_cfg):
+            return {"ok": True, **get_cfg()}
+        skills_data = (
+            self.intelligence.list_skills()
+            if self.intelligence is not None and hasattr(self.intelligence, "list_skills")
+            else {"skills": []}
+        )
+        mcp_data = self.mcp_manager.list_servers() if self.mcp_manager is not None else {"servers": [], "templates": []}
+        return {
+            "ok": True,
+            "skillsSummary": {"count": len(skills_data.get("skills") or [])},
+            "mcpSummary": {
+                "serverCount": len(mcp_data.get("servers") or []),
+                "templateIds": [t.get("id") for t in (mcp_data.get("templates") or [])],
+            },
+        }
+
+    def _handle_configure_agent_settings(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        apply_fn = self._get_bridge("apply_settings")
+        if not callable(apply_fn):
+            return {"ok": False, "error": "Self-configuration settings bridge is not initialized."}
+        raw: Dict[str, Any] = {}
+        nested = args.get("updates")
+        if nested is not None:
+            if not isinstance(nested, dict):
+                return {"ok": False, "error": "'updates' must be an object."}
+            raw.update(nested)
+        for k, v in (args or {}).items():
+            if k != "updates":
+                raw[k] = v
+        if not raw:
+            return {"ok": False, "error": "Provide at least one allowlisted setting to update."}
+
+        normalized: Dict[str, Any] = {}
+        for k, v in raw.items():
+            canonical = self._SELF_CONFIG_KEY_MAP.get(str(k))
+            if not canonical:
+                return {
+                    "ok": False,
+                    "error": f"Setting '{k}' is protected or unsupported (approval levels, API keys, vault, and Telegram whitelist cannot be modified autonomously).",
+                }
+            normalized[canonical] = v
+        return apply_fn(normalized)
+
+    def _handle_manage_skills(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        from src.intelligence.skills import (
+            SkillRegistry,
+            delete_skill_dir,
+            save_skill_markdown,
+            validate_skill_slug,
+        )
+
+        action = str(args.get("action") or "list").strip().lower()
+        reg = (
+            self.intelligence.skills
+            if self.intelligence is not None and getattr(self.intelligence, "skills", None) is not None
+            else SkillRegistry().discover()
+        )
+        ws_skills_dir = get_workspace_paths()["skills_dir"]
+
+        if action == "list":
+            if not reg._discovered:
+                reg.discover()
+            return {
+                "ok": True,
+                "skillsDir": ws_skills_dir,
+                "skills": reg.list(include_ineligible=True),
+                "stats": reg.get_stats(),
+                "errors": dict(reg.errors),
+            }
+
+        if action == "refresh":
+            reg.refresh()
+            cb = self._get_bridge("on_skills_changed")
+            if callable(cb):
+                cb()
+            return {"ok": True, "refreshed": True, "stats": reg.get_stats(), "skills": reg.list()}
+
+        if action == "get":
+            slug = str(args.get("slug") or "").strip()
+            if not slug:
+                return {"ok": False, "error": "slug is required for action='get'."}
+            if not reg._discovered:
+                reg.discover()
+            sk = reg.get(slug)
+            if sk is None:
+                return {"ok": False, "error": f"Skill '{slug}' not found."}
+            return {"ok": True, **sk.summary(), "body": sk.body}
+
+        if action in ("create", "update"):
+            raw_slug = str(args.get("slug") or "").strip()
+            desc = str(args.get("description") or "").strip()
+            body = str(args.get("body") or "")
+            meta = args.get("metadata")
+            if meta is not None and not isinstance(meta, dict):
+                return {"ok": False, "error": "metadata must be an object."}
+            clean_slug = validate_skill_slug(raw_slug)
+            existing = reg.get(clean_slug) if reg._discovered else reg.discover().get(clean_slug)
+            if action == "update" and existing is not None:
+                if not desc:
+                    desc = existing.description
+                if not body.strip():
+                    body = existing.body
+            res = save_skill_markdown(
+                ws_skills_dir,
+                clean_slug,
+                desc,
+                body,
+                metadata=meta,
+                overwrite=(action == "update" or bool(args.get("overwrite", True))),
+            )
+            reg.refresh()
+            cb = self._get_bridge("on_skills_changed")
+            if callable(cb):
+                cb()
+            return {**res, "verified": reg.get(clean_slug) is not None, "stats": reg.get_stats()}
+
+        if action == "delete":
+            raw_slug = str(args.get("slug") or "").strip()
+            if not raw_slug:
+                return {"ok": False, "error": "slug is required for action='delete'."}
+            res = delete_skill_dir(ws_skills_dir, raw_slug)
+            if res.get("ok"):
+                reg.refresh()
+                cb = self._get_bridge("on_skills_changed")
+                if callable(cb):
+                    cb()
+            return res
+
+        return {"ok": False, "error": f"Unsupported manage_skills action '{action}'."}
+
+    def _handle_manage_mcp_plugins(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        if self.mcp_manager is None:
+            return {"ok": False, "error": "MCP client manager is not initialized."}
+        from src.automation.mcp_client import MCP_TEMPLATES
+
+        action = str(args.get("action") or "list").strip().lower()
+        if action == "list":
+            return {"ok": True, **self.mcp_manager.list_servers()}
+        if action == "templates":
+            return {"ok": True, "templates": list(MCP_TEMPLATES)}
+        if action == "install":
+            tpl_id = str(args.get("templateId") or "").strip().lower()
+            payload: Dict[str, Any] = {}
+            if tpl_id:
+                tpl = next((t for t in MCP_TEMPLATES if str(t.get("id", "")).lower() == tpl_id), None)
+                if tpl is None:
+                    return {
+                        "ok": False,
+                        "error": f"Unknown MCP template '{tpl_id}'. Available: {[t['id'] for t in MCP_TEMPLATES]}",
+                    }
+                payload = dict(tpl)
+            for src_k, dst_k in (
+                ("id", "id"),
+                ("name", "name"),
+                ("transport", "transport"),
+                ("command", "command"),
+                ("args", "args"),
+                ("url", "url"),
+                ("env", "env"),
+                ("headers", "headers"),
+                ("cwd", "cwd"),
+                ("autoConnect", "auto_connect"),
+            ):
+                if args.get(src_k) is not None:
+                    payload[dst_k] = args[src_k]
+            payload.setdefault("enabled", True)
+            connect_now = bool(args.get("connect", True))
+            return self.mcp_manager.upsert_server(payload, connect=connect_now)
+        if action == "connect":
+            sid = str(args.get("id") or "").strip()
+            if not sid:
+                return {"ok": False, "error": "id is required to connect MCP plugin."}
+            return self.mcp_manager.connect_server(sid)
+        if action == "disconnect":
+            sid = str(args.get("id") or "").strip()
+            if not sid:
+                return {"ok": False, "error": "id is required to disconnect MCP plugin."}
+            return self.mcp_manager.disconnect_server(sid)
+        if action == "remove":
+            sid = str(args.get("id") or "").strip()
+            if not sid:
+                return {"ok": False, "error": "id is required to remove MCP plugin."}
+            return self.mcp_manager.delete_server(sid)
+        return {"ok": False, "error": f"Unsupported manage_mcp_plugins action '{action}'."}
+
+    def _handle_manage_persona_memory(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        consolidator = self._get_bridge("consolidator")
+        if consolidator is None:
+            from src.memory.memory_consolidator import MemoryConsolidatorAgent
+
+            consolidator = MemoryConsolidatorAgent(memory_store=self.memory_store)
+        action = str(args.get("action") or "read").strip().lower()
+        target = str(args.get("file") or "all").strip().lower()
+        if action == "read":
+            data = consolidator.read_files()
+            if target in ("soul", "identity", "memory"):
+                return {
+                    "ok": True,
+                    "file": target,
+                    "path": data["paths"][target],
+                    "content": data[target],
+                    "estTokens": data["estTokens"],
+                }
+            return data
+        if action == "update":
+            if target not in ("soul", "identity", "memory"):
+                return {"ok": False, "error": "Specify file='soul', 'identity', or 'memory' when updating."}
+            content = str(args.get("content") or "").strip()
+            if not content:
+                return {"ok": False, "error": "content is required when action='update'."}
+            return consolidator.write_files(**{target: content})
+        if action == "consolidate":
+            reason = str(args.get("reason") or "agent_self_consolidate").strip()
+            return consolidator.consolidate(reason=reason, force=True)
+        return {"ok": False, "error": f"Unsupported manage_persona_memory action '{action}'."}
 
     def _handle_run_powershell(self, args: Dict[str, Any]) -> Dict[str, Any]:
         action = str(args.get("action") or "run").strip().lower()

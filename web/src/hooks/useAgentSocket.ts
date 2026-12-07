@@ -737,6 +737,10 @@ export function useAgentSocket() {
               }
               break;
             }
+            case "skills_changed": {
+              void refreshIntelligence();
+              break;
+            }
             case "telegram_status": {
               const ts = msg.telegramStatus as import("../types").TelegramStatus;
               if (ts) {

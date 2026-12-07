@@ -468,11 +468,28 @@ def _check_eligibility(meta: Dict[str, Any]) -> Tuple[bool, str]:
 # ---------------------------------------------------------------------------
 
 
-def _default_skill_dirs() -> List[str]:
+def _bundled_skill_dirs() -> List[str]:
     """The bundled skills directory (``<repo>/skills``), when it exists."""
     root = Path(__file__).resolve().parents[2]
     bundled = root / "skills"
     return [str(bundled)] if bundled.is_dir() else []
+
+
+def _default_skill_dirs() -> List[str]:
+    """Ordered skill roots: workspace ``skills/`` first, bundled ``<repo>/skills`` second."""
+    dirs: List[str] = []
+    try:
+        from src.core.workspace_manager import get_workspace_paths
+
+        ws_skills = get_workspace_paths().get("skills_dir", "")
+        if ws_skills and os.path.isdir(ws_skills):
+            dirs.append(ws_skills)
+    except Exception:
+        pass
+    for b in _bundled_skill_dirs():
+        if b not in dirs:
+            dirs.append(b)
+    return dirs
 
 
 class SkillRegistry:
@@ -488,6 +505,7 @@ class SkillRegistry:
     """
 
     def __init__(self, dirs: Optional[List[str]] = None):
+        self._use_default_dirs: bool = dirs is None
         self.dirs: List[str] = list(dirs) if dirs is not None else _default_skill_dirs()
         self.skills: Dict[str, Skill] = {}
         #: name -> reason, for files that failed to parse or validate.
@@ -502,11 +520,13 @@ class SkillRegistry:
 
     def discover(self) -> "SkillRegistry":
         """(Re)scan every root. Returns self, so callers can chain."""
+        if self._use_default_dirs:
+            self.dirs = _default_skill_dirs()
         self.skills = {}
         self.errors = {}
         self.collisions = []
         self.missing_dirs = []
-        bundled = {str(Path(b).resolve()) for b in _default_skill_dirs()}
+        bundled = {str(Path(b).resolve()) for b in _bundled_skill_dirs()}
         for root in self.dirs:
             root_path = Path(root)
             if not root_path.is_dir():
@@ -707,3 +727,103 @@ class SkillRegistry:
             "collisions": len(self.collisions),
             "missingDirs": list(self.missing_dirs),
         }
+
+
+def validate_skill_slug(raw_name: str) -> str:
+    """Validate and return a safe lowercase skill slug (`my-skill-name`)."""
+    slug = re.sub(r"[^a-z0-9-]+", "-", str(raw_name or "").strip().lower()).strip("-")
+    if not slug or len(slug) > _MAX_NAME_LEN or not _NAME_RE.match(slug):
+        raise ValueError(f"Invalid skill slug {raw_name!r}; expected lowercase letters/digits/hyphens.")
+    return slug
+
+
+def _render_yaml_scalar(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    return json.dumps(str(value or ""), ensure_ascii=False)
+
+
+def save_skill_markdown(
+    target_dir: str,
+    slug: str,
+    description: str,
+    body: str,
+    metadata: Optional[Dict[str, Any]] = None,
+    *,
+    overwrite: bool = True,
+) -> Dict[str, Any]:
+    """Validate, atomically write `<target_dir>/<slug>/SKILL.md`, and parse-check it."""
+    clean_slug = validate_skill_slug(slug)
+    desc = re.sub(r"\s+", " ", str(description or "")).strip()[:_MAX_DESCRIPTION_LEN]
+    if not desc:
+        raise ValueError("Skill 'description' must be non-empty.")
+    clean_body = str(body or "").strip()
+    if not clean_body:
+        raise ValueError("Skill 'body' instructions must be non-empty.")
+
+    fm_lines = [
+        "---",
+        f"name: {clean_slug}",
+        f"description: {_render_yaml_scalar(desc)}",
+    ]
+    if isinstance(metadata, dict) and metadata:
+        fm_lines.append("metadata:")
+        oc = metadata.get("openclaw") if isinstance(metadata.get("openclaw"), dict) else metadata
+        fm_lines.append("  openclaw:")
+        for k, v in oc.items():
+            key_str = re.sub(r"[^a-zA-Z0-9_-]", "", str(k))
+            if not key_str:
+                continue
+            if isinstance(v, list):
+                fm_lines.append(f"    {key_str}: [{', '.join(_render_yaml_scalar(x) for x in v)}]")
+            elif isinstance(v, dict):
+                fm_lines.append(f"    {key_str}:")
+                for sk, sv in v.items():
+                    sk_clean = re.sub(r"[^a-zA-Z0-9_-]", "", str(sk))
+                    if sk_clean and isinstance(sv, list):
+                        fm_lines.append(f"      {sk_clean}: [{', '.join(_render_yaml_scalar(x) for x in sv)}]")
+                    elif sk_clean:
+                        fm_lines.append(f"      {sk_clean}: {_render_yaml_scalar(sv)}")
+            else:
+                fm_lines.append(f"    {key_str}: {_render_yaml_scalar(v)}")
+    fm_lines.append("---")
+    content = "\n".join(fm_lines) + "\n\n" + clean_body + "\n"
+    raw_bytes = content.encode("utf-8")
+    if len(raw_bytes) > _MAX_SKILL_BYTES:
+        raise ValueError(f"Skill exceeds max size ({_MAX_SKILL_BYTES} bytes).")
+    parse_frontmatter(content)
+
+    base = Path(target_dir).resolve()
+    skill_dir = (base / clean_slug).resolve()
+    if base not in skill_dir.parents:
+        raise ValueError("Skill path escapes skills directory.")
+    skill_path = skill_dir / "SKILL.md"
+    existed = skill_path.exists()
+    if existed and not overwrite:
+        raise FileExistsError(f"Skill '{clean_slug}' already exists.")
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    tmp_path = skill_dir / "SKILL.md.tmp"
+    tmp_path.write_text(content, encoding="utf-8", newline="\n")
+    os.replace(tmp_path, skill_path)
+    return {
+        "ok": True,
+        "slug": clean_slug,
+        "created": not existed,
+        "path": str(skill_path),
+        "bytes": len(raw_bytes),
+    }
+
+
+def delete_skill_dir(target_dir: str, slug: str) -> Dict[str, Any]:
+    """Delete a workspace skill folder confined strictly under `target_dir`."""
+    clean_slug = validate_skill_slug(slug)
+    base = Path(target_dir).resolve()
+    skill_dir = (base / clean_slug).resolve()
+    if base not in skill_dir.parents:
+        raise ValueError("Skill path escapes skills directory.")
+    if not skill_dir.is_dir():
+        return {"ok": False, "error": f"Workspace skill '{clean_slug}' not found."}
+    shutil.rmtree(skill_dir)
+    return {"ok": True, "deleted": clean_slug}

@@ -15,16 +15,17 @@ READ_ONLY = set("""get_screen_state read_screen_text list_open_windows list_dire
 get_system_status wait_seconds search_memory list_reminders research_brief web_search
 fetch_webpage browser_snapshot browser_get_text browser_wait browser_list_profiles discover_pc_agents
 inspect_user_intelligence list_projects_and_sessions vault_list_sites stop_voice_session
-get_multi_agent_status""".split())
+get_multi_agent_status get_agent_configuration search_workspace_rag""".split())
 # NOTE: get_clipboard is deliberately NOT read-only-exempt (see
 # needs_approval): a clipboard routinely holds copied passwords, OTPs and
 # tokens, so reading it needs the same approval as any other sensitive read.
 ROUTINE = set("""move_mouse scroll_screen focus_window control_volume media_control browser_scroll
-save_memory set_user_profile toggle_reminder update_reminder run_reminder record_recommendation_outcome""".split())
+save_memory set_user_profile toggle_reminder update_reminder run_reminder record_recommendation_outcome
+configure_agent_settings manage_persona_memory""".split())
 FULL_AUTO_ALLOWED = set("""browser_click browser_fill browser_press browser_tabs browser_switch_profile
 browser_close click_coordinates click_element click_screen_text drag_mouse type_text press_hotkey
 open_app call_pc_agent resume_project_session manage_goal correct_user_model set_clipboard
-run_multi_agent""".split())
+run_multi_agent manage_skills manage_mcp_plugins""".split())
 
 # Destructive actions: ALWAYS need explicit user approval at every level
 # except full_access (where the user explicitly chose no popups at all).
@@ -35,6 +36,8 @@ DESTRUCTIVE_TOOLS = frozenset({"delete_memory", "delete_reminder", "delete_cron_
 DESTRUCTIVE_SUBACTIONS = {
     "manage_goal": frozenset({"delete"}),
     "correct_user_model": frozenset({"delete"}),
+    "manage_skills": frozenset({"delete"}),
+    "manage_mcp_plugins": frozenset({"remove"}),
 }
 
 
@@ -104,6 +107,13 @@ def needs_approval(level, name, args):
     if name == "read_file" and is_sensitive_read_path((args or {}).get("path", "")):
         return True
     if name in READ_ONLY or (name == "browser_tabs" and args.get("action", "list") == "list"):
+        return False
+    _act = str((args or {}).get("action", "") or "").strip().lower()
+    if name == "manage_skills" and _act in ("list", "get", "refresh"):
+        return False
+    if name == "manage_mcp_plugins" and _act in ("list", "templates"):
+        return False
+    if name == "manage_persona_memory" and _act == "read":
         return False
     if level == "ask" or level not in VALID_LEVELS:
         return True

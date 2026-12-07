@@ -624,6 +624,14 @@ class RosePcBackend:
         # scheduler — the controller is built before it (above), so the
         # reference is attached here, not at construction.
         self.controller.cron_scheduler = self.cron_scheduler
+        self.controller.self_config_bridge = {
+            "get_config": self.get_self_config_snapshot,
+            "apply_settings": self.apply_self_config_updates,
+            "consolidator": self.consolidator,
+            "on_skills_changed": lambda: self._broadcast(
+                {"type": "skills_changed", "skills": self.intelligence.list_skills()}
+            ),
+        }
         self._wire_client()
         threading.Thread(
             target=lambda: self._sync_external_sessions_bg(),
@@ -752,6 +760,88 @@ class RosePcBackend:
             self._broadcast({"type": "telegram_status", "telegramStatus": self.telegram_bridge.status()})
         except Exception:
             pass
+
+    def get_self_config_snapshot(self) -> Dict[str, Any]:
+        """Return safe non-secret self-configuration overview for agent tools."""
+        self._refresh_env_settings()
+        env_ov = get_env_overrides()
+        skills_ov = self.intelligence.list_skills()
+        mcp_ov = self.mcp_manager.list_servers()
+        return {
+            "settings": public_settings(self.settings),
+            "availableVoices": list(AVAILABLE_VOICES),
+            "languageModes": list(LANGUAGE_MODES),
+            "discoveredModels": list(self.discovered_models),
+            "discoveredInceptionModels": list(self.discovered_inception_models),
+            "envPinnedFields": sorted(k for k in env_ov.keys() if k not in SECRET_FIELDS),
+            "skills": {
+                "stats": skills_ov.get("stats", {}),
+                "names": [s.get("name") for s in (skills_ov.get("skills") or [])],
+            },
+            "mcp": {
+                "totalTools": mcp_ov.get("totalTools", 0),
+                "servers": [
+                    {
+                        "id": s.get("id"),
+                        "name": s.get("name"),
+                        "status": s.get("status"),
+                        "toolCount": s.get("toolCount", 0),
+                    }
+                    for s in (mcp_ov.get("servers") or [])
+                ],
+                "templateIds": [t.get("id") for t in (mcp_ov.get("templates") or [])],
+            },
+        }
+
+    def apply_self_config_updates(self, updates: Dict[str, Any]) -> Dict[str, Any]:
+        """Validate and persist safe non-secret setting updates triggered by the agent."""
+        clean: Dict[str, Any] = dict(updates or {})
+        if "voice_name" in clean:
+            raw_v = str(clean["voice_name"] or "").strip()
+            matched_v = next((v for v in AVAILABLE_VOICES if v.lower() == raw_v.lower()), None)
+            if not matched_v:
+                return {"ok": False, "error": f"Unsupported voice '{raw_v}'. Available: {AVAILABLE_VOICES}"}
+            clean["voice_name"] = matched_v
+        if "language_mode" in clean:
+            raw_l = str(clean["language_mode"] or "").strip().lower()
+            if raw_l == "hinglish":
+                clean["language_mode"] = LANGUAGE_MODES[0]
+            else:
+                matched_l = next((m for m in LANGUAGE_MODES if m.lower() == raw_l), None)
+                if not matched_l:
+                    return {"ok": False, "error": f"Unsupported languageMode '{clean['language_mode']}'. Available: {LANGUAGE_MODES}"}
+                clean["language_mode"] = matched_l
+        if "session_reset_mode" in clean:
+            rm = str(clean["session_reset_mode"] or "").strip().lower()
+            if rm not in ("manual", "daily", "idle"):
+                return {"ok": False, "error": "sessionResetMode must be 'manual', 'daily', or 'idle'."}
+            clean["session_reset_mode"] = rm
+
+        merged = self.settings.to_dict()
+        merged.update(clean)
+        updated = PcSettings.from_dict(merged)
+        self.save_settings(updated)
+
+        env_ov = get_env_overrides()
+        env_pinned = [k for k in clean.keys() if k in env_ov]
+        live_reconnect = bool(
+            self.live_client.is_connected
+            and any(k in clean for k in ("voice_name", "model_id", "language_mode"))
+        )
+        note = ""
+        if env_pinned:
+            note = f"Fields {env_pinned} are currently overridden by .env / environment variables."
+        elif live_reconnect:
+            note = "Saved. Reconnect or start the next Live session for Gemini Live voice/model changes to apply."
+        return {
+            "ok": True,
+            "verified": True,
+            "updated": clean,
+            "envPinned": env_pinned,
+            "reconnectRequired": live_reconnect,
+            "note": note,
+            "appliedSettings": public_settings(self.settings),
+        }
 
     def get_provider_models_status(self, force: bool = False) -> Dict[str, Any]:
         self._refresh_env_settings()
@@ -3724,6 +3814,13 @@ def make_http_handler(backend: RosePcBackend):
                 snapshot = backend.consolidator.read_files()
                 backend._broadcast({"type": "memory_files_changed", "memoryFiles": snapshot})
                 self._send_json(200 if res.get("ok") else 400, {**res, "memoryFiles": snapshot})
+                return
+
+            if path == "/api/skills/refresh":
+                backend.intelligence.skills.refresh()
+                skills_data = backend.intelligence.list_skills()
+                backend._broadcast({"type": "skills_changed", "skills": skills_data})
+                self._send_json(200, skills_data)
                 return
 
             if path == "/api/macros/start":

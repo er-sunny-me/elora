@@ -14,6 +14,7 @@ LEGACY_ROSE_DIR = os.path.join(os.path.expanduser("~"), ".rose_pc")
 LEGACY_GEMA_DIR = os.path.join(os.path.expanduser("~"), ".gema_pc")
 
 SUBFOLDERS = [
+    "skills",
     "01_Config",
     os.path.join("02_Database", "Backups"),
     os.path.join("03_User_Intelligence", "Knowledge_Graph"),
@@ -163,6 +164,7 @@ def get_workspace_paths(root: Optional[str] = None) -> Dict[str, str]:
         "soul_path": os.path.join(base, "SOUL.md"),
         "identity_path": os.path.join(base, "IDENTITY.md"),
         "memory_md_path": os.path.join(base, "MEMORY.md"),
+        "skills_dir": os.path.join(base, "skills"),
         "config_dir": os.path.join(base, "01_Config"),
         "settings_path": os.path.join(base, "01_Config", "settings.json"),
         "db_dir": os.path.join(base, "02_Database"),
