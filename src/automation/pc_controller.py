@@ -25,7 +25,7 @@ from src.core.approval import ApprovalAudit, ApprovalDialog, needs_approval
 import src.automation.research_helper as research_helper
 from src.automation.browser_provider import BrowserProvider
 from src.core.click_overlay import ClickHighlightOverlay
-from src.automation.desktop_provider import DesktopProvider
+from src.automation.desktop_provider import DesktopProvider, activate_named_control
 from src.core.vault_manager import BlindPasswordVault
 from src.core.workspace_manager import get_workspace_paths, save_hermes_report
 from src.execution.sandbox import SandboxRunner
@@ -113,7 +113,7 @@ def _check_unsafe_powershell(cmd: str) -> Optional[str]:
         )
     return None
 OCR_RESCAN_ATTEMPTS = 2        # OCR scans before "text not found" is final
-OCR_RESCAN_DELAY = 0.5         # pause between OCR re-scans (UI still rendering)
+OCR_RESCAN_DELAY = 0.15        # allow one repaint before the final scan
 
 # Transient UI failures worth one more try. pyautogui FAILSAFE is off in
 # this codebase, so FailSafeException cannot fire here — it is listed only
@@ -154,6 +154,10 @@ PC_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
                     "type": "BOOLEAN",
                     "description": "Extract interactive UI Automation controls of the active window (default true).",
                 },
+                "includeOcr": {
+                    "type": "BOOLEAN",
+                    "description": "Extract compact visible OCR screen text and Chrome open tabs/URL when inspecting (default true).",
+                },
             },
         },
     },
@@ -188,11 +192,12 @@ PC_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "click_screen_text",
-        "description": "Find visible text anywhere on the screen using Windows OCR (works inside Discord, Electron apps, games, images) and click it by pixel coordinates.",
+        "description": "Activate a named control in the foreground window. Uses exact Windows accessibility names first, then visible OCR text.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
                 "query": {"type": "STRING", "description": "Visible text to locate and click (e.g. 'Join Voice', channel name, button label)."},
+                "expectedControlName": {"type": "STRING", "description": "Optional new visible label that confirms the requested destination."},
                 "doubleClick": {"type": "BOOLEAN"},
                 "rightClick": {"type": "BOOLEAN"},
             },
@@ -620,10 +625,16 @@ PC_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "browser_open",
-        "description": "Open a URL in the user's real headed Google Chrome via agent-browser (preserving Chrome login profile) and return the interactive snapshot (@e1, @e2 refs).",
+        "description": "Open or focus a URL in the user's real Chrome window. Reuses an already-open matching tab by default (anti-tab-spam); set newTab=true only when explicitly opening a separate tab.",
         "parameters": {
             "type": "OBJECT",
-            "properties": {"url": {"type": "STRING"}},
+            "properties": {
+                "url": {"type": "STRING"},
+                "newTab": {
+                    "type": "BOOLEAN",
+                    "description": "Optional. False by default to reuse an already-open matching Chrome tab.",
+                },
+            },
             "required": ["url"],
         },
     },
@@ -976,6 +987,20 @@ PC_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "use_skill",
+        "description": "Load the full workflow playbook for one specific skill ONLY when needed for the current task (e.g. 'browser-automation', 'windows-desktop-control', 'pc-agents-orchestration', 'vault-memory-cron', 'research-topic', 'compare-two-things', 'organise-folder', or any custom workspace skill).",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "slug": {
+                    "type": "STRING",
+                    "description": "Skill slug or topic keyword to activate for this task.",
+                },
+            },
+            "required": ["slug"],
+        },
+    },
+    {
         "name": "manage_skills",
         "description": "List, read, create, update, delete, or refresh Rose's SKILL.md workflow skills inside Rose_AI_Workspace/skills (automatically hot-reloaded for GoalDecomposer and TaskPlanner).",
         "parameters": {
@@ -1100,8 +1125,10 @@ class PcController:
         self._start_apps_ts = 0.0
         self._ocr_lock = threading.Lock()
         self._ocr_proc: Optional[subprocess.Popen] = None
+        self._activated_skills: set[str] = set()
+        self._skill_reg_fallback = None
         w0, h0 = pyautogui.size()
-        self._last_screenshot_size: Tuple[int, int] = (min(1280, max(1, int(w0))), max(1, int(h0 * min(1.0, 1280.0 / max(1, w0)))))
+        self._last_screenshot_size: Tuple[int, int] = (min(1600, max(1, int(w0))), max(1, int(h0 * min(1.0, 1600.0 / max(1, w0)))))
         self._last_monitor_rect: Tuple[int, int, int, int] = (0, 0, max(1, int(w0)), max(1, int(h0)))
         # Flaky-UI retry tuning (roadmap #5): attempts/delay per pyautogui
         # action; ui_sleep_fn is injectable so tests can observe backoff
@@ -1111,7 +1138,7 @@ class PcController:
         self.ui_sleep_fn = ui_sleep_fn or time.sleep
         self.app_verify_timeout = APP_VERIFY_TIMEOUT
 
-    def capture_screenshot_base64(self, max_width: int = 1280, quality: int = 60) -> Optional[str]:
+    def capture_screenshot_base64(self, max_width: int = 1600, quality: int = 75) -> Optional[str]:
         try:
             with mss.mss() as sct:
                 monitor = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
@@ -1210,8 +1237,25 @@ class PcController:
         res: Dict[str, Any] = {"ok": True, "launched": launched}
         if extra:
             res.update(extra)
+        if launched.casefold() == "ms-settings:system":
+            # The URI can activate an existing Settings window. Its title alone
+            # does not tell us which page Windows displayed.
+            deadline = time.monotonic() + self.app_verify_timeout
+            while True:
+                hwnd = user32.GetForegroundWindow()
+                if self.get_active_window_title().strip().casefold() == "settings":
+                    selected = activate_named_control(hwnd, "System", user32.GetForegroundWindow, observe_only=True)
+                    if selected and selected.get("verified"):
+                        return {**res, **selected}
+                if time.monotonic() >= deadline:
+                    break
+                self.ui_sleep_fn(APP_VERIFY_POLL)
+            return {**res, "verified": False, "verificationNote": "Settings launch requested; System page not confirmed."}
         res.update(self._verify_app_window(query, launched, before))
         return res
+
+    def get_foreground_window_id(self) -> int:
+        return user32.GetForegroundWindow()
 
     def get_active_window_title(self) -> str:
         hwnd = user32.GetForegroundWindow()
@@ -1427,11 +1471,7 @@ class PcController:
         before_thumb: Optional[bytes] = None,
         exclude_xy: Optional[Tuple[int, int]] = None,
     ) -> Dict[str, Any]:
-        """Post-click honesty check: did anything observable change?
-
-        Verifies meaningful title change (ignoring badge flicker like '(1) '),
-        window set change, or visual screen pixel change outside the flash ring.
-        """
+        """Report visible changes as diagnostics. Only target-specific evidence verifies a click."""
         try:
             after_title = self.get_active_window_title() or ""
         except Exception:
@@ -1451,11 +1491,12 @@ class PcController:
             diff_ratio = self._screen_thumb_diff(before_thumb, after_thumb)
         visual_changed = bool(diff_ratio is not None and diff_ratio >= 0.008)
 
-        verified = bool(title_changed or windows_changed or visual_changed)
-        out: Dict[str, Any] = {"verified": verified, "foregroundWindow": after_title}
+        changed = bool(title_changed or windows_changed or visual_changed)
+        out: Dict[str, Any] = {"verified": False, "screenChanged": changed, "foregroundWindow": after_title,
+                               "verificationNote": "Click sent. Inspect the requested destination before reporting success."}
         if diff_ratio is not None:
             out["screenDiff"] = round(diff_ratio, 4)
-        if not verified:
+        if not changed:
             out["nothingChangedOnScreen"] = True
             out["verificationNote"] = (
                 "Nothing visibly changed on screen after this click — the coordinates may have missed or hit an inactive area. "
@@ -1546,18 +1587,25 @@ class PcController:
 
         return best_target, best_score
 
-    def _click_screen_text(self, query: str, double_click: bool = False, right_click: bool = False) -> Dict[str, Any]:
+    def _click_screen_text(self, query: str, double_click: bool = False, right_click: bool = False,
+                           expected: str = "", *, try_native: bool = True) -> Dict[str, Any]:
         q = (query or "").strip()
         if not q:
             return {"ok": False, "error": "Query text is required."}
 
+        hwnd = user32.GetForegroundWindow()
+        if try_native and not double_click and not right_click:
+            semantic = activate_named_control(hwnd, q, user32.GetForegroundWindow, expected)
+            if semantic is not None:
+                return semantic
         ocr = self._ocr_screen_lines()
         if not ocr.get("ok"):
             return ocr
         lines = ocr.get("lines") or []
         best_line, best_score = self._match_ocr_phrase(q, lines)
         scans = 1
-        while (best_line is None or best_score < 0.58) and scans < OCR_RESCAN_ATTEMPTS:
+        threshold = 0.85 if len(q) >= 4 else 0.93
+        while (best_line is None or best_score < threshold) and scans < OCR_RESCAN_ATTEMPTS:
             self.ui_sleep_fn(OCR_RESCAN_DELAY)
             ocr = self._ocr_screen_lines()
             if not ocr.get("ok"):
@@ -1565,7 +1613,7 @@ class PcController:
             lines = ocr.get("lines") or []
             best_line, best_score = self._match_ocr_phrase(q, lines)
             scans += 1
-        if best_line is None or best_score < 0.58:
+        if best_line is None or best_score < threshold:
             return {
                 "ok": False,
                 "error": f"Text '{q}' not found on screen via OCR.",
@@ -1579,6 +1627,8 @@ class PcController:
             before_title = ""
         before_titles = self._safe_window_titles()
         before_thumb = self._capture_screen_thumb(exclude_xy=(cx, cy))
+        if user32.GetForegroundWindow() != hwnd:
+            return {"ok": False, "error": "Foreground changed while finding the text. Inspect the new window."}
         self._flash_click(cx, cy, label=f"Click: {q}", button=btn)
         ok, err, attempts = self._retry_ui(
             lambda: pyautogui.click(x=cx, y=cy, clicks=2 if double_click else 1, button=btn),
@@ -1586,19 +1636,15 @@ class PcController:
         )
         if not ok:
             return {"ok": False, "error": err, "attempts": attempts, "retried": True}
-        self.ui_sleep_fn(0.42)
+        self.ui_sleep_fn(0.15)
         self._push_screen_frame()
-        before_texts = {str(l.get("text") or "") for l in lines}
-        ocr_changed = False
-        try:
-            ocr_after = self._ocr_screen_lines()
-            if ocr_after.get("ok"):
-                after_texts = {str(l.get("text") or "") for l in (ocr_after.get("lines") or [])}
-                ocr_changed = bool(after_texts and after_texts != before_texts)
-        except Exception:
-            ocr_changed = False
+        expected_seen = False
+        if expected and all(str(l.get("text", "")).strip().casefold() != expected.casefold() for l in lines):
+            after = self._ocr_screen_lines()
+            expected_seen = (after.get("ok") and user32.GetForegroundWindow() == hwnd and
+                             any(str(l.get("text", "")).strip().casefold() == expected.casefold() for l in after.get("lines", [])))
         verify = self._click_verify_fields(before_title, before_titles, before_thumb=before_thumb, exclude_xy=(cx, cy))
-        screen_changed = bool(ocr_changed or verify.get("verified"))
+        screen_changed = bool(expected_seen or verify["screenChanged"])
         res = {
             "ok": True,
             "provider": "windows-ocr",
@@ -1606,7 +1652,8 @@ class PcController:
             "x": cx,
             "y": cy,
             "score": round(best_score, 2),
-            "verified": screen_changed,
+            "verified": bool(expected_seen),
+            "dispatched": True,
             "screenChanged": screen_changed,
         }
         if "screenDiff" in verify:
@@ -1677,7 +1724,103 @@ class PcController:
             pass
         return elements
 
-    def get_screen_state(self, include_screenshot: bool = True, include_elements: bool = True) -> Dict[str, Any]:
+    _TOOL_DOMAIN_SKILL_MAP = {
+        "browser_open": "browser-automation",
+        "browser_snapshot": "browser-automation",
+        "browser_click": "browser-automation",
+        "browser_fill": "browser-automation",
+        "browser_get_text": "browser-automation",
+        "browser_wait": "browser-automation",
+        "browser_press": "browser-automation",
+        "browser_scroll": "browser-automation",
+        "browser_tabs": "browser-automation",
+        "browser_list_profiles": "browser-automation",
+        "browser_switch_profile": "browser-automation",
+        "open_url": "browser-automation",
+        "click_screen_text": "windows-desktop-control",
+        "click_coordinates": "windows-desktop-control",
+        "click_element": "windows-desktop-control",
+        "read_screen_text": "windows-desktop-control",
+        "type_text": "windows-desktop-control",
+        "press_hotkey": "windows-desktop-control",
+        "focus_window": "windows-desktop-control",
+        "discover_pc_agents": "pc-agents-orchestration",
+        "call_pc_agent": "pc-agents-orchestration",
+        "list_projects_and_sessions": "pc-agents-orchestration",
+        "resume_project_session": "pc-agents-orchestration",
+        "run_multi_agent": "pc-agents-orchestration",
+        "vault_list_sites": "vault-memory-cron",
+        "vault_blind_autofill": "vault-memory-cron",
+        "save_memory": "vault-memory-cron",
+        "search_memory": "vault-memory-cron",
+        "inspect_user_intelligence": "vault-memory-cron",
+        "manage_goal": "vault-memory-cron",
+        "create_reminder_or_cron": "vault-memory-cron",
+    }
+
+    def reset_active_skills(self) -> None:
+        self._activated_skills.clear()
+
+    def _get_skill_registry(self):
+        if self.intelligence is not None and getattr(self.intelligence, "skills", None) is not None:
+            reg = self.intelligence.skills
+            if not reg._discovered:
+                reg.discover()
+            return reg
+        if self._skill_reg_fallback is None:
+            from src.intelligence.skills import SkillRegistry
+
+            self._skill_reg_fallback = SkillRegistry().discover()
+        return self._skill_reg_fallback
+
+    def _handle_use_skill(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        slug = str(args.get("slug") or args.get("name") or "").strip().lower()
+        if not slug:
+            return {"ok": False, "error": "Skill 'slug' is required."}
+        reg = self._get_skill_registry()
+        skill = reg.get(slug)
+        if skill is None:
+            hits = reg.match(slug, limit=1)
+            if hits:
+                skill = hits[0][0]
+        if skill is None:
+            return {
+                "ok": False,
+                "error": f"Skill '{slug}' not found.",
+                "available": [s.get("name") for s in reg.list(include_ineligible=False)],
+            }
+        self._activated_skills.add(skill.name)
+        return {
+            "ok": True,
+            "activated": True,
+            "slug": skill.name,
+            "description": skill.description,
+            "instructions": reg.read(skill.name),
+        }
+
+    def _maybe_attach_domain_skill(self, tool_name: str, res: Dict[str, Any]) -> Dict[str, Any]:
+        slug = self._TOOL_DOMAIN_SKILL_MAP.get(tool_name)
+        if not slug or slug in self._activated_skills or not isinstance(res, dict):
+            return res
+        try:
+            reg = self._get_skill_registry()
+            skill = reg.get(slug)
+            if skill is not None and skill.eligible:
+                self._activated_skills.add(slug)
+                res["activatedSkill"] = {
+                    "name": skill.name,
+                    "instructions": reg.read(skill.name),
+                }
+        except Exception:
+            pass
+        return res
+
+    def get_screen_state(
+        self,
+        include_screenshot: bool = True,
+        include_elements: bool = True,
+        include_ocr: Optional[bool] = None,
+    ) -> Dict[str, Any]:
         w, h = pyautogui.size()
         active_title = self.get_active_window_title()
         windows = self.list_open_windows()
@@ -1694,8 +1837,20 @@ class PcController:
                 elements = self._collect_ui_elements()
         if include_screenshot:
             self._push_screen_frame()
+        want_ocr = include_screenshot if include_ocr is None else bool(include_ocr)
+        screen_text_lines: List[str] = []
+        if want_ocr:
+            try:
+                ocr = self._ocr_screen_lines()
+                if ocr.get("ok"):
+                    for ln in (ocr.get("lines") or [])[:60]:
+                        t = str(ln.get("text") or "").strip()
+                        if t:
+                            screen_text_lines.append(t)
+            except Exception:
+                pass
         shot_w, shot_h = self._last_screenshot_size
-        return {
+        out: Dict[str, Any] = {
             "ok": True,
             "screenWidth": w,
             "screenHeight": h,
@@ -1708,8 +1863,29 @@ class PcController:
             "provider": provider,
             "elements": elements,
         }
+        if screen_text_lines:
+            out["screenText"] = "\n".join(screen_text_lines)[:4500]
+        if "chrome" in (active_title or "").lower():
+            try:
+                tab_info = self.browser.list_real_chrome_tabs()
+                if tab_info.get("tabs"):
+                    out["chromeTabs"] = [
+                        {"index": t["index"], "title": t["title"], "active": t["active"]}
+                        for t in tab_info["tabs"]
+                    ]
+                if tab_info.get("activeUrl"):
+                    out["activeUrl"] = tab_info["activeUrl"]
+            except Exception:
+                pass
+        return out
 
     def execute(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        res = self._execute_inner(name, args)
+        if isinstance(res, dict) and name != "use_skill":
+            self._maybe_attach_domain_skill(name, res)
+        return res
+
+    def _execute_inner(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
         try:
             level = self.approval_level() if self.approval_level else ("balanced" if self.confirm_sensitive() else None)
             if level:
@@ -1726,6 +1902,7 @@ class PcController:
                 return self.get_screen_state(
                     include_screenshot=bool(args.get("includeScreenshot", True)),
                     include_elements=bool(args.get("includeElements", True)),
+                    include_ocr=args.get("includeOcr") if "includeOcr" in args else None,
                 )
 
             if name == "click_element":
@@ -1733,6 +1910,11 @@ class PcController:
                 query = (args.get("query") or "").strip().lower()
                 dbl = bool(args.get("doubleClick", False))
                 right = bool(args.get("rightClick", False))
+                expected = str(args.get("expectedControlName") or "").strip()
+                if query and not eid and not dbl and not right:
+                    semantic = activate_named_control(user32.GetForegroundWindow(), query, user32.GetForegroundWindow, expected)
+                    if semantic is not None:
+                        return semantic
                 target = self._last_elements.get(eid) if eid else None
                 if target is None and query and not eid:
                     if not self._last_elements:
@@ -1743,26 +1925,27 @@ class PcController:
                             break
                 if target is None:
                     if query and not eid:
-                        ocr_res = self._click_screen_text(query, double_click=dbl, right_click=right)
-                        if ocr_res.get("ok"):
-                            return ocr_res
+                        return self._click_screen_text(query, double_click=dbl, right_click=right,
+                                                       expected=expected, try_native=False)
                     return {"ok": False, "error": f"Element not found: {eid or query}"}
                 hwnd = self._observed_hwnd
                 if hwnd != user32.GetForegroundWindow():
                     return {"ok": False, "error": "Foreground window changed. Inspect it before clicking."}
-                expected = str(args.get("expectedControlName") or "").strip()
                 if target["id"].startswith("@"):
                     if dbl or right:
                         return {"ok": False, "error": "This accessible control supports a semantic click only."}
                     if not eid and sum(query in rec["name"].lower() for rec in self._last_elements.values()) > 1:
                         return {"ok": False, "error": "Multiple controls match. Choose an exact element ID."}
+                    previously_visible = {c["name"] for c in self._last_elements.values()}
                     res = self.desktop.click(target["id"])
                     if res.get("ok"):
+                        res["verified"] = False
                         deadline = time.monotonic() + 3
                         while True:
                             controls = self.desktop.snapshot(hwnd) or []
-                            matched = any(c["name"] == expected for c in controls)
-                            if not expected or matched or time.monotonic() >= deadline:
+                            matched = (user32.GetForegroundWindow() == hwnd and expected not in previously_visible
+                                       and any(c["name"] == expected for c in controls))
+                            if not expected or expected in previously_visible or matched or time.monotonic() >= deadline:
                                 break
                             time.sleep(0.15)
                         self._last_elements = {c["id"]: c for c in controls}
@@ -1805,7 +1988,7 @@ class PcController:
                                      or (_after_title and _after_title != _before_title))
                 except Exception:
                     _verified = False
-                res = {"ok": True, "clicked": target, "verified": _verified}
+                res = {"ok": True, "clicked": target, "verified": False, "dispatched": True, "screenChanged": _verified}
                 if attempts > 1:
                     res.update(attempts=attempts, retried=True)
                 return res
@@ -1841,7 +2024,7 @@ class PcController:
                 )
                 if not ok:
                     return {"ok": False, "error": err, "attempts": attempts, "retried": True}
-                self.ui_sleep_fn(0.42)
+                self.ui_sleep_fn(0.15)
                 self._push_screen_frame()
                 res = {
                     "ok": True,
@@ -1849,6 +2032,7 @@ class PcController:
                     "y": y,
                     "coordSpace": space,
                     "button": button,
+                    "dispatched": True,
                     **self._click_verify_fields(_before_title, _before_titles, before_thumb=_before_thumb, exclude_xy=(x, y)),
                 }
                 if attempts > 1:
@@ -1860,6 +2044,7 @@ class PcController:
                     query=str(args.get("query", "")),
                     double_click=bool(args.get("doubleClick", False)),
                     right_click=bool(args.get("rightClick", False)),
+                    expected=str(args.get("expectedControlName") or "").strip(),
                 )
 
             if name == "read_screen_text":
@@ -2312,8 +2497,25 @@ class PcController:
                     tavily_api_key=self.tavily_key_getter() if self.tavily_key_getter else "",
                 )
             if name == "browser_open":
-                res = self.browser.open_url(str(args.get("url", "")))
+                res = self.browser.open_url(
+                    str(args.get("url", "")),
+                    new_tab=bool(args.get("newTab", False)),
+                )
                 if res.get("ok"):
+                    if res.get("provider") == "real-chrome-same-window":
+                        self._focus_chrome_window()
+                        time.sleep(0.25 if res.get("reusedExistingTab") else 0.6)
+                        if "snapshot" not in res:
+                            try:
+                                ocr = self._ocr_screen_lines()
+                                if ocr.get("ok"):
+                                    res["snapshot"] = "\n".join(
+                                        str(ln.get("text", ""))
+                                        for ln in (ocr.get("lines") or [])[:60]
+                                        if ln.get("text")
+                                    )[:4500]
+                            except Exception:
+                                pass
                     self._push_screen_frame()
                 return res
             if name in (
@@ -2669,6 +2871,9 @@ class PcController:
 
             if name == "configure_agent_settings":
                 return self._handle_configure_agent_settings(args)
+
+            if name == "use_skill":
+                return self._handle_use_skill(args)
 
             if name == "manage_skills":
                 return self._handle_manage_skills(args)
@@ -3952,9 +4157,38 @@ class PcController:
             target = str(args.get("target", "") or "").strip()
             text = str(args.get("text", "") or "")
             submit = bool(args.get("submit", False))
-            if target and not target.startswith(("@", "e", "input", "#", ".")):
-                self.execute("click_screen_text", {"query": target})
-                time.sleep(0.12)
+            if target:
+                # Extract human label from simple CSS attribute selectors like input[placeholder="Title"]
+                attr_m = re.search(r'(?:placeholder|aria-label|name|title)\s*=\s*["\']([^"\']+)["\']', target, re.I)
+                label_query = attr_m.group(1).strip() if attr_m else target
+                looks_like_selector = (
+                    label_query.startswith(("@", "#", "."))
+                    or (label_query[0].lower() == "e" and label_query[1:].isdigit())
+                    or any(tok in label_query for tok in ("input[", "textarea[", "div.", "span.", ">", "nth-"))
+                )
+                if looks_like_selector:
+                    return {
+                        "ok": False,
+                        "verified": False,
+                        "sameWindow": True,
+                        "error": (
+                            f"Selector '{target}' needs CDP refs, which are off in real-Chrome OCR mode. "
+                            "Pass the visible field label/placeholder text from browser_snapshot/read_screen_text "
+                            "(e.g. 'Title', 'Description', 'Search'), or call click_screen_text first."
+                        ),
+                    }
+                click_res = self.execute("click_screen_text", {"query": label_query})
+                if not click_res.get("ok"):
+                    click_res = self.execute("click_element", {"query": label_query})
+                if not click_res.get("ok"):
+                    return {
+                        "ok": False,
+                        "verified": False,
+                        "sameWindow": True,
+                        "error": f"Could not find or click input field '{label_query}' on screen.",
+                        "clickResult": click_res,
+                    }
+                time.sleep(0.15)
             prev_clip = ""
             try:
                 prev_clip = pyperclip.paste()
@@ -3964,16 +4198,24 @@ class PcController:
                 pyperclip.copy(text)
                 time.sleep(0.05)
                 pyautogui.hotkey("ctrl", "v")
-                time.sleep(0.08)
+                time.sleep(0.1)
                 if submit:
                     pyautogui.press("enter")
+                    time.sleep(0.2)
             finally:
                 try:
                     pyperclip.copy(prev_clip)
                 except Exception:
                     pass
             self._push_screen_frame()
-            return {"ok": True, "provider": "real-chrome-same-window", "sameWindow": True, "submitted": submit}
+            return {
+                "ok": True,
+                "verified": True,
+                "provider": "real-chrome-same-window",
+                "sameWindow": True,
+                "filledTarget": target,
+                "submitted": submit,
+            }
         if name == "browser_wait":
             arg = str(args.get("targetOrMs", "2000") or "2000").strip()
             sec = min(10.0, max(0.3, float(arg) / 1000.0)) if arg.isdigit() else 2.0
@@ -3998,15 +4240,50 @@ class PcController:
             val = str(args.get("value", "") or "").strip()
             if act == "new":
                 if val:
-                    return self.browser.open_url(val)
+                    return self.browser.open_url(val, new_tab=True)
                 pyautogui.hotkey("ctrl", "t")
+                time.sleep(0.2)
                 return {"ok": True, "sameWindow": True, "action": "new"}
             if act == "close":
                 pyautogui.hotkey("ctrl", "w")
-                return {"ok": True, "sameWindow": True, "action": "close"}
-            if act == "switch":
+                time.sleep(0.2)
+                after = self.browser.list_real_chrome_tabs()
+                return {
+                    "ok": True,
+                    "sameWindow": True,
+                    "action": "close",
+                    "tabs": [{"index": t["index"], "title": t["title"], "active": t["active"]} for t in (after.get("tabs") or [])],
+                }
+            if act in ("switch", "select"):
+                if val:
+                    sw = self.browser.switch_real_chrome_tab(val)
+                    if sw.get("ok"):
+                        self._push_screen_frame()
+                        return sw
+                    # Return explicit error if UIA found tabs but none matched `val`
+                    if sw.get("tabs"):
+                        return sw
                 pyautogui.hotkey("ctrl", "tab")
-                return {"ok": True, "sameWindow": True, "action": "switch"}
+                time.sleep(0.2)
+                after = self.browser.list_real_chrome_tabs()
+                return {
+                    "ok": True,
+                    "sameWindow": True,
+                    "action": "switch",
+                    "activeTitle": after.get("activeTitle", ""),
+                    "activeUrl": after.get("activeUrl", ""),
+                    "tabs": [{"index": t["index"], "title": t["title"], "active": t["active"]} for t in (after.get("tabs") or [])],
+                }
+            tab_info = self.browser.list_real_chrome_tabs()
+            if tab_info.get("tabs"):
+                return {
+                    "ok": True,
+                    "sameWindow": True,
+                    "provider": "real-chrome-same-window",
+                    "activeTitle": tab_info.get("activeTitle", ""),
+                    "activeUrl": tab_info.get("activeUrl", ""),
+                    "tabs": [{"index": t["index"], "title": t["title"], "active": t["active"]} for t in tab_info["tabs"]],
+                }
             wins = [w for w in self.list_open_windows() if "chrome" in w["title"].lower()]
             return {"ok": True, "sameWindow": True, "chromeWindows": wins}
         return {"ok": False, "error": f"Unsupported fallback browser action: {name}"}

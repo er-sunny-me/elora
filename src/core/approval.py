@@ -15,7 +15,7 @@ READ_ONLY = set("""get_screen_state read_screen_text list_open_windows list_dire
 get_system_status wait_seconds search_memory list_reminders research_brief web_search
 fetch_webpage browser_snapshot browser_get_text browser_wait browser_list_profiles discover_pc_agents
 inspect_user_intelligence list_projects_and_sessions vault_list_sites stop_voice_session
-get_multi_agent_status get_agent_configuration search_workspace_rag""".split())
+get_multi_agent_status get_agent_configuration search_workspace_rag use_skill""".split())
 # NOTE: get_clipboard is deliberately NOT read-only-exempt (see
 # needs_approval): a clipboard routinely holds copied passwords, OTPs and
 # tokens, so reading it needs the same approval as any other sensitive read.

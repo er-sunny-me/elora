@@ -6,7 +6,8 @@ import shutil
 import socket
 import subprocess
 import time
-from typing import Any, Callable, Dict, List, Optional
+import urllib.parse
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
 def find_agent_browser_exe() -> Optional[str]:
@@ -102,6 +103,69 @@ def _normalize_ref(target: str) -> str:
     return t
 
 
+_SITE_TITLE_HINTS = {
+    "studio.youtube.com": ("youtube studio", "channel dashboard", "channel content", "video details"),
+    "youtube.com": ("youtube",),
+    "github.com": ("github",),
+    "mail.google.com": ("gmail",),
+    "drive.google.com": ("google drive",),
+    "docs.google.com": ("google docs",),
+    "instagram.com": ("instagram",),
+    "discord.com": ("discord",),
+    "web.whatsapp.com": ("whatsapp",),
+    "chatgpt.com": ("chatgpt",),
+}
+
+
+def _parse_url_parts(url: str) -> Tuple[str, str, str]:
+    raw = (url or "").strip()
+    if not raw:
+        return "", "", ""
+    cand = raw if raw.startswith(("http://", "https://", "chrome://")) else f"https://{raw}"
+    try:
+        parsed = urllib.parse.urlparse(cand)
+        host = (parsed.netloc or "").lower().split(":")[0]
+        if host.startswith("www."):
+            host = host[4:]
+        path = (parsed.path or "").rstrip("/")
+        norm = f"{host}{path}"
+        if parsed.query:
+            norm += f"?{parsed.query}"
+        return norm, host, path
+    except Exception:
+        low = raw.lower().rstrip("/")
+        return low, low, ""
+
+
+def _tab_matches_target(target_url: str, tab_title: str = "", tab_url: str = "") -> bool:
+    """Return True when an open Chrome tab already serves `target_url`."""
+    t_norm, t_host, t_path = _parse_url_parts(target_url)
+    if not t_host:
+        return False
+    a_norm, a_host, _a_path = _parse_url_parts(tab_url)
+    if a_norm and t_norm:
+        if a_norm == t_norm:
+            return True
+        if a_host == t_host and not t_path:
+            return True
+        if t_path and a_norm.startswith(t_norm):
+            return True
+    low_title = (tab_title or "").lower()
+    if not low_title:
+        return False
+    for hint_host, hints in _SITE_TITLE_HINTS.items():
+        if t_host == hint_host or t_host.endswith("." + hint_host):
+            if any(h in low_title for h in hints):
+                return True
+    # Generic second-level domain match when navigating to a site root
+    if not t_path:
+        parts = [p for p in t_host.split(".") if p and p not in ("www", "app", "web", "m")]
+        main_tok = parts[-2] if len(parts) >= 2 else (parts[0] if parts else "")
+        if len(main_tok) >= 4 and main_tok in low_title:
+            return True
+    return False
+
+
 class BrowserProvider:
     DASHBOARD_URL = "http://127.0.0.1:4848"
 
@@ -120,6 +184,7 @@ class BrowserProvider:
         self._active_sessions: set[str] = set()
         self._last_session_name: Optional[str] = None
         self._cdp_profile: Optional[str] = None
+        self._recent_opened_urls: Dict[str, float] = {}
 
     def is_available(self) -> bool:
         if not self.executable:
@@ -378,27 +443,290 @@ class BrowserProvider:
             "profiles": profiles,
         }
 
-    def open_url(self, url: str) -> Dict[str, Any]:
+    def _find_real_chrome_hwnds(self) -> List[int]:
+        """Return visible top-level HWNDs belonging to the user's real Google Chrome."""
+        hwnds: List[int] = []
+        try:
+            import ctypes
+            import psutil
+
+            chrome_pids = set()
+            for p in psutil.process_iter(["pid", "name", "cmdline"]):
+                if (p.info.get("name") or "").lower() != "chrome.exe":
+                    continue
+                cmd = " ".join(p.info.get("cmdline") or [])
+                if "--type=" in cmd or "agent-browser-profile-" in cmd:
+                    continue
+                chrome_pids.add(int(p.info["pid"]))
+            if not chrome_pids:
+                return []
+
+            user32 = ctypes.windll.user32
+            fg = user32.GetForegroundWindow()
+            found: List[int] = []
+
+            @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+            def _enum_cb(hwnd, _lp):
+                if user32.IsWindowVisible(hwnd) and not user32.IsIconic(hwnd):
+                    pid = ctypes.c_uint()
+                    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                    if pid.value in chrome_pids:
+                        buf = ctypes.create_unicode_buffer(256)
+                        user32.GetWindowTextW(hwnd, buf, 256)
+                        if buf.value.strip():
+                            found.append(int(hwnd))
+                return True
+
+            user32.EnumWindows(_enum_cb, 0)
+            if fg in found:
+                found.remove(fg)
+                found.insert(0, fg)
+            hwnds = found
+        except Exception:
+            pass
+        return hwnds
+
+    def list_real_chrome_tabs(self) -> Dict[str, Any]:
+        """Inspect open Chrome tabs and active address-bar URL via Windows UI Automation."""
+        hwnds = self._find_real_chrome_hwnds()
+        if not hwnds:
+            return {"ok": False, "tabs": [], "activeUrl": "", "activeTitle": ""}
+        try:
+            import uiautomation as auto
+
+            tabs: List[Dict[str, Any]] = []
+            active_url = ""
+            active_title = ""
+            with auto.UIAutomationInitializerInThread():
+                for hwnd in hwnds[:2]:
+                    win = auto.ControlFromHandle(hwnd)
+                    if not win:
+                        continue
+                    if not active_title:
+                        active_title = (win.Name or "").strip()
+
+                    def _walk(ctrl, depth: int):
+                        nonlocal active_url
+                        if depth > 11 or len(tabs) >= 40:
+                            return
+                        try:
+                            ctype = ctrl.ControlTypeName
+                            if ctype == "TabItemControl":
+                                title = (ctrl.Name or "").strip()
+                                if title:
+                                    sel = False
+                                    try:
+                                        pat = ctrl.GetPattern(auto.PatternId.SelectionItemPattern)
+                                        sel = bool(pat and pat.IsSelected)
+                                    except Exception:
+                                        pass
+                                    rect = getattr(ctrl, "BoundingRectangle", None)
+                                    cx = (rect.left + rect.right) // 2 if rect and rect.width() > 0 else None
+                                    cy = (rect.top + rect.bottom) // 2 if rect and rect.height() > 0 else None
+                                    tabs.append(
+                                        {
+                                            "index": len(tabs) + 1,
+                                            "title": title,
+                                            "active": sel,
+                                            "hwnd": hwnd,
+                                            "center": [cx, cy] if cx is not None else None,
+                                        }
+                                    )
+                                return
+                            if not active_url and ctype == "EditControl":
+                                cname = (ctrl.Name or "").lower()
+                                if "address" in cname or "search bar" in cname or "omnibox" in cname:
+                                    try:
+                                        vpat = ctrl.GetPattern(auto.PatternId.ValuePattern)
+                                        if vpat and vpat.Value:
+                                            active_url = str(vpat.Value).strip()
+                                    except Exception:
+                                        pass
+                            for child in ctrl.GetChildren():
+                                _walk(child, depth + 1)
+                        except Exception:
+                            pass
+
+                    _walk(win, 0)
+            return {"ok": True, "tabs": tabs, "activeUrl": active_url, "activeTitle": active_title}
+        except Exception:
+            return {"ok": False, "tabs": [], "activeUrl": "", "activeTitle": ""}
+
+    def switch_real_chrome_tab(self, query: str) -> Dict[str, Any]:
+        """Switch to an existing real Chrome tab by index, title substring, or target URL."""
+        q = (query or "").strip()
+        if not q:
+            return {"ok": False, "error": "Tab title, URL, or index is required."}
+        info = self.list_real_chrome_tabs()
+        tabs = info.get("tabs") or []
+        if not tabs:
+            return {"ok": False, "error": "Could not inspect open Chrome tabs via UIA."}
+
+        match = None
+        if q.isdigit():
+            idx = int(q)
+            match = next((t for t in tabs if t["index"] == idx), None)
+        if match is None:
+            ql = q.lower()
+            match = next((t for t in tabs if ql in t["title"].lower()), None)
+        if match is None and ("." in q or "/" in q or q.startswith("http")):
+            match = next((t for t in tabs if _tab_matches_target(q, t["title"])), None)
+        if match is None:
+            return {"ok": False, "error": f"No open Chrome tab matches '{q}'.", "tabs": [{"index": t["index"], "title": t["title"], "active": t["active"]} for t in tabs]}
+
+        try:
+            import ctypes
+            import pyautogui
+            import uiautomation as auto
+
+            hwnd = int(match["hwnd"])
+            ctypes.windll.user32.ShowWindow(hwnd, 9)
+            ctypes.windll.user32.SetForegroundWindow(hwnd)
+            selected = False
+            with auto.UIAutomationInitializerInThread():
+                win = auto.ControlFromHandle(hwnd)
+                if win:
+                    def _find_and_select(ctrl, depth: int) -> bool:
+                        if depth > 11:
+                            return False
+                        try:
+                            if ctrl.ControlTypeName == "TabItemControl" and (ctrl.Name or "").strip() == match["title"]:
+                                pat = ctrl.GetPattern(auto.PatternId.SelectionItemPattern)
+                                if pat:
+                                    pat.Select(waitTime=0)
+                                    return True
+                                inv = ctrl.GetPattern(auto.PatternId.InvokePattern)
+                                if inv:
+                                    inv.Invoke(waitTime=0)
+                                    return True
+                            for ch in ctrl.GetChildren():
+                                if _find_and_select(ch, depth + 1):
+                                    return True
+                        except Exception:
+                            pass
+                        return False
+
+                    selected = _find_and_select(win, 0)
+            if not selected and match.get("center"):
+                pyautogui.click(match["center"][0], match["center"][1])
+                selected = True
+            time.sleep(0.25)
+            after = self.list_real_chrome_tabs()
+            return {
+                "ok": selected,
+                "switched": selected,
+                "provider": "real-chrome-same-window",
+                "sameWindow": True,
+                "title": match["title"],
+                "activeUrl": after.get("activeUrl", ""),
+                "tabs": [{"index": t["index"], "title": t["title"], "active": t["active"]} for t in (after.get("tabs") or [])],
+            }
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def open_url(self, url: str, new_tab: bool = False) -> Dict[str, Any]:
         target = (url or "").strip()
         if not target:
             return {"ok": False, "error": "URL is required."}
         if not target.startswith(("http://", "https://", "chrome://")):
             target = "https://" + target
         prof = self._effective_profile()
+        norm_key, host_key, path_key = _parse_url_parts(target)
         if self.should_use_same_chrome_direct(prof):
+            if not new_tab:
+                tab_info = self.list_real_chrome_tabs()
+                tabs = tab_info.get("tabs") or []
+                active_url = str(tab_info.get("activeUrl") or "")
+                active_tab = next((t for t in tabs if t.get("active")), None)
+                if _tab_matches_target(target, (active_tab or {}).get("title", tab_info.get("activeTitle", "")), active_url):
+                    return {
+                        "ok": True,
+                        "provider": "real-chrome-same-window",
+                        "sameWindow": True,
+                        "cdpAttached": False,
+                        "reusedExistingTab": True,
+                        "alreadyActive": True,
+                        "profile": prof,
+                        "url": active_url or target,
+                        "activeTitle": (active_tab or {}).get("title") or tab_info.get("activeTitle", ""),
+                        "tabs": [{"index": t["index"], "title": t["title"], "active": t["active"]} for t in tabs],
+                        "note": "Reused the already-active Chrome tab instead of opening a duplicate tab.",
+                    }
+                matched_tab = next((t for t in tabs if _tab_matches_target(target, t.get("title", ""))), None)
+                if matched_tab:
+                    sw = self.switch_real_chrome_tab(matched_tab["title"])
+                    if sw.get("ok"):
+                        return {
+                            "ok": True,
+                            "provider": "real-chrome-same-window",
+                            "sameWindow": True,
+                            "cdpAttached": False,
+                            "reusedExistingTab": True,
+                            "profile": prof,
+                            "url": sw.get("activeUrl") or target,
+                            "activeTitle": matched_tab["title"],
+                            "tabs": sw.get("tabs", []),
+                            "note": f"Switched to existing Chrome tab '{matched_tab['title']}' instead of opening a new tab.",
+                        }
+                # Anti-spam fallback when UIA couldn't inspect Chrome tabs: avoid re-opening the exact same URL/root host within 15s
+                dedup_key = host_key if (host_key and not path_key) else norm_key
+                now_ts = time.monotonic()
+                prev_ts = self._recent_opened_urls.get(dedup_key, 0.0)
+                if dedup_key and (now_ts - prev_ts) < 15.0:
+                    return {
+                        "ok": True,
+                        "provider": "real-chrome-same-window",
+                        "sameWindow": True,
+                        "cdpAttached": False,
+                        "reusedExistingTab": True,
+                        "antiSpamGuard": True,
+                        "profile": prof,
+                        "url": target,
+                        "note": "This site was just opened — reusing existing Chrome tab instead of spawning duplicate tabs.",
+                    }
             opened = self.open_in_real_chrome(profile=prof, url=target)
             if not opened.get("ok"):
                 return opened
+            dedup_key = host_key if (host_key and not path_key) else norm_key
+            if dedup_key:
+                self._recent_opened_urls[dedup_key] = time.monotonic()
             time.sleep(1.0)
-            return {
+            after_tabs = self.list_real_chrome_tabs()
+            out: Dict[str, Any] = {
                 "ok": True,
                 "provider": "real-chrome-same-window",
                 "sameWindow": True,
                 "cdpAttached": False,
                 "profile": prof,
-                "url": target,
+                "url": after_tabs.get("activeUrl") or target,
                 "note": "Opened directly inside your active signed-in Chrome window (no extra browser opened).",
             }
+            if after_tabs.get("tabs"):
+                out["tabs"] = [{"index": t["index"], "title": t["title"], "active": t["active"]} for t in after_tabs["tabs"]]
+            return out
+        # CDP / agent-browser mode: reuse existing tab when possible unless new_tab=True
+        if not new_tab:
+            try:
+                tab_res = self.tabs("list")
+                tab_data = tab_res.get("data") if isinstance(tab_res.get("data"), dict) else {}
+                cdp_tabs = tab_data.get("tabs") if isinstance(tab_data.get("tabs"), list) else []
+                for idx, item in enumerate(cdp_tabs):
+                    if isinstance(item, dict) and _tab_matches_target(target, str(item.get("title", "")), str(item.get("url", ""))):
+                        t_idx = item.get("index", idx)
+                        self._run(["tab", str(t_idx)], timeout=15)
+                        snap = self.snapshot(interactive=True, compact=True)
+                        return {
+                            "ok": True,
+                            "provider": "agent-browser",
+                            "reusedExistingTab": True,
+                            "profile": prof,
+                            "url": item.get("url", target),
+                            "title": item.get("title", ""),
+                            "snapshot": snap.get("snapshot", ""),
+                            "refs": snap.get("refs", {}),
+                        }
+            except Exception:
+                pass
         res = self._run(["open", target], timeout=40)
         if not res.get("ok"):
             return res

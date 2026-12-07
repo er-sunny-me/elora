@@ -315,8 +315,57 @@ def _looks_like_mutating_powershell(cmd: str) -> bool:
     return bool(_MUTATING_PS_RE.search(cmd or ""))
 
 
+_DESKTOP_CLICKS = {"click_element", "click_screen_text", "click_coordinates"}
+
+
+class ClickAttempts:
+    """A single user request may inspect and recover once from a missed desktop target."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.target = None
+        self.window = None
+        self.misses = 0
+        self.observed = False
+
+    def execute(self, controller, name, args):
+        if name not in _DESKTOP_CLICKS and name not in {"get_screen_state", "read_screen_text"}:
+            return controller.execute(name, args)
+        with self.lock:
+            if name not in _DESKTOP_CLICKS:
+                result = controller.execute(name, args)
+                if result.get("ok"):
+                    self.observed = True
+                return result
+            key = str(args.get("query") or args.get("elementId") or "").strip().casefold()
+            # An ID or coordinate fallback following a miss belongs to the unresolved target.
+            if not args.get("query") and self.target is not None:
+                key = self.target
+            window = controller.get_foreground_window_id()
+            if self.misses and self.target == key and self.window != window:
+                return {"ok": False, "blocked": True, "verified": False, "doNotClaimDone": True,
+                        "error": "The window containing the target lost focus.",
+                        "nextStep": "Restore the original window and inspect it before retrying."}
+            if self.target == key and self.misses and (not self.observed or self.misses >= 2):
+                stop = self.misses >= 2
+                return {"ok": False, "blocked": True, "verified": False, "doNotClaimDone": True,
+                        "error": "Target still unconfirmed." if stop else "Same click already attempted.",
+                        "nextStep": "Stop clicking and give one brief blocker." if stop else
+                                    "Inspect the current screen once. Retry only if the target is clearly located."}
+            result = controller.execute(name, args)
+            if result.get("verified") is True and result.get("ok"):
+                self.target, self.misses = None, 0
+            else:
+                self.misses = self.misses + 1 if self.target == key else 1
+                self.target = key
+                self.window = window
+                if self.misses >= 2:
+                    result["nextStep"] = "Stop clicking this target and give one brief blocker."
+            self.observed = False
+            return result
+
+
 _UNVERIFIED_UI_TOOLS = frozenset({
-    "type_text", "press_hotkey", "click_coordinates", "click_screen_text",
+    "type_text", "press_hotkey", *_DESKTOP_CLICKS,
     "browser_click", "browser_fill", "browser_press", "open_app", "open_url",
     "call_pc_agent", "vault_blind_autofill",
 })
@@ -326,6 +375,9 @@ def _annotate_tool_result(name: str, args: Optional[Dict[str, Any]], res: Dict[s
     """Attach explicit completion & verification signals so the LLM never hallucinates undone work."""
     if not isinstance(res, dict):
         return res
+    if name in _DESKTOP_CLICKS and res.get("verified") is not True:
+        res["verified"] = False
+        res["actionCompleted"] = False
     if not res.get("ok"):
         res.setdefault("actionCompleted", False)
         res["doNotClaimDone"] = True
@@ -461,8 +513,7 @@ class RosePcBackend:
         self._text_history: List[Dict[str, str]] = []
         self._pending_tasks = deque()
         self._task_cancel = None
-        self._voice_shell_failures = 0
-        self._voice_blocker = ""
+        self._new_voice_request()
         self._session_thread: Optional[threading.Thread] = None
         self._stop_after_turn = False
         self._stop_timer: Optional[threading.Timer] = None
@@ -474,7 +525,12 @@ class RosePcBackend:
         self._running = True
 
         self.live_client = GeminiLivePcClient(
-            tools_getter=lambda: self.controller.get_tool_declarations() if getattr(self, "controller", None) else None
+            tools_getter=lambda: self.controller.get_tool_declarations() if getattr(self, "controller", None) else None,
+            skills_catalog_getter=lambda: (
+                self.intelligence.list_skills().get("skills", [])
+                if getattr(self, "intelligence", None)
+                else []
+            ),
         )
         self.inception_client = InceptionPcClient()
         self.memory_store = MemoryVectorStore(
@@ -1322,10 +1378,13 @@ class RosePcBackend:
         self._set_state("acting", message)
 
     def _new_voice_request(self):
+        self._voice_click_attempts = ClickAttempts()
         self._voice_shell_failures = 0
         self._voice_blocker = ""
 
     def _wire_client(self) -> None:
+        receiving_input = False
+
         def on_setup():
             self._set_state("listening", "Listening...")
             self._append_log("System", f"Connected ({self.settings.model_id}).", kind="system")
@@ -1356,8 +1415,11 @@ class RosePcBackend:
             self._broadcast_bytes(pcm24k)
 
         def on_in_trans(text: str, finished: bool):
-            if text.strip():
+            nonlocal receiving_input
+            if text.strip() and not receiving_input:
                 self._new_voice_request()
+            if finished or text.strip():
+                receiving_input = not finished
             self._upsert_stream_log("You", text, "_active_in_log_id", finished, other_attr="_active_out_log_id")
             if finished and text.strip():
                 self.intelligence.observe(source="voice_user", content=text.strip())
@@ -1378,6 +1440,8 @@ class RosePcBackend:
                 self._set_state("listening", "Listening...")
 
         def on_turn_complete():
+            nonlocal receiving_input
+            receiving_input = False
             self._reset_stream_logs()
             if self._stop_after_turn:
                 self._stop_after_turn = False
@@ -1397,7 +1461,7 @@ class RosePcBackend:
             self._reset_stream_logs()
             self._set_state("acting", f"Executing {name}...")
             res, cmd_preview, duration_ms, stdout, stderr, exit_code = self._run_tracked_tool("Voice", name, args)
-            status = "⏳" if res.get("runningInBackground") else ("✓" if res.get("ok") else "✗")
+            status = "⏳" if res.get("runningInBackground") else ("?" if res.get("ok") and res.get("doNotClaimDone") else "✓" if res.get("ok") else "✗")
             reason = ""
             cur_level = getattr(getattr(self, "settings", None), "approval_level", "balanced")
             if res.get("declined") and res.get("approval") == "declined":
@@ -1788,11 +1852,11 @@ class RosePcBackend:
         while self._running:
             try:
                 if self.live_client.is_connected and self.settings.send_screenshots and self.state not in ("idle", "error"):
-                    b64 = self.controller.capture_screenshot_base64(max_width=1024, quality=55)
+                    b64 = self.controller.capture_screenshot_base64(max_width=1600, quality=75)
                     if b64:
                         digest = hashlib.sha1(b64.encode("ascii")).hexdigest()
                         now = time.monotonic()
-                        if digest != last_hash or (now - last_sent_ts) >= 10.0:
+                        if digest != last_hash or (now - last_sent_ts) >= 8.0:
                             self._emit_vision_frame(b64)
                             last_hash = digest
                             last_sent_ts = now
@@ -1801,7 +1865,7 @@ class RosePcBackend:
                     last_sent_ts = 0.0
             except Exception:
                 pass
-            time.sleep(2.5)
+            time.sleep(1.5)
 
     def _start_browser_dashboard_bg(self) -> None:
         if not self.browser_provider.is_available():
@@ -2172,6 +2236,8 @@ class RosePcBackend:
             summary = f"Running in terminal '{res.get('session') or 'default'}' ({res.get('jobId') or 'bg'})..."
         elif isinstance(res, dict) and (res.get("declined") or res.get("blocked")):
             status = "blocked"
+        elif isinstance(res, dict) and res.get("ok") and res.get("doNotClaimDone"):
+            status = "unverified"
         elif isinstance(res, dict) and res.get("ok"):
             status = "ok"
         else:
@@ -2198,6 +2264,7 @@ class RosePcBackend:
         source: str,
         name: str,
         args: Optional[Dict[str, Any]],
+        click_attempts: Optional[ClickAttempts] = None,
     ) -> Tuple[Dict[str, Any], str, int, str, str, Optional[int]]:
         cmd_preview = _format_command_preview(name, args)
         short_preview = (cmd_preview[:140] + "...") if len(cmd_preview) > 140 else cmd_preview
@@ -2210,7 +2277,10 @@ class RosePcBackend:
         self._stream_tls.cmd_id = cmd_entry["id"]
         started = time.monotonic()
         try:
-            res = self.controller.execute(name, args or {})
+            if source == "Voice":
+                click_attempts = getattr(self, "_voice_click_attempts", None)
+            res = (click_attempts.execute(self.controller, name, args or {}) if click_attempts else
+                   self.controller.execute(name, args or {}))
         finally:
             self._stream_tls.cmd_id = None
         res = _annotate_tool_result(name, args, res)
@@ -2772,6 +2842,7 @@ class RosePcBackend:
 
         self._audio_owner = owner
         self._new_voice_request()
+        self.controller.reset_active_skills()
         self._local_speaker_failed = False
         self._set_state("connecting", "Connecting to Gemini Live...")
         audio_mode = self._start_audio_engine()
@@ -2997,16 +3068,28 @@ class RosePcBackend:
             self._set_state("acting", "Mercury task in progress")
 
         def run_one(run_id, text):
+            click_attempts = ClickAttempts()
             try:
                 self.memory_store.update_task(run_id, "running")
                 self._publish_tasks()
+                self.controller.reset_active_skills()
                 mem_ctx = self._build_agent_context(text, include_rag=True)
+                try:
+                    matched_skills = self.intelligence.skills.match(text, limit=2)
+                    if matched_skills:
+                        parts = []
+                        for sk, _score in matched_skills:
+                            parts.append(f"### Active Skill: {sk.name}\n{sk.read_body()}")
+                            self.controller._activated_skills.add(sk.name)
+                        mem_ctx = (mem_ctx + "\n\nMatched On-Demand Skills:\n" + "\n\n".join(parts)).strip()
+                except Exception:
+                    pass
 
                 def on_tool(name: str, args: dict):
                     if cancel.is_set():
                         raise InterruptedError("Task stopped")
                     self._set_state("acting", f"Running {name}")
-                    res, cmd_preview, duration_ms, stdout, stderr, exit_code = self._run_tracked_tool("Mercury", name, args)
+                    res, cmd_preview, duration_ms, stdout, stderr, exit_code = self._run_tracked_tool("Mercury", name, args, click_attempts)
                     outcome = "failed" if not res.get("ok") else ("verified" if res.get("verified") else "returned")
                     step_output = (stdout or stderr or res.get("failureReason") or res.get("error") or "").strip()
                     self.memory_store.add_task_step(

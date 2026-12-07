@@ -259,7 +259,18 @@ class TestDiscovery(unittest.TestCase):
         reg = SkillRegistry()
         reg.discover()
         names = sorted(reg.skills)
-        self.assertEqual(names, ["compare-two-things", "organise-folder", "research-topic"])
+        self.assertEqual(
+            names,
+            [
+                "browser-automation",
+                "compare-two-things",
+                "organise-folder",
+                "pc-agents-orchestration",
+                "research-topic",
+                "vault-memory-cron",
+                "windows-desktop-control",
+            ],
+        )
         for skill in reg.skills.values():
             self.assertEqual(skill.source, "bundled")
             self.assertTrue(skill.eligible)
@@ -655,9 +666,20 @@ class TestEngineWiring(unittest.TestCase):
                 catalog = eng.list_skills()
                 self.assertTrue(catalog["ok"])
                 names = [s["name"] for s in catalog["skills"]]
-                self.assertEqual(names, ["compare-two-things", "organise-folder", "research-topic"])
+                self.assertEqual(
+                    names,
+                    [
+                        "browser-automation",
+                        "compare-two-things",
+                        "organise-folder",
+                        "pc-agents-orchestration",
+                        "research-topic",
+                        "vault-memory-cron",
+                        "windows-desktop-control",
+                    ],
+                )
                 self.assertEqual(catalog["errors"], {})
-                self.assertEqual(catalog["stats"]["skills"], 3)
+                self.assertEqual(catalog["stats"]["skills"], 7)
 
                 from tests.test_step_handlers import _canned_search, _CANNED_QC
 
