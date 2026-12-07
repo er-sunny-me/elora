@@ -6,19 +6,21 @@ Elora is a local-first AI agent that lives on your Windows PC. You talk to it na
 
 ```mermaid
 flowchart LR
-    U["You (Voice / Wake Word / Web UI)"] --> S["Top Supervisor (Gemini Live / Chat)"]
-    S -->|"Enhances prompt & plans"| M["Multi-Agent DAG & Tools"]
-    M -->|"Checks safety & FREE_ONLY rules"| G["Approval & Policy Gate"]
-    G -->|"Runs visibly on PC"| P["Windows Apps, Chrome, PowerShell, Files"]
-    P -->|"Streams live output + verifies"| V["Testing / Judge Verification"]
-    V -->|"Shows in Web UI & speaks back"| U
+    U["You (Voice / Wake Word / Chat)"] --> R["Rose AI (Auto-Mirrors Your Language)"]
+    R -->|"Simple 1-step request"| F["Fast Path: Chrome, App, Click, File"]
+    R -->|"Complex multi-step task"| H["Heavy Path: Parallel Multi-Agent Team"]
+    F --> G["Safety Gate + Visible PC Action"]
+    H --> G
+    G --> V["Verify Screen Diff / Test Output"]
+    V -->|"Honest verified reply only"| U
 ```
 
-1. **You speak or type** a goal in plain English, Hindi, or Hinglish.
-2. **Gemini Live (Top Supervisor)** watches your live screen/context, tells you what is happening, and **enhances rough requests into clear structured prompts**.
-3. **Smart Router & Multi-Agent DAG** decides whether a single fast step is enough (`single`) or launches specialized parallel agents (`research`, `coding`, `testing`, `review`, `judge`) in `auto`, `multi_agent`, `multi_task`, or `multi_model` mode.
-4. **Policy & Approval Gate** enforces `FREE_ONLY` limits, least-privilege tool rules, and asks for your approval before destructive actions.
-5. **Real Execution + Live Visibility** opens a visible PowerShell/CMD window on your PC screen, streams live stdout/stderr and command summaries to the Web Dashboard, and runs tests/checks before claiming success.
+1. **You speak or type** in your own language — Rose defaults to **`Auto (Match User)`**, so English gets clean English, Hindi gets Hindi, and Hinglish gets Hinglish.
+2. **Smart Fast-vs-Heavy Routing** picks the quickest safe route (`src/intelligence/multi_agent.py`):
+   - **Fast Path** handles chat, status checks, opening apps/URLs, clicks, and single browser chains directly in one turn.
+   - **Heavy Path** enhances rough requests into a structured plan and runs specialized **Research, Coding, Testing, Review, and Judge** agents in parallel.
+3. **Safety Gate & Visible Execution** checks permissions, runs actions inside a **visible PowerShell window** or your **real Chrome**, and streams live output to the Web UI.
+4. **Honest Verification** checks exit codes, unit tests, and visual screen changes before Rose ever claims `"done"`.
 
 ---
 
@@ -26,7 +28,7 @@ flowchart LR
 
 - **Top-Level Voice Supervisor & Prompt Enhancer** — Gemini Live sees your screen, explains what is happening, enhances voice requests, and delegates complex tasks to parallel agents.
 - **Hands-Free Wake Word** — on-device ONNX `Hey Rose` and `Hey Jarvis` models with dual-alignment scoring and spike guard (zero cloud wake audio).
-- **Parallel Multi-Agent & Multi-Task Engine** — runs independent tasks concurrently via dependency-aware DAGs (`intelligence/multi_agent.py`) plus an optional strict sandboxed LangGraph runner ([execution/](EXECUTION.md)).
+- **Parallel Multi-Agent & Multi-Task Engine** — runs independent tasks concurrently via dependency-aware DAGs (`src/intelligence/multi_agent.py`) plus an optional strict sandboxed LangGraph runner ([src/execution/](docs/EXECUTION.md)).
 - **Strict `FREE_ONLY` & Error Resilience** — free/local models only by default, circuit breakers, classified jittered retries, bounded self-repair loops, atomic file locks, and SQLite checkpoints.
 - **Visible CMD + Live Web Command Stream** — PowerShell commands appear in a live Windows console window AND stream real-time `stdout`/`stderr`, exit codes, durations, and human-readable `"what happened"` summaries into the Web UI.
 - **Desktop & Real-Chrome Browser Control** — `agent-desktop`, Windows UI Automation, WinRT OCR, PyAutoGUI retry+verify, and Chrome DevTools / `agent-browser` inside your existing Chrome profile.
@@ -62,150 +64,123 @@ A configured key is the explicit opt-in, so the Judge may use these providers ev
 
 ## System Architecture
 
-### 1. Complete Architecture Map
+### 1. Clean 4-Layer Architecture Map
 
 ```mermaid
 flowchart TB
-    User["User (Mic / Speakers / Browser Dashboard)"]
-
-    subgraph WebUI["Web Dashboard (web/src — React + Vite on :8765 HTTP / :8766 WS)"]
-        SimpleUI["Simple Mode (Chat Thread + Inline Command Cards)"]
-        JarvisUI["JARVIS HUD (Orb + Telemetry + Vision + Live Commands)"]
-        TasksUI["Tasks Tab (Voice Multi-Agent DAG + LangGraph Runner + Mercury Queue)"]
-        DataUI["Memory, Cron, Intelligence, Vault & Settings Tabs"]
+    subgraph L1["1. You & Live Interfaces"]
+        direction LR
+        UI_Mic["Mic & Speakers — Hey Rose / Hey Jarvis"]
+        UI_Web["Web Dashboard — Simple Chat, JARVIS HUD, Tasks, Vault"]
+        UI_Tray["Windows System Tray & Mini HUD — Silent Background App"]
     end
 
-    subgraph Core["Backend Server (app.py — RosePcBackend)"]
-        HTTP["RoseHttpHandler (/api/*)"]
-        WS["WebSocket Hub (JSON events + 16k/24k PCM audio)"]
-        Tracker["Tracked Tool Runner (_run_tracked_tool + _annotate_tool_result)"]
-        Cron["PcCronScheduler (cron_scheduler.py)"]
+    subgraph L2["2. Brain, Routing & Language Mirror (src/app.py)"]
+        direction LR
+        Br_Live["Gemini Live Voice — Realtime Screen & Audio"]
+        Br_Text["Mercury Text Agent — Non-Voice Tasks"]
+        Br_DAG["Multi-Agent DAG — Research, Code, Test, Judge"]
+        Br_Cfg["Self-Configuration — Settings, Skills, MCP, Persona"]
     end
 
-    subgraph Voice["Top Supervisor & Audio Pipeline"]
-        Audio["PcAudioEngine (sounddevice + echo guard)"]
-        Wake["WakeWordDetector (ONNX: Hey Rose / Hey Jarvis)"]
-        Live["GeminiLivePcClient (gemini_live.py — Voice Supervisor)"]
+    subgraph L3["3. Safety Gate & Real PC Control"]
+        direction LR
+        Ct_Gate["Approval Gate & JSONL Audit — Safe Permissions"]
+        Ct_Shell["Visible PowerShell — Live Stream & Tree Kill"]
+        Ct_UI["Desktop OCR & Chrome — Word WinRT OCR + Real Chrome"]
+        Ct_Tools["External Agents & DPAPI Vault — Blind Autofill"]
     end
 
-    subgraph Agents["Multi-Agent & LLM Orchestration"]
-        Mercury["InceptionPcClient (Mercury Non-Voice Tasks)"]
-        MA["MultiAgentCoordinator (intelligence/multi_agent.py)"]
-        Orch["IntelligenceModelOrchestrator (Circuit Breaker + Retries)"]
-        Exec["Sandboxed LangGraph Engine (execution/)"]
+    subgraph L4["4. Local Persistence (Rose_AI_Workspace)"]
+        direction LR
+        St_Mem["SQLite Vector Memory — Memories & Checkpoints"]
+        St_Intel["User Intelligence — Knowledge Graph & Goals"]
+        St_Cron["Cron Scheduler & Workspace — Reminders & Logs"]
     end
 
-    subgraph Control["PC Control, Safety & Integrations (pc_controller.py)"]
-        Gate["Approval Gate & JSONL Audit (approval.py)"]
-        Shell["Visible PowerShell Runner (Live Stream + Tree Kill + PATH Refresh)"]
-        Desktop["Desktop UIA / OCR / PyAutoGUI / agent-desktop"]
-        Browser["BrowserProvider (agent-browser / Chrome CDP)"]
-        ExtAgents["AgentCaller (Hermes, Claude, OpenCode, Antigravity)"]
-        Research["ResearchHelper (Tavily / Gemini Grounding / DuckDuckGo)"]
-        Vault["BlindPasswordVault (Windows DPAPI)"]
-    end
-
-    subgraph Storage["Persistence & Intelligence (Rose_AI_Workspace)"]
-        MemDB["MemoryVectorStore (SQLite + Checkpoints + Tasks)"]
-        Intel["UserIntelligenceEngine (KG, User Model, Temporal, Goals)"]
-        GoalPlan["GoalDecomposer → TaskPlanner → StepHandlers"]
-    end
-
-    User <-->|"Voice / Hotkey"| Audio
-    User <-->|"Dashboard UI"| WebUI
-    WebUI <-->|"REST + WebSocket"| Core
-
-    Audio -->|"16k PCM when idle"| Wake
-    Wake -->|"Wake trigger"| Core
-    Audio <-->|"16k/24k PCM"| Live
-    WS <-->|"Browser mic/speaker + live UI events"| Core
-
-    Core --> Live
-    Core --> Mercury
-    Cron --> Core
-
-    Live -->|"Tool calls + run_multi_agent"| Tracker
-    Mercury -->|"Tool calls"| Tracker
-    MA --> Orch
-    MA --> Tracker
-    HTTP --> Exec
-
-    Tracker --> Gate
-    Gate --> Shell
-    Gate --> Desktop
-    Gate --> Browser
-    Gate --> ExtAgents
-    Gate --> Research
-    Gate --> Vault
-
-    Core --> MemDB
-    MemDB --> Intel
-    HTTP --> GoalPlan
-    GoalPlan --> Orch
+    L1 -->|"Speech, Text & Screen Frames"| L2
+    L2 -->|"Policy-Checked Tool Calls"| L3
+    L3 -->|"Verified Outputs & Live Logs"| L1
+    L2 <-->|"Recall, Checkpoints & Config"| L4
+    L3 -->|"Audit & Scheduled Jobs"| L4
 ```
 
-### 2. Voice Supervisor & Parallel Multi-Agent Flow
+### 2. How Fast vs Heavy Tasks Are Routed
+
+```mermaid
+flowchart LR
+    Req["Your Request"] --> Check{"Quick 1-Step or Multi-Step?"}
+    Check -->|"Quick chat, click, browser chain, app open"| Fast["Fast Path (1 Turn)"]
+    Check -->|"Coding, bug-fix, research report, multi-file build"| Heavy["Heavy Path (Multi-Agent DAG)"]
+
+    Fast --> Tool["Direct Tool Call (Browser, OCR, App, Volume)"]
+    Heavy --> Plan["Research + Coding Agents (Run in Parallel)"]
+    Plan --> Test["Testing Agent (Runs Real Checks)"]
+    Test -->|"Failed"| Fix["Auto-Repair Loop (Back to Coding Agent)"]
+    Fix --> Test
+    Test -->|"Passed"| Judge["Review & Judge Verdict"]
+    Tool --> Out["Verified Reply in Your Language"]
+    Judge --> Out
+```
+
+### 3. Click Accuracy, Visual Verification & Honest Reporting
+
+```mermaid
+flowchart TD
+    Call["AI Wants to Act (Click, Type, Open, Run Command)"] --> Safe{"Approval & Safety Check"}
+    Safe -->|"Blocked or Declined"| HonestFail["Returns ok: false + doNotClaimDone: true"]
+    Safe -->|"Allowed"| Exec["Execute on Real Desktop / Chrome / PowerShell"]
+
+    Exec -->|"Click or Browser Action"| Diff["Re-Inspect Screen (Word OCR, Screenshot Diff, Title)"]
+    Exec -->|"PowerShell Command"| Stream["Stream Live Output to Web UI (Exit Code + Tree Kill)"]
+
+    Diff --> CheckOK{"Actually Changed on Screen?"}
+    Stream --> CheckOK
+
+    CheckOK -->|"Yes (verified: true)"| Success["Report Verified Success"]
+    CheckOK -->|"No (nothingChangedOnScreen / failed)"| Retry["Retry with Fresh OCR/Snapshot or Report Blocker"]
+    HonestFail --> NeverFake["Never Fake 'Done'"]
+    Retry --> NeverFake
+```
+
+### 4. Voice Supervisor & Parallel Team Timeline
 
 ```mermaid
 sequenceDiagram
-    participant U as User
-    participant G as Gemini Live (Top Voice Supervisor)
-    participant B as RosePcBackend (app.py)
-    participant MA as MultiAgentCoordinator (DAG Engine)
-    participant W as Parallel Workers (Research / Coding / Testing / Judge)
-    participant UI as Web Dashboard
+    participant U as You
+    participant R as Rose (Voice Supervisor)
+    participant Team as Multi-Agent DAG
+    participant PC as PC, Tests & Web UI
 
-    U->>G: Speaks rough request (e.g. "Fix bug and run tests")
-    G->>B: Inspects screen/agents first (discover_pc_agents / get_screen_state)
-    G-->>U: Explains aloud what it sees and what plan it is running
-    G->>B: Calls run_multi_agent(rawRequest, enhancedPrompt, workingDir, criteria)
-    B->>MA: DecisionEngine selects mode + PolicyEngine checks FREE_ONLY & tool rules
-    par Independent DAG Stages
-        MA->>W: Research Agent (Hermes / web_search)
-        MA->>W: Coding Agent (inspects repo / edits safely)
+    U->>R: "Fix this bug and run the tests"
+    R->>PC: Inspects live screen & project state
+    R-->>U: Briefly explains what she sees and the plan
+    R->>Team: Sends enhanced prompt + acceptance criteria
+    par Parallel Stage
+        Team->>PC: Research Agent gathers context
+        Team->>PC: Coding Agent edits files atomically
     end
-    W-->>MA: Stage 1 results saved to SQLite checkpoint
-    MA->>W: Testing Agent runs verification / unit tests
+    Team->>PC: Testing Agent runs real tests
     alt Tests fail (bounded self-repair)
-        W-->>MA: Failure traceback
-        MA->>W: Re-queues Coding Agent with exact error feedback
-        MA->>W: Re-runs Testing Agent
+        PC-->>Team: Returns exact error traceback
+        Team->>PC: Coding Agent fixes -> re-runs tests
     end
-    MA->>W: Review & Judge Agents verify acceptance criteria
-    MA-->>B: Broadcasts multi_agent_update + final voiceSummary
-    B-->>UI: Updates Tasks DAG cards + Live Commands stream
-    B-->>G: Returns verified result (or notifies if background=true)
-    G-->>U: Speaks only verified results honestly
+    Team->>Team: Judge Agent verifies all acceptance criteria
+    Team-->>R: Sends verified summary
+    R-->>U: Speaks verified answer in your exact language
 ```
 
-**Agent Roles & Modes at a Glance:**
+**Agent Roles at a Glance:**
 
 | Agent Role | Responsibility |
 |---|---|
-| **Gemini Live (Top Supervisor)** | Sees screen context, talks with you, enhances your prompt, dispatches work, and reports verified completion. |
+| **Gemini Live (Top Supervisor)** | Sees screen context, talks in your language, enhances prompts, dispatches work, and reports verified completion. |
 | **Research Agent** | Gathers codebase, PC agent, or web context before edits start (never guesses paths or package names). |
 | **Coding Agent** | Inspects files and applies atomic edits (`_get_file_write_lock`) or fixes issues found during testing. |
 | **Testing Agent** | Runs real checks/tests and catches tracebacks; triggers bounded self-repair back to Coding Agent on failure. |
 | **Review & Judge Agents** | Reviews changes for regressions and verifies acceptance criteria before marking the run done. |
 
-Execution modes supported in `intelligence/multi_agent.py`: `auto` (smart routing), `single` (fast direct step), `multi_agent` (specialist team), `multi_task` (parallel DAG branches), and `multi_model` (parallel cross-model routing under `FREE_ONLY` rules).
-
-### 3. Command Execution, Visible CMD & Anti-Hallucination Guardrails
-
-```mermaid
-flowchart TD
-    Call["AI Calls a Tool (e.g. run_powershell, open_app, browser_open)"] --> Guard{"Unsafe Shell or Approval Check"}
-    Guard -->|"Blocked (unbounded -Recurse / guessed @hermes/cli / declined)"| FailNote["Returns ok: false + doNotClaimDone: true"]
-    Guard -->|"Allowed"| Run["Execute Tool"]
-    Run -->|"run_powershell"| Console["Opens Visible PowerShell Window + Refreshes Registry PATH"]
-    Console -->|"Streams every 250ms"| WebCard["Web UI Live Commands Card (RUNNING → EXIT code + stdout)"]
-    Console -->|"On timeout"| Kill["taskkill /F /T kills full child process tree"]
-    Run -->|"UI / Browser / File Tool"| Summary["_extract_command_output builds clear 'what happened' summary"]
-    Summary --> Annotate{"Verified?"}
-    FailNote --> WebCard
-    Annotate -->|"verified: false or failed"| Warn["Attaches doNotClaimDone / verificationHint to LLM"]
-    Annotate -->|"verified: true"| Done["Reports confirmed result to AI + Web UI"]
-```
+Execution modes supported in `src/intelligence/multi_agent.py`: `auto` (smart routing), `single` (fast direct step), `multi_agent` (specialist team), `multi_task` (parallel DAG branches), and `multi_model` (parallel cross-model routing under `FREE_ONLY` rules).
 
 ---
 
@@ -213,16 +188,16 @@ flowchart TD
 
 | Area | Key Files | How It Works |
 |---|---|---|
-| **Backend Server & API** | [app.py](app.py) | Runs HTTP server (`:8765`) + WebSocket hub (`:8766`), routes UI/API requests, tracks live commands, broadcasts audio/vision/telemetry/DAG events, and prevents double audio across tabs. |
-| **Top Voice Supervisor** | [gemini_live.py](gemini_live.py), [audio_engine.py](audio_engine.py), [wake_word.py](wake_word.py) | Connects to Gemini Live bidirectional WebSocket, streams 16 kHz mic & 24 kHz speaker audio with half-duplex echo guard, detects `Hey Rose`/`Hey Jarvis` offline via ONNX, and enhances voice prompts before delegating to agents. |
-| **Non-Voice Brain** | [inception_client.py](inception_client.py) | Executes text/background tasks via Mercury LLM with tool calling, cancellation support, and jittered retry backoff for transient HTTP errors. |
-| **Voice Multi-Agent DAG** | [intelligence/multi_agent.py](intelligence/multi_agent.py) | Implements 5 execution modes (`auto`, `single`, `multi_agent`, `multi_task`, `multi_model`), `DecisionEngine`, `PolicyEngine` (`FREE_ONLY` default + role tool permissions), `ModelManager`, parallel `ThreadPoolExecutor` DAG, SQLite checkpoints, and testing→coding self-repair. |
-| **Sandboxed LangGraph Runner** | [execution/](execution/), [EXECUTION.md](EXECUTION.md) | Optional strict LangGraph + asyncio DAG runner with session tokens (`X-Execution-Session`), RPM/TPM quota tracking, `free_until` checks, `check_python` syntax repair, and explicit UI write approval. |
-| **PC Control & Visible Shell** | [pc_controller.py](pc_controller.py), [desktop_provider.py](desktop_provider.py), [browser_provider.py](browser_provider.py) | Exposes 49+ tools (UI Automation, WinRT OCR, PyAutoGUI with retries, visible PowerShell with live streaming & tree-kill, atomic per-file write locks, real Chrome / `agent-browser` control). |
-| **External Agents & Research** | [agent_caller.py](agent_caller.py), [research_helper.py](research_helper.py) | Discovers and runs local agents (`Hermes`, `Claude Code`, `OpenCode`, `Antigravity IDE`, `Cursor`, `VS Code`) and falls back through Tavily → Gemini Grounding → DuckDuckGo + Wikipedia. |
-| **Safety, Audit & Vault** | [approval.py](approval.py), [vault_manager.py](vault_manager.py) | Enforces `ask` / `balanced` / `full_auto` / `full_access` levels, pops Win32 approval dialogs for risky actions, writes daily JSONL audit logs, and stores logins encrypted with Windows DPAPI (Zero-Eyes autofill). |
-| **Memory & Intelligence** | [memory_store.py](memory_store.py), [intelligence/](intelligence/), [workspace_manager.py](workspace_manager.py), [cron_scheduler.py](cron_scheduler.py) | Stores vector memories with decay & deduplication in `Rose_AI_Workspace/02_Database/rose_memory.db`, builds a knowledge graph + user model + goal plans, and triggers scheduled cron jobs. |
-| **Web Dashboard** | [web/src/](web/src/) | Built with React + TypeScript + Vite (`web/dist` prebuilt). Defaults to **Simple** chat-first layout with inline command output cards, plus toggleable **JARVIS HUD**, **Tasks**, **Memory & Cron**, **Intelligence**, **Pass Vault**, and **Settings**. |
+| **Backend Server & API** | [src/app.py](src/app.py) | Runs HTTP server (`:8765`) + WebSocket hub (`:8766`), routes UI/API requests, tracks live commands, broadcasts audio/vision/telemetry/DAG events, and prevents double audio across tabs. |
+| **Top Voice Supervisor** | [src/voice/gemini_live.py](src/voice/gemini_live.py), [src/voice/audio_engine.py](src/voice/audio_engine.py), [src/voice/wake_word.py](src/voice/wake_word.py) | Connects to Gemini Live bidirectional WebSocket, streams 16 kHz mic & 24 kHz speaker audio with echo guard, detects `Hey Rose`/`Hey Jarvis` offline via ONNX, mirrors user language automatically, and enhances prompts before delegating. |
+| **Non-Voice Brain** | [src/voice/inception_client.py](src/voice/inception_client.py) | Executes text/background tasks via Mercury LLM with tool calling, dynamic user-language mirroring, cancellation support, and jittered retry backoff. |
+| **Voice Multi-Agent DAG** | [src/intelligence/multi_agent.py](src/intelligence/multi_agent.py) | Implements 5 execution modes (`auto`, `single`, `multi_agent`, `multi_task`, `multi_model`), `DecisionEngine`, `PolicyEngine`, `ModelManager`, parallel DAG execution, SQLite checkpoints, and testing→coding self-repair. |
+| **Sandboxed LangGraph Runner** | [src/execution/](src/execution/), [docs/EXECUTION.md](docs/EXECUTION.md) | Optional strict LangGraph + asyncio DAG runner with session tokens (`X-Execution-Session`), RPM/TPM quota tracking, `free_until` checks, `check_python` syntax repair, and explicit UI write approval. |
+| **PC Control, OCR & Visible Shell** | [src/automation/pc_controller.py](src/automation/pc_controller.py), [src/automation/desktop_provider.py](src/automation/desktop_provider.py), [src/automation/browser_provider.py](src/automation/browser_provider.py) | Exposes 50+ tools including word-level WinRT OCR targeting, screenshot-space coordinate scaling, visual screen-diff click verification, visible PowerShell with live streaming & tree-kill, real Chrome control, and guarded self-configuration. |
+| **External Agents & Integrations** | [src/automation/agent_caller.py](src/automation/agent_caller.py), [src/automation/research_helper.py](src/automation/research_helper.py), [src/automation/mcp_client.py](src/automation/mcp_client.py) | Discovers local agents (`Hermes`, `Claude Code`, `OpenCode`, `Antigravity IDE`, `Cursor`, `VS Code`), searches web/research sources, and connects MCP plugins/skills dynamically. |
+| **Safety, Audit & Vault** | [src/core/approval.py](src/core/approval.py), [src/core/vault_manager.py](src/core/vault_manager.py) | Enforces `ask` / `balanced` / `full_auto` / `full_access` levels, pops Win32 approval dialogs for risky actions, writes daily JSONL audit logs, and stores logins encrypted with Windows DPAPI (Zero-Eyes autofill). |
+| **Memory & Intelligence** | [src/memory/memory_store.py](src/memory/memory_store.py), [src/intelligence/](src/intelligence/), [src/core/workspace_manager.py](src/core/workspace_manager.py), [src/memory/cron_scheduler.py](src/memory/cron_scheduler.py) | Stores vector memories in `Rose_AI_Workspace/02_Database/rose_memory.db`, builds a knowledge graph + user model + goal plans, manages skills & persona files, and triggers scheduled cron jobs. |
+| **Web Dashboard & Tray** | [web/src/](web/src/), [src/integrations/tray_icon.py](src/integrations/tray_icon.py) | Built with React + TypeScript + Vite (`web/dist` prebuilt) with **Simple** chat-first layout, toggleable **JARVIS HUD**, **Tasks**, **Memory & Cron**, **Intelligence**, **Pass Vault**, **Settings**, and silent Windows System Tray mode. |
 
 ---
 
@@ -303,7 +278,7 @@ python app.py [--port 8765] [--ws-port 8766] [--no-browser]
 | `GET /api/commands` / `DELETE /api/commands` | Inspect or clear live command history |
 | `GET /api/multi-agent` / `POST /api/multi-agent/run` | Inspect or launch Voice-Linked Multi-Agent DAG runs |
 | `POST /api/multi-agent/cancel` / `resume` / `config` | Cancel, resume from SQLite checkpoint, or configure `FREE_ONLY`/mode |
-| `GET/POST /api/execution*` | Sandboxed LangGraph execution API (see [EXECUTION.md](EXECUTION.md)) |
+| `GET/POST /api/execution*` | Sandboxed LangGraph execution API (see [docs/EXECUTION.md](docs/EXECUTION.md)) |
 | `GET/POST /api/intelligence/*` | Overview, Goal Plans (`plan_goal`), user model, rollback, calibration |
 | `GET/POST/DELETE /api/memories`, `/api/cron`, `/api/vault`, `/api/settings` | Manage memories, cron jobs, DPAPI vault, and live settings |
 
@@ -350,4 +325,4 @@ On startup, Elora creates `Rose_AI_Workspace` on your Windows Desktop:
 
 - Elora runs **locally on your Windows PC** — `.env` keys, DPAPI vault credentials, and SQLite memory stay on your machine.
 - If `app.py` says Elora is already running, it opens your existing dashboard instead of starting a duplicate instance.
-- See [upgrade.md](upgrade.md) for the historical development log and [EXECUTION.md](EXECUTION.md) for detailed LangGraph execution configuration.
+- See [docs/upgrade.md](docs/upgrade.md) for the historical development log and [docs/EXECUTION.md](docs/EXECUTION.md) for detailed LangGraph execution configuration.
