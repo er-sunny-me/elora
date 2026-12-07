@@ -251,14 +251,15 @@ class PcCronScheduler:
         # run budget is spent. An old store double without the method
         # simply keeps the previous behaviour (the next poll's
         # defensive retire still catches it); a store error is logged
-        # and the retry's success stands — a failed retire must never
-        # turn a successful trigger into a failed run.
+        # and the outcome stands — a failed retire must never turn a
+        # settled run into a different one. Called at both settle
+        # points of a spent job's final occurrence: a successful retry
+        # (Run 107) and a final failure (Run 108, limitation (85)).
         try:
             retire = getattr(self.store, "retire_cron_job_if_exhausted", None)
             if retire is not None and retire(job_id):
                 logger.info(
-                    "cron job retired: run budget spent on final retry "
-                    "success (job id=%s)",
+                    "cron job retired: run budget spent (job id=%s)",
                     job_id,
                 )
         except Exception:
@@ -1454,7 +1455,11 @@ class PcCronScheduler:
         retry with exponential backoff and records
         ``failed_retry_scheduled``; anything else is final: record
         ``failed``, disable a one-shot job (it has no next occurrence),
-        and alert the owner via ``on_permanent_failure``.
+        retire a spent budgeted job at once (Run 108 — the failure
+        settle point, mirroring Run 107's success settle point; a job
+        whose final retry failed must not sit enabled until the next
+        poll, and the retire is conditional so a job with budget left
+        is untouched), and alert the owner via ``on_permanent_failure``.
 
         Returns the classifier hint (``{"retryable", "category"}``) so
         a caller that reports the run — a manual run's result dict
@@ -1539,6 +1544,16 @@ class PcCronScheduler:
         if str(job.get("schedule_type")) == "once":
             self._disable_job(job["id"])
         self._clear_retry(job["id"])
+        # Run 108 — retire a spent job the moment its final attempt
+        # fails (Run 105 limitation (85)): the failure settle point,
+        # mirroring the success settle point in _fire_job (Run 107).
+        # OpenClaw retires in the launch transaction itself, so a
+        # failed final attempt never leaves the job enabled there
+        # either; Elora retires here, at the earliest moment the
+        # outcome is known. The retire is conditional — a job with
+        # budget left, or an unlimited job, stays enabled for its
+        # next occurrence, as it should.
+        self._retire_if_exhausted(job["id"])
         self._alert_permanent_failure(job, hint["category"], attempts)
         return hint
 

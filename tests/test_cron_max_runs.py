@@ -20,6 +20,7 @@ import threading
 import time
 import unittest
 from datetime import datetime
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -733,6 +734,195 @@ class TestSpentJobNeverFiresAgain(unittest.TestCase):
             )
             self.assertEqual(_row(store, unlimited["id"])["enabled"], 1)
             self.assertFalse(store.retire_cron_job_if_exhausted(99999))
+
+
+class TestFinalFailureRetiresSpentJob(unittest.TestCase):
+    """Run 108 — a spent job retires the moment its final attempt fails.
+
+    OpenClaw's contract (local clone ``~/workspace/agent-refs/openclaw``,
+    MIT-licensed, ``src/cron/store/run-queue.worker.ts:494-517``): the
+    launch transaction charges the budget AND retires the job in the
+    same step, so a failed final attempt never leaves the job enabled.
+    Elora retires at the settle point instead: Run 107 did it for a
+    successful final retry; this run does it for a final failure (Run
+    105 limitation (85)) — the job no longer sits enabled on its card
+    until the next poll retires it. The retire is conditional: a job
+    with budget left stays enabled for its next occurrence.
+    """
+
+    def setUp(self):
+        self._schedulers = []
+
+    def tearDown(self):
+        for sched in self._schedulers:
+            try:
+                sched.stop(timeout=2.0)
+            except Exception:
+                pass
+
+    def _sched(self, store, on_trigger):
+        sched = PcCronScheduler(
+            store,
+            on_trigger,
+            poll_interval_sec=60.0,
+            now_fn=lambda: datetime.now(),
+        )
+        self._schedulers.append(sched)
+        return sched
+
+    def _first_failure(self, store, sched, max_runs, on_trigger):
+        """Budgeted job whose first run failed transiently: its retry
+        is pending, the run is spent, and the job is re-enabled for
+        the retry."""
+        res = store.create_cron_job(
+            "Ping", "ping", "interval", "1m", max_runs=max_runs
+        )
+        jid, nxt = res["id"], res["nextRunAt"]
+        sched.on_trigger = on_trigger
+        due = store.poll_due_jobs(now_ms=nxt + 1000)
+        self.assertEqual(len(due), 1)
+        first = sched._fire_job(due[0])
+        self.assertTrue(first["ran"])
+        self.assertFalse(first["ok"])
+        job = _row(store, jid)
+        self.assertEqual(job["enabled"], 1)
+        self.assertEqual(job["run_count"], 1)
+        self.assertIsNotNone(job["retry_at"])
+        return jid
+
+    def test_final_retry_failure_retires_spent_job_at_once(self):
+        # The (85) window's failure half: the retry re-enabled a spent
+        # job, and its last retry failed for good. Without this run
+        # the job sat enabled until the next poll's defensive retire —
+        # and the card said "enabled" for a job that could never fire
+        # again. Now it retires at the failure itself.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            attempts = []
+
+            def always_fails(job):
+                attempts.append(job["id"])
+                raise TimeoutError("connection timed out")
+
+            sched = self._sched(store, always_fails)
+            with mock.patch("src.memory.cron_scheduler.MAX_RETRIES", 1):
+                jid = self._first_failure(
+                    store, sched, max_runs=1, on_trigger=always_fails
+                )
+                job = _row(store, jid)
+                due = store.poll_due_jobs(now_ms=job["retry_at"] + 1)
+                self.assertEqual(len(due), 1)
+                self.assertTrue(due[0]["is_retry"])
+                second = sched._fire_job(due[0])
+                self.assertTrue(second["ran"])
+                self.assertFalse(second["ok"])
+                self.assertEqual(len(attempts), 2)
+                # Retired AT ONCE — no window left for the next poll
+                # to be the thing that disables it.
+                job = _row(store, jid)
+                self.assertEqual(job["enabled"], 0)
+                self.assertIsNone(job["retry_at"])
+                self.assertEqual(job["retry_count"], 0)
+                self.assertEqual(job["run_count"], 1)
+                refused = sched.run_job_now(jid)
+                self.assertFalse(refused["ran"])
+                self.assertEqual(refused["reason"], "disabled")
+                self.assertEqual(len(attempts), 2)
+                due = store.poll_due_jobs(now_ms=job["next_run_at"] + 1000)
+                self.assertEqual(due, [])
+
+    def test_final_retry_failure_with_budget_left_does_not_retire(self):
+        # The retire is conditional, not blind: the same final
+        # failure on a job with runs left leaves it enabled for its
+        # next occurrence.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            attempts = []
+
+            def fails_twice(job):
+                attempts.append(job["id"])
+                if len(attempts) <= 2:
+                    raise TimeoutError("connection timed out")
+
+            sched = self._sched(store, fails_twice)
+            with mock.patch("src.memory.cron_scheduler.MAX_RETRIES", 1):
+                jid = self._first_failure(
+                    store, sched, max_runs=5, on_trigger=fails_twice
+                )
+                job = _row(store, jid)
+                due = store.poll_due_jobs(now_ms=job["retry_at"] + 1)
+                self.assertEqual(len(due), 1)
+                self.assertTrue(due[0]["is_retry"])
+                second = sched._fire_job(due[0])
+                self.assertTrue(second["ran"])
+                self.assertFalse(second["ok"])
+                self.assertEqual(len(attempts), 2)
+                job = _row(store, jid)
+                self.assertEqual(job["enabled"], 1)
+                self.assertIsNone(job["retry_at"])
+                self.assertEqual(job["retry_count"], 0)
+                self.assertEqual(job["run_count"], 1)
+            # And the job still fires its next occurrence.
+            job = _row(store, jid)
+            due = store.poll_due_jobs(now_ms=job["next_run_at"] + 1000)
+            self.assertEqual(len(due), 1)
+            third = sched._fire_job(due[0])
+            self.assertTrue(third["ran"])
+            self.assertTrue(third["ok"])
+            self.assertEqual(len(attempts), 3)
+            self.assertEqual(_row(store, jid)["run_count"], 2)
+            self.assertEqual(_row(store, jid)["enabled"], 1)
+
+    def test_permanent_failure_of_spent_job_retires_at_once(self):
+        # A fresh occurrence that fails permanently (no retry at all)
+        # retires a spent job just the same — the settle point is the
+        # failure, not the retry.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            res = store.create_cron_job(
+                "Ping", "ping", "interval", "1m", max_runs=1
+            )
+            jid = res["id"]
+            with store._connect() as conn:
+                conn.execute(
+                    "UPDATE cron_jobs SET run_count = 1 WHERE id = ?",
+                    (jid,),
+                )
+            sched = self._sched(store, lambda j: None)
+            sched._handle_trigger_failure(
+                {
+                    "id": jid,
+                    "title": "Ping",
+                    "schedule_type": "interval",
+                    "retry_count": 0,
+                },
+                ValueError("invalid input: bad schedule"),
+            )
+            job = _row(store, jid)
+            self.assertEqual(job["enabled"], 0)
+            self.assertIsNone(job["retry_at"])
+            self.assertEqual(job["retry_count"], 0)
+
+    def test_permanent_failure_with_budget_left_does_not_retire(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            res = store.create_cron_job(
+                "Ping", "ping", "interval", "1m", max_runs=5
+            )
+            jid = res["id"]
+            sched = self._sched(store, lambda j: None)
+            sched._handle_trigger_failure(
+                {
+                    "id": jid,
+                    "title": "Ping",
+                    "schedule_type": "interval",
+                    "retry_count": 0,
+                },
+                ValueError("invalid input: bad schedule"),
+            )
+            job = _row(store, jid)
+            self.assertEqual(job["enabled"], 1)
+            self.assertEqual(job["run_count"], 0)
 
 
 class _StoreWithoutSpend:

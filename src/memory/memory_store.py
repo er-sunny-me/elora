@@ -1423,13 +1423,16 @@ class MemoryVectorStore:
         The same shape as the poll's defensive retire in
         :meth:`poll_due_jobs` — disabled, retry state cleared, last run
         stamped — but callable on demand instead of waiting for the
-        next poll. The scheduler calls it the moment a retry succeeds:
+        next poll. The scheduler calls it the moment a retry settles:
         a retry spends nothing (it is the same occurrence's re-attempt),
         so a job whose final occurrence failed transiently and then
         succeeded on retry would otherwise sit enabled with
         ``run_count == max_runs`` until the next poll retired it — and
         in that window a manual run could spend a (max+1)-th run (Run
-        105 limitation (83)). OpenClaw never has that state: its
+        105 limitation (83)). Run 108 applies the same settle-point
+        retire to a final failure (limitation (85)): a job whose final
+        retry failed must not sit enabled until the next poll either.
+        OpenClaw never has that state: its
         ``retirePluginCommandJob`` runs in the same transaction as the
         launch charge, so a spent job is retired before any later fire
         can see it enabled. Returns True when a row was retired;
