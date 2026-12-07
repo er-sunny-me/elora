@@ -1482,6 +1482,61 @@ class MemoryVectorStore:
             )
             return True
 
+    def defer_cron_job(self, job_id: int, next_run_at_ms: int) -> bool:
+        """Move a claimed one-shot to a later run time and re-enable it
+        (Run 110).
+
+        OpenClaw defers a one-shot ("at") job whose run is rejected
+        outside its active hours instead of dropping it
+        (``src/cron/service/timer-execution.ts`` — a rejected "at"
+        run returns ``admissionDeferred: true`` with reason
+        ``"active-hours"``, and ``src/cron/service/jobs-scheduling.
+        ts`` ``earlierUserWindowRetry`` wakes the timer at the first
+        active minute, ``firstCronActiveTimeInRange``). Elora's
+        one-shot used to be consumed by the poll claim itself
+        (disabled in ``poll_due_jobs``), so an active-hours skip
+        recorded the loss and the job never fired (Run 80
+        limitation (81)). This is the store half of the fix: the
+        scheduler computes the next window opening and this method
+        puts the job there — enabled again, with its budget untouched
+        (a skip never spends a run, Run 106), so the next poll
+        re-claims it at the deferred time and fires it.
+
+        Only one-shot jobs defer (recurring jobs already wait for
+        their next occurrence), and the move is forward-only: a row
+        whose stored ``next_run_at`` is already at or past the
+        passed time — a hand-edit, or a second deferral — is never
+        pulled back to an earlier time (the Run 109 limitation (86)
+        discipline, applied to this new write too). Returns True
+        when a row was actually moved; False when the job is
+        missing, not a one-shot, or already at/past the target
+        time. ``last_run_at`` is left as the claim stamped it — it
+        is only a stamp, the job has not run.
+        """
+        if not isinstance(next_run_at_ms, int):
+            return False
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT schedule_type, next_run_at "
+                "FROM cron_jobs WHERE id = ?",
+                (int(job_id),),
+            ).fetchone()
+            if row is None:
+                return False
+            if row["schedule_type"] != "once":
+                return False
+            if (
+                row["next_run_at"] is not None
+                and row["next_run_at"] >= next_run_at_ms
+            ):
+                return False
+            conn.execute(
+                "UPDATE cron_jobs SET next_run_at = ?, enabled = 1 "
+                "WHERE id = ?",
+                (int(next_run_at_ms), int(job_id)),
+            )
+            return True
+
     def retire_cron_job_if_exhausted(self, job_id: int,
                                      now_ms: Optional[int] = None) -> bool:
         """Retire a job whose run budget is spent, right now (Run 107).

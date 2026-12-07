@@ -14,9 +14,11 @@ from src.memory.active_hours import (  # noqa: E402
     format_active_hours,
     is_minute_in_window,
     is_within_active_hours,
+    next_window_open,
     parse_active_hours,
 )
 from src.memory.cron_scheduler import (  # noqa: E402
+    CRON_JOB_SKIPPED,
     SKIPPED_OUTSIDE_ACTIVE_HOURS,
     PcCronScheduler,
 )
@@ -404,6 +406,348 @@ class TestSchedulerActiveHours(unittest.TestCase):
         ]
         fired, _ = self._run(jobs, _dt(10, 0))
         self.assertEqual([j["id"] for j in fired], [7])
+
+
+# --- Run 110: next window opening + one-shot deferral -----------------
+
+
+def _fdt(hour, minute=0):
+    """Fake clock for the deferral tests: 2027-06-01, so the deferred
+    time (that morning) is always in the real future and the loop can
+    never re-claim it mid-test."""
+    return datetime(2027, 6, 1, hour, minute, 0)
+
+
+class TestNextWindowOpen(unittest.TestCase):
+    def test_before_start_opens_today(self):
+        self.assertEqual(
+            next_window_open(480, _dt(3, 0)), datetime(2026, 12, 7, 8, 0)
+        )
+
+    def test_after_end_opens_tomorrow(self):
+        self.assertEqual(
+            next_window_open(480, _dt(23, 0)), datetime(2026, 12, 8, 8, 0)
+        )
+
+    def test_exactly_at_end_opens_tomorrow(self):
+        # End is exclusive: 22:00 is outside, so the next opening is
+        # tomorrow's 08:00.
+        self.assertEqual(
+            next_window_open(480, _dt(22, 0)), datetime(2026, 12, 8, 8, 0)
+        )
+
+    def test_overnight_window_opens_tonight(self):
+        # 12:00 and 07:00 are both outside 22:00-06:00; the window
+        # opens tonight at 22:00 either way.
+        self.assertEqual(
+            next_window_open(1320, _dt(12, 0)), datetime(2026, 12, 7, 22, 0)
+        )
+        self.assertEqual(
+            next_window_open(1320, _dt(7, 0)), datetime(2026, 12, 7, 22, 0)
+        )
+
+    def test_midnight_end_window(self):
+        # 08:00-24:00: 07:00 opens today, 23:30 is inside so the next
+        # opening is tomorrow.
+        self.assertEqual(
+            next_window_open(480, _dt(7, 0)), datetime(2026, 12, 7, 8, 0)
+        )
+        self.assertEqual(
+            next_window_open(480, _dt(23, 30)), datetime(2026, 12, 8, 8, 0)
+        )
+
+    def test_inside_window_returns_next_opening(self):
+        # Guard path (the caller only asks after a skip): inside the
+        # window, the next opening is tomorrow's.
+        self.assertEqual(
+            next_window_open(480, _dt(10, 0)), datetime(2026, 12, 8, 8, 0)
+        )
+        self.assertEqual(
+            next_window_open(1320, _dt(23, 0)), datetime(2026, 12, 8, 22, 0)
+        )
+
+    def test_exactly_at_start_is_inside(self):
+        # Start is inclusive: 08:00 is inside, so the next opening is
+        # tomorrow's.
+        self.assertEqual(
+            next_window_open(480, _dt(8, 0)), datetime(2026, 12, 8, 8, 0)
+        )
+
+
+def _store(tmp):
+    return MemoryVectorStore(db_path=os.path.join(tmp, "db"))
+
+
+def _row(store, job_id):
+    with store._connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM cron_jobs WHERE id = ?", (job_id,)
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def _runs(store, job_id):
+    with store._connect() as conn:
+        return [
+            r["outcome"]
+            for r in conn.execute(
+                "SELECT outcome FROM cron_runs WHERE job_id = ?"
+                " ORDER BY id",
+                (job_id,),
+            ).fetchall()
+        ]
+
+
+class TestDeferCronJob(unittest.TestCase):
+    """Run 110 — store-level deferral (OpenClaw admissionDeferred)."""
+
+    def test_claimed_one_shot_defers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            res = store.create_cron_job(
+                "Once", "do it", "once", "2020-01-01 00:00"
+            )
+            jid = res["id"]
+            due = store.poll_due_jobs()
+            self.assertEqual(len(due), 1)
+            self.assertEqual(_row(store, jid)["enabled"], 0)
+            target = int(time.time() * 1000) + 3_600_000
+            self.assertTrue(store.defer_cron_job(jid, target))
+            job = _row(store, jid)
+            self.assertEqual(job["enabled"], 1)
+            self.assertEqual(job["next_run_at"], target)
+            self.assertEqual(job["run_count"], 0)
+            # Already at the target: a second deferral is a no-op.
+            self.assertFalse(store.defer_cron_job(jid, target))
+
+    def test_recurring_never_defers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            res = store.create_cron_job(
+                "Ping", "ping", "interval", "1m"
+            )
+            jid, nxt = res["id"], res["nextRunAt"]
+            target = int(time.time() * 1000) + 3_600_000
+            self.assertFalse(store.defer_cron_job(jid, target))
+            job = _row(store, jid)
+            self.assertEqual(job["next_run_at"], nxt)
+            self.assertEqual(job["enabled"], 1)
+
+    def test_missing_job_or_bad_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            res = store.create_cron_job(
+                "Once", "do it", "once", "2020-01-01 00:00"
+            )
+            jid = res["id"]
+            store.poll_due_jobs()
+            target = int(time.time() * 1000) + 3_600_000
+            self.assertFalse(store.defer_cron_job(999, target))
+            self.assertFalse(store.defer_cron_job(jid, "soon"))
+            self.assertFalse(store.defer_cron_job(jid, None))
+            self.assertEqual(_row(store, jid)["enabled"], 0)
+
+    def test_later_stored_time_is_not_pulled_back(self):
+        # A row already moved later (a hand-edit, or a second
+        # deferral) is never pulled back to an earlier time.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            res = store.create_cron_job(
+                "Once", "do it", "once", "2020-01-01 00:00"
+            )
+            jid = res["id"]
+            store.poll_due_jobs()
+            target = int(time.time() * 1000) + 3_600_000
+            with store._connect() as conn:
+                conn.execute(
+                    "UPDATE cron_jobs SET next_run_at = ? WHERE id = ?",
+                    (target + 60_000, jid),
+                )
+            self.assertFalse(store.defer_cron_job(jid, target))
+            self.assertEqual(_row(store, jid)["next_run_at"], target + 60_000)
+            self.assertEqual(_row(store, jid)["enabled"], 0)
+
+
+class TestSchedulerSkipDefersOneShot(unittest.TestCase):
+    """Run 110 — a skipped one-shot fires at the next window opening."""
+
+    def setUp(self):
+        self._schedulers = []
+
+    def tearDown(self):
+        for sched in self._schedulers:
+            try:
+                sched.stop(timeout=2.0)
+            except Exception:
+                pass
+
+    def test_once_skip_defers_and_refires(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            res = store.create_cron_job(
+                "Once", "do it", "once", "2020-01-01 00:00"
+            )
+            jid = res["id"]
+            # Hand-edit the window on (creation would refuse a once
+            # job whose clock time is outside it — the deferral case
+            # is a poll that lands after the window closed).
+            with store._connect() as conn:
+                conn.execute(
+                    "UPDATE cron_jobs SET active_hours = ? WHERE id = ?",
+                    ("08:00-22:00", jid),
+                )
+            events = []
+            fired = []
+            sched = PcCronScheduler(
+                store,
+                lambda j: fired.append(j["id"]),
+                poll_interval_sec=0.05,
+                now_fn=lambda: _fdt(3, 0),
+                on_event=lambda e, p: events.append((e, p)),
+            )
+            self._schedulers.append(sched)
+            sched.start()
+            time.sleep(0.6)
+            sched.stop(timeout=2.0)
+            expected = int(_fdt(8, 0).timestamp() * 1000)
+            job = _row(store, jid)
+            # Deferred, not consumed: enabled, moved to the opening,
+            # budget untouched.
+            self.assertEqual(job["enabled"], 1)
+            self.assertEqual(job["next_run_at"], expected)
+            self.assertEqual(job["run_count"], 0)
+            self.assertEqual(_runs(store, jid), [SKIPPED_OUTSIDE_ACTIVE_HOURS])
+            skipped = [p for e, p in events if e == CRON_JOB_SKIPPED]
+            self.assertEqual(len(skipped), 1)
+            self.assertEqual(skipped[0]["deferredTo"], expected)
+            self.assertEqual(skipped[0]["reason"], "outside_active_hours")
+            # And the deferred occurrence is claimable and fires.
+            due = store.poll_due_jobs(now_ms=expected + 1000)
+            self.assertEqual([d["id"] for d in due], [jid])
+            self.assertTrue(sched._fire_job(due[0])["ran"])
+            self.assertEqual(fired, [jid])
+            self.assertEqual(_row(store, jid)["run_count"], 1)
+            self.assertEqual(_row(store, jid)["enabled"], 0)
+
+    def test_recurring_skip_does_not_defer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            res = store.create_cron_job(
+                "Daily", "do it", "daily", "09:00",
+                active_hours="08:00-22:00",
+            )
+            jid = res["id"]
+            # Hand-edit the next run into the real past so the poll
+            # claims it (a fresh daily 09:00 job is not due yet).
+            with store._connect() as conn:
+                conn.execute(
+                    "UPDATE cron_jobs SET next_run_at = ? WHERE id = ?",
+                    (int(time.time() * 1000) - 60_000, jid),
+                )
+            events = []
+            sched = PcCronScheduler(
+                store,
+                lambda j: None,
+                poll_interval_sec=0.05,
+                now_fn=lambda: _fdt(3, 0),
+                on_event=lambda e, p: events.append((e, p)),
+            )
+            self._schedulers.append(sched)
+            sched.start()
+            time.sleep(0.6)
+            sched.stop(timeout=2.0)
+            # Recurring: the poll already advanced next_run_at; the
+            # skip defers nothing and the event carries no deferredTo.
+            skipped = [p for e, p in events if e == CRON_JOB_SKIPPED]
+            self.assertEqual(len(skipped), 1)
+            self.assertNotIn("deferredTo", skipped[0])
+            self.assertEqual(_runs(store, jid), [])
+
+
+class TestNextWindowOpenMs(unittest.TestCase):
+    """Run 110 — scheduler helper: wall opening -> epoch ms, DST-safe."""
+
+    def setUp(self):
+        self._schedulers = []
+
+    def tearDown(self):
+        for sched in self._schedulers:
+            try:
+                sched.stop(timeout=2.0)
+            except Exception:
+                pass
+
+    def _sched(self):
+        sched = PcCronScheduler(
+            _ScriptedStore([]), lambda j: None,
+            now_fn=lambda: _dt(3, 0),
+        )
+        self._schedulers.append(sched)
+        return sched
+
+    def test_no_zone_uses_local_time(self):
+        sched = self._sched()
+        self.assertEqual(
+            sched._next_window_open_ms((480, 1320), _dt(3, 0), None, 1),
+            int(_dt(8, 0).timestamp() * 1000),
+        )
+
+    def test_zoned_opening(self):
+        from zoneinfo import ZoneInfo
+
+        from src.memory.cron_timezone import wall_to_epoch_ms
+
+        sched = self._sched()
+        ny = ZoneInfo("America/New_York")
+        now_ny = datetime(2026, 12, 7, 3, 0, tzinfo=ny)
+        self.assertEqual(
+            sched._next_window_open_ms((480, 1320), now_ny, "America/New_York", 1),
+            wall_to_epoch_ms(2026, 12, 7, 8, 0, ny),
+        )
+
+    def test_spring_forward_gap_tries_next_day(self):
+        # 2026-03-08: 02:30 does not exist in America/New_York
+        # (spring forward). A window opening at 02:30 defers to the
+        # next day's 02:30, never to a wrong instant.
+        from zoneinfo import ZoneInfo
+
+        from src.memory.cron_timezone import wall_to_epoch_ms
+
+        sched = self._sched()
+        ny = ZoneInfo("America/New_York")
+        now_ny = datetime(2026, 3, 8, 0, 30, tzinfo=ny)
+        self.assertEqual(
+            sched._next_window_open_ms((150, 210), now_ny, "America/New_York", 1),
+            wall_to_epoch_ms(2026, 3, 9, 2, 30, ny),
+        )
+
+    def test_fall_back_opening_is_first_occurrence(self):
+        # 2026-11-01: 01:30 happens twice in America/New_York; the
+        # opening fires on the first (fold=0), like the schedule math.
+        from zoneinfo import ZoneInfo
+
+        from src.memory.cron_timezone import wall_to_epoch_ms
+
+        sched = self._sched()
+        ny = ZoneInfo("America/New_York")
+        now_ny = datetime(2026, 11, 1, 0, 30, tzinfo=ny)
+        self.assertEqual(
+            sched._next_window_open_ms((90, 150), now_ny, "America/New_York", 1),
+            wall_to_epoch_ms(2026, 11, 1, 1, 30, ny),
+        )
+
+    def test_uncomputable_opening_returns_none(self):
+        # The wall->epoch conversion itself is broken: no crash, no
+        # deferral — the skip keeps the old behaviour.
+        from unittest import mock
+
+        sched = self._sched()
+        with mock.patch(
+            "src.memory.cron_scheduler.wall_to_epoch_ms", return_value=None
+        ):
+            self.assertIsNone(
+                sched._next_window_open_ms((480, 1320), _dt(3, 0), None, 1)
+            )
 
 
 if __name__ == "__main__":

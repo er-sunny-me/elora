@@ -376,6 +376,100 @@ class TestCronEventNames(unittest.TestCase):
             )
 
 
+# --- Run 110: skipped event carries the deferral ----------------------
+
+
+class _DeferringStore(_ScriptedStore):
+    """Store double with a defer_cron_job method (Run 110)."""
+
+    def __init__(self, script):
+        super().__init__(script)
+        self.defer_calls = []
+
+    def defer_cron_job(self, job_id, next_run_at_ms):
+        self.defer_calls.append((job_id, next_run_at_ms))
+        return True
+
+
+class TestSkippedEventCarriesDeferral(unittest.TestCase):
+    """Run 110 — a deferred one-shot's skipped event names its new time."""
+
+    def setUp(self):
+        self._schedulers = []
+
+    def tearDown(self):
+        for sched in self._schedulers:
+            try:
+                sched.stop(timeout=2.0)
+            except Exception:
+                pass
+
+    def _run_with_store(self, store, now):
+        events = []
+        done = threading.Event()
+
+        def on_event(event, payload):
+            events.append((event, payload))
+            done.set()
+
+        sched = PcCronScheduler(
+            store,
+            lambda j: None,
+            poll_interval_sec=0.05,
+            now_fn=lambda: now,
+            on_event=on_event,
+        )
+        self._schedulers.append(sched)
+        sched.start()
+        done.wait(2.0)
+        time.sleep(0.3)
+        sched.stop(timeout=2.0)
+        return events
+
+    def test_once_skip_carries_deferred_to(self):
+        store = _DeferringStore(
+            [[_job(schedule_type="once", active_hours="08:00-22:00")]]
+        )
+        events = self._run_with_store(store, _dt(3, 0))
+        self.assertEqual(len(events), 1)
+        event, payload = events[0]
+        self.assertEqual(event, CRON_JOB_SKIPPED)
+        expected = int(_dt(8, 0).timestamp() * 1000)
+        self.assertEqual(payload["deferredTo"], expected)
+        self.assertEqual(store.defer_calls, [(1, expected)])
+        self.assertNotIn("SECRET-INSTRUCTION-DO-NOT-LEAK", json.dumps(events))
+
+    def test_once_skip_without_defer_method_has_no_deferred_to(self):
+        # A pre-Run-110 store double has no defer_cron_job: the old
+        # behaviour stands (skip recorded, no deferredTo in the event).
+        store = _ScriptedStore(
+            [[_job(schedule_type="once", active_hours="08:00-22:00")]]
+        )
+        events = self._run_with_store(store, _dt(3, 0))
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0][0], CRON_JOB_SKIPPED)
+        self.assertNotIn("deferredTo", events[0][1])
+
+    def test_retry_skip_never_defers(self):
+        # A skipped retry is not deferred (Run 81 ladder wins) even
+        # when the store could defer it.
+        store = _DeferringStore(
+            [[
+                _job(
+                    schedule_type="once",
+                    active_hours="08:00-22:00",
+                    is_retry=True,
+                )
+            ]]
+        )
+        events = self._run_with_store(store, _dt(3, 0))
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0][0], CRON_JOB_SKIPPED)
+        self.assertNotIn("deferredTo", events[0][1])
+        self.assertEqual(store.defer_calls, [])
+        self.assertEqual(store.cleared, [1])
+
+
 # --- bundled cron-logger hook ------------------------------------------
 
 
@@ -416,6 +510,32 @@ class TestBundledCronLogger(unittest.TestCase):
             self.assertEqual(entry["titleLength"], len("Call mum about the trip"))
             blob = json.dumps(entry)
             self.assertNotIn("Call mum about the trip", blob)
+
+    def test_cron_logger_records_deferred_to(self):
+        # Run 110: a deferred one-shot's skipped line names its new
+        # run time, so the log says when it will fire.
+        with tempfile.TemporaryDirectory() as tmp:
+            reg = HookRegistry(log_dir=tmp)
+            reg.discover()
+            res = reg.dispatch(
+                CRON_JOB_SKIPPED,
+                {
+                    "jobId": 7,
+                    "title": "Call mum about the trip",
+                    "scheduleType": "once",
+                    "isRetry": False,
+                    "reason": "outside_active_hours",
+                    "activeHours": "08:00-22:00",
+                    "deferredTo": 1790000000000,
+                },
+            )
+            self.assertEqual(res["handled"], 1)
+            lines = (Path(tmp) / "hooks.jsonl").read_text(
+                encoding="utf-8"
+            ).strip().splitlines()
+            self.assertEqual(len(lines), 1)
+            entry = json.loads(lines[0])
+            self.assertEqual(entry["deferredTo"], 1790000000000)
 
 
 if __name__ == "__main__":

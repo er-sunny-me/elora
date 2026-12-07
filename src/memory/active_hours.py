@@ -26,7 +26,7 @@ Elora's shape:
 """
 
 import re
-from datetime import datetime
+from datetime import datetime, time, timedelta
 from typing import Optional, Tuple
 
 __all__ = [
@@ -34,6 +34,7 @@ __all__ = [
     "format_active_hours",
     "is_minute_in_window",
     "is_within_active_hours",
+    "next_window_open",
 ]
 
 # "HH:MM" with 1-2 digit hours; the end also accepts "24:00".
@@ -102,3 +103,26 @@ def is_within_active_hours(
 ) -> bool:
     """Local wall-clock datetime inside the window?"""
     return is_minute_in_window(when.hour * 60 + when.minute, start_min, end_min)
+
+
+def next_window_open(start_min: int, when: datetime) -> datetime:
+    """Next naive wall-clock datetime when the window opens (Run 110).
+
+    ``when`` is a wall-clock datetime in the job's zone (naive — the
+    zone is applied by the caller when it converts to epoch). The
+    window opens at its start minute, so the end minute never matters
+    here: if the window opens later today, that opening is returned,
+    otherwise tomorrow's opening. Overnight windows work the same way
+    (22:00-06:00 at 07:00 opens today at 22:00; at 12:00 the same).
+    If ``when`` is already inside the window the *next* opening is
+    returned (tomorrow for a normal window) — the caller only asks
+    after a skip, so this is a guard, not a path. The result is
+    always strictly later than ``when`` (same-day start is later by
+    minutes, tomorrow's start by a day), so retrying from the result
+    always moves forward a day.
+    """
+    if when.hour * 60 + when.minute < start_min:
+        day = when.date()
+    else:
+        day = when.date() + timedelta(days=1)
+    return datetime.combine(day, time(start_min // 60, start_min % 60))

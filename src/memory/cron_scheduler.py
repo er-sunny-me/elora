@@ -11,9 +11,17 @@ try:
 except Exception:
     winsound = None
 
-from src.memory.active_hours import is_within_active_hours, parse_active_hours
+from src.memory.active_hours import (
+    is_within_active_hours,
+    next_window_open,
+    parse_active_hours,
+)
 from src.memory.cron_events import job_event_payload
-from src.memory.cron_timezone import now_in_timezone, resolve_timezone
+from src.memory.cron_timezone import (
+    now_in_timezone,
+    resolve_timezone,
+    wall_to_epoch_ms,
+)
 from src.memory.cron_retry import (
     MAX_RETRIES,
     OUTCOME_FAILED,
@@ -294,6 +302,64 @@ class PcCronScheduler:
             logger.exception(
                 "cron scheduler could not restore claim (job id=%s)", job_id
             )
+
+    def _defer_one_shot(self, job_id: Any, deferred_ms: int) -> bool:
+        # Run 110 — best-effort like _restore_claim: the store's
+        # defer_cron_job re-enables a claimed one-shot at the next
+        # window opening, so a one-shot skipped by active hours
+        # fires instead of being consumed. An old store double
+        # without the method keeps the previous behaviour (the skip
+        # is recorded, the job is gone); a deferral that fails too
+        # leaves the skip standing — a failed deferral must never
+        # turn a recorded skip into a different outcome. Returns
+        # True only when the store actually moved the job.
+        try:
+            defer = getattr(self.store, "defer_cron_job", None)
+            if defer is not None and defer(job_id, deferred_ms):
+                return True
+        except Exception:
+            logger.exception(
+                "cron scheduler could not defer one-shot job (job id=%s)",
+                job_id,
+            )
+        return False
+
+    def _next_window_open_ms(
+        self, window: Any, now_job: datetime, job_tz: Any, job_id: Any
+    ) -> Optional[int]:
+        # Run 110 — the deferred time for a skipped one-shot, in
+        # epoch ms. OpenClaw's earlierUserWindowRetry asks
+        # firstCronActiveTimeInRange for the first active minute
+        # from now; Elora's window opens once a day, so the next
+        # opening is today at the start minute, or tomorrow's
+        # (next_window_open). The wall time is converted to epoch
+        # in the job's zone (wall_to_epoch_ms): a window that opens
+        # inside the spring-forward gap (02:30 on 2026-03-08 in
+        # America/New_York) does not exist that day, so the next
+        # day's opening is tried instead (at most 3 days — a window
+        # that never opens cannot exist, creation refuses it).
+        # Never raises: an uncomputable opening keeps the old
+        # behaviour (skip recorded, job consumed).
+        try:
+            tz = resolve_timezone(job_tz)
+            when = now_job
+            for _ in range(3):
+                wall = next_window_open(window[0], when)
+                ms = wall_to_epoch_ms(
+                    wall.year, wall.month, wall.day,
+                    wall.hour, wall.minute, tz,
+                )
+                if ms is not None:
+                    return ms
+                when = wall
+            return None
+        except Exception:
+            logger.exception(
+                "cron scheduler could not compute next window opening "
+                "(job id=%s)",
+                job_id,
+            )
+            return None
 
     def _disable_job(self, job_id: Any) -> None:
         # Run 86: the store's public toggle_cron_job emits
@@ -1654,14 +1720,15 @@ class PcCronScheduler:
                 # the window closed must not fire late at night. Recurring
                 # jobs need nothing else: poll_due_jobs() already advanced
                 # next_run_at, so the job simply waits for its next
-                # occurrence. A one-shot job has no next occurrence (poll
-                # already disabled it), so the skip is recorded in
-                # cron_runs — otherwise it would vanish without a trace.
-                # Run 106: the skip spends no run of the budget — the
-                # spend happens in _fire_job, which this branch never
-                # reaches — so a job whose occurrences keep falling
-                # outside its window keeps its full budget for the
-                # occurrences that do land inside it. A stored window
+                # occurrence. A one-shot job has no next occurrence of its
+                # own — but it is NOT consumed by the skip any more (Run
+                # 110, below): it is deferred to the next window opening
+                # instead, so the skip is recorded in cron_runs and the
+                # job still fires. Run 106: the skip spends no run of the
+                # budget — the spend happens in _fire_job, which this
+                # branch never reaches — so a job whose occurrences keep
+                # falling outside its window keeps its full budget for
+                # the occurrences that do land inside it. A stored window
                 # that no longer parses (hand-edited DB) fails OPEN
                 # with a warning: a corrupt string must not silently
                 # kill a job forever.
@@ -1690,8 +1757,13 @@ class PcCronScheduler:
                         job_tz,
                         job.get("id"),
                     )
+                now_job = (
+                    now_in_timezone(job_tz, self._now_fn())
+                    if window is not None
+                    else None
+                )
                 if window is not None and not is_within_active_hours(
-                    window[0], window[1], now_in_timezone(job_tz, self._now_fn())
+                    window[0], window[1], now_job
                 ):
                     logger.info(
                         "cron job skipped: outside active hours %s "
@@ -1700,6 +1772,7 @@ class PcCronScheduler:
                         job.get("id"),
                         job.get("title"),
                     )
+                    deferred_ms = None
                     if job.get("is_retry"):
                         # The pending retry is swallowed by policy, not by
                         # failure — reset its count so the next real failure
@@ -1707,17 +1780,57 @@ class PcCronScheduler:
                         self._clear_retry(job["id"])
                     if str(job.get("schedule_type")) == "once":
                         self._record_run(job["id"], SKIPPED_OUTSIDE_ACTIVE_HOURS)
+                        # Run 110 — OpenClaw admission-deferral
+                        # (timer-execution.ts: a rejected "at" run is
+                        # admissionDeferred, and jobs-scheduling.ts
+                        # earlierUserWindowRetry wakes the timer at the
+                        # first active minute): a fresh one-shot
+                        # skipped by active hours is deferred to the
+                        # next window opening instead of being consumed
+                        # by the poll claim — tomorrow 08:00, not never.
+                        # A skipped retry is NOT deferred: it is the
+                        # same failed occurrence's re-attempt, and
+                        # deferring it would fight the retry ladder
+                        # (Run 81) — it keeps the old behaviour (skip
+                        # recorded, retry cleared above, job stays
+                        # disabled). A deferral that cannot be computed
+                        # (DST gap with no opening in 3 days) or
+                        # persisted (old store double, broken store)
+                        # also keeps the old behaviour — the skip
+                        # stands, the job is consumed, nothing raises.
+                        if not job.get("is_retry"):
+                            candidate = self._next_window_open_ms(
+                                window, now_job, job_tz, job.get("id")
+                            )
+                            if candidate is not None and self._defer_one_shot(
+                                job["id"], candidate
+                            ):
+                                deferred_ms = candidate
+                                logger.info(
+                                    "cron job deferred to next active-hours "
+                                    "window (job id=%s title=%r, deferredTo=%s)",
+                                    job.get("id"),
+                                    job.get("title"),
+                                    deferred_ms,
+                                )
                     # Run 85: a recurring skip used to leave no trace at
                     # all except this log line (Run 80 limitation (29));
                     # now every skip — once or recurring — is visible to
                     # hooks, which can log it, count it, or nudge the
                     # owner about a window that keeps swallowing a job.
+                    # A deferred one-shot carries its new run time, so
+                    # a hook can say when it will fire instead.
                     self._emit_event(
                         CRON_JOB_SKIPPED,
                         self._job_payload(
                             job,
                             reason=SKIP_REASON_OUTSIDE_ACTIVE_HOURS,
                             activeHours=window_raw,
+                            **(
+                                {"deferredTo": deferred_ms}
+                                if deferred_ms is not None
+                                else {}
+                            ),
                         ),
                     )
                     continue
