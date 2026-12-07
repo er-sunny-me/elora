@@ -6,7 +6,10 @@ row at admission, the worker updates it to running then done with the
 result, a restart (a new scheduler on the same store) recovers
 unfinished runs as interrupted and reloads finished ones so get/wait
 keep working, the finished-records cap prunes the store in step with
-memory, and a store that cannot persist never breaks the run. The
+memory, and a store that cannot persist never breaks the run. Run 103
+adds the same durable-first order to the "queued" and "running"
+transitions themselves (a refused run never gets a durable "running"
+row). The
 HTTP handler and the agent-tool dispatch are not tested here — the
 backend cannot be constructed on this Linux box without PortAudio
 (Run 87 limitation (51) class) — they are code-reviewed, like Runs
@@ -468,6 +471,183 @@ class TestManualRunPersistence(unittest.TestCase):
             self.assertEqual(
                 sched.get_manual_run(got["runId"])["status"], "done"
             )
+
+    # --- Run 103: "queued" + "running" are durable-first too
+    # (limitation (79)) ------------------------------------------------
+
+    def test_queued_not_visible_before_durable_persist(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._store(tmp)
+            res = self._due_daily(store)
+            sched = self._sched(store, lambda j: None)
+            release = threading.Event()
+            entered = threading.Event()
+            original_save = store.save_manual_run
+
+            def _blocking_save(run_id, job_id, created_at_ms=None):
+                entered.set()
+                release.wait(5.0)
+                return original_save(run_id, job_id, created_at_ms)
+
+            store.save_manual_run = _blocking_save
+            try:
+                got_holder = {}
+
+                def do_enqueue():
+                    got_holder["got"] = sched.enqueue_job_run(res["id"])
+
+                t = threading.Thread(target=do_enqueue, daemon=True)
+                t.start()
+                self.assertTrue(entered.wait(5.0))
+                # While the durable commit is in flight, a reader
+                # must not see the run as queued: the admission lock
+                # is held across the persist, so the read blocks
+                # instead of returning a record the store has no row
+                # for. (On the old code the persist ran after the
+                # lock released, so this read returned at once.)
+                read_done = threading.Event()
+                read_result = {}
+
+                def do_read():
+                    read_result["queue"] = sched.get_job_manual_queue(res["id"])
+                    read_done.set()
+
+                rt = threading.Thread(target=do_read, daemon=True)
+                rt.start()
+                rt.join(0.5)
+                self.assertFalse(read_done.is_set())
+                self.assertNotIn("queue", read_result)
+                release.set()
+                t.join(5.0)
+                rt.join(5.0)
+                self.assertTrue(read_done.is_set())
+                got = got_holder["got"]
+                self.assertTrue(got.get("enqueued"))
+                # Once admission returned, the durable row exists
+                # (the worker fires it right after, so by the time
+                # the store is read back it is done).
+                self.assertIsNotNone(store.get_manual_run(got["runId"]))
+                settled = sched.wait_for_manual_run(got["runId"], timeout_sec=5.0)
+                self.assertEqual(
+                    settled, {"ok": True, "ran": True, "jobId": res["id"]}
+                )
+            finally:
+                store.save_manual_run = original_save
+                release.set()
+
+    def test_running_not_visible_before_durable_persist(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._store(tmp)
+            res = self._due_daily(store)
+            release = threading.Event()
+            sched = self._sched(store, lambda j: release.wait(5.0))
+            seen_at_running_persist = []
+            original_update = store.update_manual_run
+
+            def _spy(run_id, status, result=None, finished_at_ms=None):
+                if status == "running":
+                    # The in-memory flip to "running" must not have
+                    # happened yet: a poller reading get_manual_run
+                    # during the persist must still see "queued".
+                    record = sched.get_manual_run(run_id)
+                    seen_at_running_persist.append(
+                        record["status"] if record else None
+                    )
+                return original_update(
+                    run_id,
+                    status,
+                    result=result,
+                    finished_at_ms=finished_at_ms,
+                )
+
+            store.update_manual_run = _spy
+            try:
+                got = sched.enqueue_job_run(res["id"])
+                self.assertTrue(got.get("enqueued"))
+                # The worker validated, claimed the slot and is about
+                # to fire; the trigger blocks, so the run sits
+                # "running" in memory and in the store alike.
+                self.assertTrue(
+                    _wait_for(
+                        lambda: (sched.get_manual_run(got["runId"]) or {}).get(
+                            "status"
+                        )
+                        == "running"
+                    )
+                )
+                self.assertEqual(seen_at_running_persist, ["queued"])
+                self.assertEqual(
+                    store.get_manual_run(got["runId"])["status"], "running"
+                )
+                release.set()
+                settled = sched.wait_for_manual_run(got["runId"], timeout_sec=5.0)
+                self.assertEqual(
+                    settled, {"ok": True, "ran": True, "jobId": res["id"]}
+                )
+            finally:
+                store.update_manual_run = original_update
+                release.set()
+
+    def test_refused_run_never_gets_durable_running_row(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._store(tmp)
+            res = self._due_daily(store)
+            release = threading.Event()
+            fired = []
+
+            def trigger(job):
+                fired.append(dict(job))
+                if len(fired) == 1:
+                    release.wait(5.0)
+
+            sched = self._sched(store, trigger)
+            sched.start()
+            self.assertTrue(_wait_for(lambda: len(fired) == 1))
+            seen_statuses = []
+            original_update = store.update_manual_run
+
+            def _spy(run_id, status, result=None, finished_at_ms=None):
+                seen_statuses.append((run_id, status))
+                return original_update(
+                    run_id,
+                    status,
+                    result=result,
+                    finished_at_ms=finished_at_ms,
+                )
+
+            store.update_manual_run = _spy
+            try:
+                got = sched.enqueue_job_run(res["id"])
+                run_id = got["runId"]
+                self.assertTrue(got.get("enqueued"))
+                # Worker pickup: the queue drained and the record is
+                # still "queued" (Run 103) — it waits for the slot.
+                self.assertTrue(
+                    _wait_for(
+                        lambda: sched._manual_queue.qsize() == 0
+                        and (sched.get_manual_run(run_id) or {}).get("status")
+                        == "queued"
+                    )
+                )
+                # The owner pauses the job while the run waits.
+                store.update_cron_job(res["id"], enabled=False)
+                release.set()
+                settled = sched.wait_for_manual_run(run_id, timeout_sec=5.0)
+                self.assertEqual(settled.get("reason"), "disabled")
+                self.assertFalse(settled.get("ran"))
+                self.assertEqual(len(fired), 1)
+                # The store row went queued -> done, never "running":
+                # the run never fired, so no durable "running" row
+                # was written for it.
+                self.assertNotIn((run_id, "running"), seen_statuses)
+                self.assertIn((run_id, "done"), seen_statuses)
+                self.assertEqual(
+                    store.get_manual_run(run_id)["status"], "done"
+                )
+            finally:
+                store.update_manual_run = original_update
+                release.set()
+                sched.stop(timeout=2.0)
 
 
 if __name__ == "__main__":

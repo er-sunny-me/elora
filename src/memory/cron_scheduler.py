@@ -972,13 +972,25 @@ class PcCronScheduler:
         ``MANUAL_RUN_WAIT_FOR_IN_FLIGHT_SEC``), then re-validates
         and fires. A fire that outlasts the wait still ends as
         already-running, honestly — the wait only removes the race.
+
+        Run 103 — durable-first "running" (Run 102 limitation (79)):
+        the run stays "queued" while it is validated and waits for
+        an in-flight fire — it has not started firing yet, so
+        neither the durable row nor the visible record may call it
+        "running" before then. Only once both validations pass and
+        the slot is free does the store row move to "running", and
+        only then does the in-memory record flip, immediately
+        before ``_fire_job``. A crash can therefore never leave a
+        fresh durable "queued" row behind for a run that already
+        fired (recovery would resume + re-fire it, Run 99) — and a
+        run refused by validation never gets a durable "running"
+        row at all: its store row goes "queued" straight to "done",
+        exactly like a run that was never claimed.
         """
         with self._manual_runs_lock:
             record = self._manual_runs.get(run_id)
             if record is None:
                 return
-            record["status"] = "running"
-        self._persist_manual_run_update(run_id, "running")
         job = self._validate_manual_run_job(run_id, job_id)
         if job is None:
             return
@@ -989,6 +1001,19 @@ class PcCronScheduler:
         job = self._validate_manual_run_job(run_id, job_id)
         if job is None:
             return
+        # Durable first, then visible (Run 102 order for "done", now
+        # for "running" too): the store must say "running" before
+        # _fire_job can execute any effect. A crash between the two
+        # steps leaves a durable "running" row for a run that never
+        # fired — recovery marks it interrupted instead of resuming
+        # it, which is the safe side (no double fire), and the
+        # window is the single persist call itself.
+        self._persist_manual_run_update(run_id, "running")
+        with self._manual_runs_lock:
+            record = self._manual_runs.get(run_id)
+            if record is None:
+                return
+            record["status"] = "running"
         try:
             result = self._fire_job(job, manual=True)
         except Exception:
@@ -1102,11 +1127,18 @@ class PcCronScheduler:
             queue_position = state["queuePosition"]
             runs_ahead = state["runsAhead"]
             queued_count = state["queuedCount"]
-        # Run 92: the durable commit (OpenClaw commitCronRunRequests)
-        # happens at admission — the request survives a restart even
-        # if the worker never gets to it. Best-effort: a store that
-        # cannot persist never blocks the enqueue.
-        self._persist_manual_run(admitted)
+            # Run 103 — durable-first "queued" (Run 102 limitation
+            # (79)): the durable commit happens under the SAME lock
+            # hold as the admission, so no reader can ever see this
+            # record as "queued" while the store still lacks the row
+            # — a crash in that window used to lose the run entirely
+            # (it existed only in memory). The persist is one SQLite
+            # INSERT and best-effort (a store that cannot persist
+            # never blocks the enqueue, Run 92); it takes only the
+            # store lock, and the store never calls back into the
+            # scheduler, so no lock order can cycle here. The queue
+            # put still happens after the lock releases, as before.
+            self._persist_manual_run(admitted)
         self._ensure_manual_worker()
         self._manual_queue.put((run_id, jid))
         return {

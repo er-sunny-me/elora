@@ -97,10 +97,15 @@ class TestManualRunWaitsForInFlight(unittest.TestCase):
             self.assertTrue(enqueued.get("enqueued"))
             run_id = enqueued["runId"]
             # The worker picked the run up and is waiting for the slot.
+            # Run 103: the run stays "queued" while it waits — it is
+            # not "running" until the slot is free and it is about to
+            # fire — so pickup is observed by the drained queue, not
+            # by a status flip.
             self.assertTrue(
                 _wait_for(
-                    lambda: (sched.get_manual_run(run_id) or {}).get("status")
-                    == "running"
+                    lambda: sched._manual_queue.qsize() == 0
+                    and (sched.get_manual_run(run_id) or {}).get("status")
+                    == "queued"
                 )
             )
             released_at = time.time()
@@ -198,10 +203,14 @@ class TestManualRunWaitsForInFlight(unittest.TestCase):
             self.assertTrue(_wait_for(lambda: len(fired) == 1))
             enqueued = sched.enqueue_job_run(res["id"])
             run_id = enqueued["runId"]
+            # Run 103: pickup is the drained queue + a still-"queued"
+            # record — the run is not "running" until it is about to
+            # fire, so the status flip can no longer signal pickup.
             self.assertTrue(
                 _wait_for(
-                    lambda: (sched.get_manual_run(run_id) or {}).get("status")
-                    == "running"
+                    lambda: sched._manual_queue.qsize() == 0
+                    and (sched.get_manual_run(run_id) or {}).get("status")
+                    == "queued"
                 )
             )
             # The owner pauses the job while the run waits for the slot.
@@ -231,10 +240,13 @@ class TestManualRunWaitsForInFlight(unittest.TestCase):
             self.assertTrue(_wait_for(lambda: len(fired) == 1))
             enqueued = sched.enqueue_job_run(res["id"])
             run_id = enqueued["runId"]
+            # Run 103: pickup is the drained queue + a still-"queued"
+            # record (see the disabled-during-wait test above).
             self.assertTrue(
                 _wait_for(
-                    lambda: (sched.get_manual_run(run_id) or {}).get("status")
-                    == "running"
+                    lambda: sched._manual_queue.qsize() == 0
+                    and (sched.get_manual_run(run_id) or {}).get("status")
+                    == "queued"
                 )
             )
             store.delete_cron_job(res["id"])
