@@ -506,7 +506,7 @@ PC_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "create_reminder_or_cron",
-        "description": "Schedule a one-time reminder or recurring cron/interval job. Whenever user asks to perform an action later (e.g. open Chrome after 2 minutes), set autoExecute=true and set actionType='open_app' & actionTarget='<app name>'. Examples: scheduleType='once' & scheduleValue='2m' or '2 minutes' or '19:30'; scheduleType='daily' & scheduleValue='08:30'; scheduleType='interval' & scheduleValue='60m'; scheduleType='cron' & scheduleValue='0 9 * * 1-5'. Optional activeHours='HH:MM-HH:MM' (end '24:00' allowed; overnight e.g. '22:00-06:00') restricts firing to that local-time window; creation is refused if the schedule can never land inside it. Optional timezone='Asia/Kolkata' (IANA name) reads the schedule clock and the active-hours window in that zone instead of PC local time. Optional staggerMs (integer milliseconds, 0 = exact) spreads a recurring top-of-hour schedule's fire time inside that window after the hour (default 5 minutes for cron/daily jobs at minute 0, so several 09:00 jobs do not all trigger at the same second); other schedules ignore it.",
+        "description": "Schedule a one-time reminder or recurring cron/interval job. Whenever user asks to perform an action later (e.g. open Chrome after 2 minutes), set autoExecute=true and set actionType='open_app' & actionTarget='<app name>'. Examples: scheduleType='once' & scheduleValue='2m' or '2 minutes' or '19:30'; scheduleType='daily' & scheduleValue='08:30'; scheduleType='interval' & scheduleValue='60m'; scheduleType='cron' & scheduleValue='0 9 * * 1-5'. Optional activeHours='HH:MM-HH:MM' (end '24:00' allowed; overnight e.g. '22:00-06:00') restricts firing to that local-time window; creation is refused if the schedule can never land inside it. Optional timezone='Asia/Kolkata' (IANA name) reads the schedule clock and the active-hours window in that zone instead of PC local time. Optional staggerMs (integer milliseconds, 0 = exact) spreads a recurring top-of-hour schedule's fire time inside that window after the hour (default 5 minutes for cron/daily jobs at minute 0, so several 09:00 jobs do not all trigger at the same second); other schedules ignore it. Optional maxRuns (integer 1-100) caps how many times the job fires in total, then it disables itself; omit for unlimited.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
@@ -520,6 +520,7 @@ PC_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
                 "activeHours": {"type": "STRING", "description": "Optional active-hours window 'HH:MM-HH:MM' in local time (end '24:00' allowed; overnight e.g. '22:00-06:00'). The job only fires inside this window."},
                 "timezone": {"type": "STRING", "description": "Optional IANA timezone, e.g. 'Asia/Kolkata' or 'America/New_York'. The schedule clock and the active-hours window are read in this zone instead of PC local time."},
                 "staggerMs": {"type": "INTEGER", "description": "Optional stagger window in milliseconds for a recurring top-of-hour schedule (cron minute 0, or daily HH:00): the job fires at its scheduled time plus a fixed per-job offset inside this window (default 300000, i.e. 5 minutes). 0 = fire exactly on schedule. Other schedules ignore it."},
+                "maxRuns": {"type": "INTEGER", "description": "Optional run budget, 1 to 100: the job fires at most this many times (scheduled fires and manual runs both count), then disables itself. Omit for unlimited. Useful for 'remind me 3 times' — a one-time reminder is a budget of 1."},
             },
             "required": ["title", "instruction", "scheduleType", "scheduleValue"],
         },
@@ -555,7 +556,7 @@ PC_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "update_reminder",
-        "description": "Change a scheduled reminder/cron job by id — a partial update (OpenClaw cron.update): only the fields given change, the rest keep their values. Give scheduleType/scheduleValue to reschedule (the next run is recomputed and any pending retry is cleared); give title/instruction to rename/reword it without moving its next run; activeHours/timezone/staggerMs may be changed the same way, or cleared by passing null. A spent one-time reminder rescheduled to a future time starts firing again; a paused recurring job stays paused.",
+        "description": "Change a scheduled reminder/cron job by id — a partial update (OpenClaw cron.update): only the fields given change, the rest keep their values. Give scheduleType/scheduleValue to reschedule (the next run is recomputed and any pending retry is cleared); give title/instruction to rename/reword it without moving its next run; activeHours/timezone/staggerMs/maxRuns may be changed the same way, or cleared by passing null. A spent one-time reminder rescheduled to a future time starts firing again; a paused recurring job stays paused. Lowering maxRuns onto the runs already spent disables the job at once; raising it above the spent count (or clearing it) on a job that stopped on its budget starts it again.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
@@ -570,6 +571,7 @@ PC_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
                 "activeHours": {"type": "STRING", "description": "Active-hours window 'HH:MM-HH:MM' (end '24:00' allowed; overnight e.g. '22:00-06:00'), or null to clear it."},
                 "timezone": {"type": "STRING", "description": "IANA timezone, e.g. 'Asia/Kolkata', or null for PC local time."},
                 "staggerMs": {"type": "INTEGER", "description": "Stagger window in milliseconds for a recurring top-of-hour schedule (0 = exact), or null for the default."},
+                "maxRuns": {"type": "INTEGER", "description": "Run budget, 1 to 100, or null for unlimited. Lowering it onto the runs already spent disables the job at once; raising it above the spent count (or clearing it) on a job that stopped on its budget starts it again."},
                 "enabled": {"type": "BOOLEAN"},
             },
             "required": ["id"],
@@ -577,7 +579,7 @@ PC_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "run_reminder",
-        "description": "Run a scheduled reminder/cron job right now, outside its schedule (OpenClaw cron.run, force mode): the job is queued and fires through the same trigger path as a scheduled fire, so its action runs, retries apply on transient failure, and the outcome is recorded. This call waits up to 120 seconds for the queued run to settle and returns its outcome (ok/ran/reason/jobId); if the run is still going after that, it returns enqueued:true with the runId instead of blocking forever — the dashboard can follow it there — and if the run is still queued at that point, its live queuePosition/runsAhead/queuedCount travel with the reply. A paused job is refused (reason 'disabled'), a missing job is refused (reason 'not_found'). A job already running is NOT refused — the run queues behind it (up to 3 waiting runs per job) and fires when the first finishes; only a fourth waiting run is refused (reason 'queue-full'). A manual run ignores the job's active-hours window, leaves its next run untouched, and consumes a one-time reminder (it fires once, then is spent). ok is false only when the trigger itself raised; whether the action succeeded is in the job's last run outcome.",
+        "description": "Run a scheduled reminder/cron job right now, outside its schedule (OpenClaw cron.run, force mode): the job is queued and fires through the same trigger path as a scheduled fire, so its action runs, retries apply on transient failure, and the outcome is recorded. This call waits up to 120 seconds for the queued run to settle and returns its outcome (ok/ran/reason/jobId); if the run is still going after that, it returns enqueued:true with the runId instead of blocking forever — the dashboard can follow it there — and if the run is still queued at that point, its live queuePosition/runsAhead/queuedCount travel with the reply. A paused job is refused (reason 'disabled'), a missing job is refused (reason 'not_found'). A job already running is NOT refused — the run queues behind it (up to 3 waiting runs per job) and fires when the first finishes; only a fourth waiting run is refused (reason 'queue-full'). A manual run ignores the job's active-hours window, leaves its next run untouched, and consumes a one-time reminder (it fires once, then is spent) \u2014 and one run of a maxRuns budget, if the job has one. ok is false only when the trigger itself raised; whether the action succeeded is in the job's last run outcome.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
@@ -1897,6 +1899,7 @@ class PcController:
                         active_hours=(args.get("activeHours") or None),
                         timezone=(args.get("timezone") or None),
                         stagger_ms=args.get("staggerMs"),
+                        max_runs=args.get("maxRuns"),
                     )
                 if name == "list_reminders":
                     jobs = self.memory_store.list_cron_jobs(
@@ -1926,6 +1929,7 @@ class PcController:
                         "activeHours": "active_hours",
                         "timezone": "timezone",
                         "staggerMs": "stagger_ms",
+                        "maxRuns": "max_runs",
                         "enabled": "enabled",
                     }
                     patch = {

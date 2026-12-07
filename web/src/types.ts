@@ -372,6 +372,12 @@ export interface CronJobItem {
   active_hours?: string | null;
   timezone?: string | null;
   stagger_ms?: number | null;
+  // Run 105 — run budget (OpenClaw cron maxRuns): null = unlimited;
+  // run_count is how many fires the job already spent (scheduled +
+  // manual). GET /api/cron already returns the raw columns; the type
+  // just did not declare them yet.
+  max_runs?: number | null;
+  run_count: number;
   next_run_at: number;
   nextRunFormatted: string;
   lastOutcome?: string | null;

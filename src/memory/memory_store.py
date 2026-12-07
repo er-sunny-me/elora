@@ -33,6 +33,7 @@ from src.memory.cron_timezone import (
     resolve_timezone,
     wall_to_epoch_ms,
 )
+from src.memory.cron_max_runs import is_exhausted, normalize_max_runs
 from src.memory.cron_stagger import (
     apply_stagger_to_next_run,
     normalize_stagger_ms,
@@ -579,6 +580,8 @@ class MemoryVectorStore:
                     active_hours TEXT,
                     timezone TEXT,
                     stagger_ms INTEGER,
+                    max_runs INTEGER,
+                    run_count INTEGER NOT NULL DEFAULT 0,
                     created_at INTEGER NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS cron_runs (
@@ -657,6 +660,21 @@ class MemoryVectorStore:
                 pass
             try:
                 conn.execute("ALTER TABLE cron_jobs ADD COLUMN retry_at INTEGER")
+            except sqlite3.OperationalError:
+                pass
+            # Run budget (Run 105, OpenClaw cron maxRuns 1–100):
+            # nullable INTEGER cap on fires (NULL = unlimited, the old
+            # behaviour — pre-existing rows stay unlimited) and the
+            # spent count (starts 0). Pre-existing DBs gain the columns
+            # with no data loss.
+            try:
+                conn.execute("ALTER TABLE cron_jobs ADD COLUMN max_runs INTEGER")
+            except sqlite3.OperationalError:
+                pass
+            try:
+                conn.execute(
+                    "ALTER TABLE cron_jobs ADD COLUMN run_count INTEGER NOT NULL DEFAULT 0"
+                )
             except sqlite3.OperationalError:
                 pass
             # Last-touch tracking (recall decay): pre-existing DBs gain the
@@ -1154,6 +1172,7 @@ class MemoryVectorStore:
         active_hours: Optional[str] = None,
         timezone: Optional[str] = None,
         stagger_ms: Any = None,
+        max_runs: Any = None,
     ) -> Dict[str, Any]:
         now_ms = int(time.time() * 1000)
         norm_type = _normalize_schedule_type(schedule_type)
@@ -1173,6 +1192,17 @@ class MemoryVectorStore:
                 raise ValueError(
                     "staggerMs must be a non-negative integer number of "
                     "milliseconds (0 = exact, max 3600000)"
+                )
+        # Run budget (Run 105, OpenClaw cron maxRuns): validated here,
+        # before the row exists. None = unlimited (the old behaviour);
+        # a supplied-but-unusable value is refused, like a bad timezone.
+        budget: Optional[int] = None
+        if max_runs is not None:
+            budget = normalize_max_runs(max_runs)
+            if budget is None:
+                raise ValueError(
+                    "maxRuns must be an integer from 1 to 100 "
+                    "(or omitted for unlimited)"
                 )
         next_run = compute_next_run_ms(norm_type, schedule_value, now_ms, timezone=zone)
         # Active-hours window (Run 80, OpenClaw cron activeHours): validated
@@ -1194,8 +1224,8 @@ class MemoryVectorStore:
         with self._lock, self._connect() as conn:
             cur = conn.execute(
                 """
-                INSERT INTO cron_jobs (title, instruction, schedule_type, schedule_value, next_run_at, enabled, auto_execute, action_type, action_target, active_hours, timezone, stagger_ms, created_at)
-                VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO cron_jobs (title, instruction, schedule_type, schedule_value, next_run_at, enabled, auto_execute, action_type, action_target, active_hours, timezone, stagger_ms, max_runs, run_count, created_at)
+                VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, 0, ?)
                 """,
                 (
                     title.strip(),
@@ -1209,6 +1239,7 @@ class MemoryVectorStore:
                     stored_window,
                     zone,
                     stagger,
+                    budget,
                     now_ms,
                 ),
             )
@@ -1254,6 +1285,8 @@ class MemoryVectorStore:
             "activeHours": stored_window,
             "timezone": zone,
             "staggerMs": stagger,
+            "maxRuns": budget,
+            "runCount": 0,
         }
 
     def list_cron_jobs(self, include_disabled: bool = True) -> List[Dict[str, Any]]:
@@ -1303,13 +1336,24 @@ class MemoryVectorStore:
         exactly like a polled failure). A recurring job keeps its
         ``next_run_at`` — a manual run is an extra occurrence, not the
         scheduled one. Returns False when the job does not exist.
+
+        Run 105 (OpenClaw cron maxRuns): a manual run spends one run of
+        the budget too, in the same atomic write — when that was the
+        last run the job retires here (disabled, like a spent one-shot),
+        so the next manual attempt is honestly refused as ``disabled``
+        instead of firing a (max+1)-th time.
         """
         now = now_ms if now_ms is not None else int(time.time() * 1000)
         with self._lock, self._connect() as conn:
             cur = conn.execute(
                 """UPDATE cron_jobs
                    SET last_run_at = ?,
-                       enabled = CASE WHEN schedule_type = 'once' THEN 0 ELSE enabled END
+                       run_count = run_count + 1,
+                       enabled = CASE
+                           WHEN schedule_type = 'once' THEN 0
+                           WHEN max_runs IS NOT NULL
+                                AND run_count + 1 >= max_runs THEN 0
+                           ELSE enabled END
                    WHERE id = ?""",
                 (now, int(job_id)),
             )
@@ -1372,9 +1416,10 @@ class MemoryVectorStore:
         - Only the fields passed change; anything else keeps its
           stored value. ``None`` clears ``active_hours`` /
           ``timezone`` / ``stagger_ms`` (back to "no window" / PC
-          local time / the default stagger window). Any other keyword
-          raises ``TypeError`` — a patch with a misspelled field is
-          refused rather than silently ignored.
+          local time / the default stagger window) and ``max_runs``
+          (back to unlimited). Any other keyword raises ``TypeError``
+          — a patch with a misspelled field is refused rather than
+          silently ignored.
         - Validation is creation's validation (Run 80/82/84) run on
           the *merged* values, before anything is written: the
           schedule must still parse, the timezone must still resolve,
@@ -1393,6 +1438,19 @@ class MemoryVectorStore:
           patch itself sets ``enabled``, which always wins. A paused
           recurring job keeps its pause — only the spent-once case
           resurrects.
+        - Run budget (Run 105, OpenClaw cron maxRuns 1–100): lowering
+          ``max_runs`` onto the count already run retires the job at
+          update time (disabled), unless the patch explicitly sets
+          ``enabled`` — explicit wins, and the poll retires it before
+          any fresh occurrence can fire. A retry pending for the final
+          occurrence is the one exception: the occurrence was already
+          counted, and disabling the job would swallow its re-attempt
+          — the poll retires the job after the retry fires. Raising
+          the budget above the count (or clearing it) on a job that
+          retired on its budget resumes it, unless the patch
+          explicitly sets ``enabled``; a spent one-shot is not resumed
+          by a budget change alone — it still needs a reschedule to a
+          future time.
         - A patch that changes nothing effective returns the current
           job with ``changed == []`` and fires no event. A missing job
           returns ``None`` and fires nothing.
@@ -1413,6 +1471,7 @@ class MemoryVectorStore:
             "title", "instruction", "schedule_type", "schedule_value",
             "auto_execute", "action_type", "action_target",
             "active_hours", "timezone", "stagger_ms", "enabled",
+            "max_runs",
         }
         unknown = sorted(set(fields) - allowed)
         if unknown:
@@ -1479,6 +1538,18 @@ class MemoryVectorStore:
                         "staggerMs must be a non-negative integer number of "
                         "milliseconds (0 = exact, max 3600000)"
                     )
+            # Run budget (Run 105, OpenClaw cron maxRuns 1–100): the
+            # merged value is validated like creation's; None clears
+            # back to unlimited.
+            raw_budget = _pick("max_runs", cur["max_runs"])
+            budget: Optional[int] = None
+            if raw_budget is not None:
+                budget = normalize_max_runs(raw_budget)
+                if budget is None:
+                    raise ValueError(
+                        "maxRuns must be an integer from 1 to 100 "
+                        "(or null for unlimited)"
+                    )
             # The merged schedule must still parse, and (like creation) a
             # job with an active-hours window must still be able to reach
             # it — otherwise the patch would build a job that never fires.
@@ -1508,6 +1579,7 @@ class MemoryVectorStore:
                 "active_hours": stored_window,
                 "timezone": zone,
                 "stagger_ms": stagger,
+                "max_runs": budget,
                 "enabled": 1 if enabled else 0,
             }
             api_names = {
@@ -1521,6 +1593,7 @@ class MemoryVectorStore:
                 "active_hours": "activeHours",
                 "timezone": "timezone",
                 "stagger_ms": "staggerMs",
+                "max_runs": "maxRuns",
                 "enabled": "enabled",
             }
             changed = [
@@ -1528,7 +1601,8 @@ class MemoryVectorStore:
                 for col in (
                     "title", "instruction", "schedule_type", "schedule_value",
                     "auto_execute", "action_type", "action_target",
-                    "active_hours", "timezone", "stagger_ms", "enabled",
+                    "active_hours", "timezone", "stagger_ms", "max_runs",
+                    "enabled",
                 )
                 if new_values[col] != cur[col]
             ]
@@ -1563,6 +1637,51 @@ class MemoryVectorStore:
                 if "enabled" not in changed:
                     changed.append("enabled")
 
+            # Run budget (Run 105, OpenClaw cron maxRuns): the merged
+            # budget decides whether the job may still fire. Lowering
+            # it onto the count already run retires the job now —
+            # unless the patch explicitly sets enabled (explicit wins,
+            # and the poll retires it before any fresh occurrence can
+            # fire). Raising it above the count — or clearing it — on
+            # a job that retired on its budget resumes it, but only
+            # when it still has a future occurrence: a spent one-shot
+            # is not resurrected by a budget change alone (that needs
+            # the reschedule rule above, which just ran).
+            was_exhausted = (
+                cur["max_runs"] is not None
+                and cur["run_count"] >= cur["max_runs"]
+            )
+            now_exhausted = (
+                budget is not None and cur["run_count"] >= budget
+            )
+            has_future_run = not (stype == "once" and next_run <= now_ms)
+            # A retry pending for the final occurrence is the one
+            # exception to retiring here: the occurrence was already
+            # counted, and the retry is its re-attempt — disabling the
+            # job now would swallow it. The poll retires the job after
+            # the retry fires (or fails for the last time).
+            retry_pending = cur["retry_at"] is not None
+            if (
+                now_exhausted
+                and "enabled" not in fields
+                and not retry_pending
+            ):
+                new_values["enabled"] = 0
+                enabled = False
+            elif (
+                was_exhausted
+                and not now_exhausted
+                and has_future_run
+                and "enabled" not in fields
+            ):
+                new_values["enabled"] = 1
+                enabled = True
+            if (
+                new_values["enabled"] != cur["enabled"]
+                and "enabled" not in changed
+            ):
+                changed.append("enabled")
+
             if not changed:
                 # Nothing effective changed — return the current job, no
                 # write, no event. (A no-op patch is not an update.)
@@ -1577,6 +1696,8 @@ class MemoryVectorStore:
                     "activeHours": cur["active_hours"],
                     "timezone": cur["timezone"],
                     "staggerMs": cur["stagger_ms"],
+                    "maxRuns": cur["max_runs"],
+                    "runCount": cur["run_count"],
                     "changed": [],
                 }
 
@@ -1608,6 +1729,8 @@ class MemoryVectorStore:
             extra["timezone"] = zone
         if "staggerMs" in changed:
             extra["staggerMs"] = stagger
+        if "maxRuns" in changed:
+            extra["maxRuns"] = budget
         if "enabled" in changed:
             extra["enabled"] = bool(enabled)
         self._emit_cron_event(
@@ -1625,6 +1748,8 @@ class MemoryVectorStore:
             "activeHours": updated["active_hours"],
             "timezone": updated["timezone"],
             "staggerMs": updated["stagger_ms"],
+            "maxRuns": updated["max_runs"],
+            "runCount": updated["run_count"],
             "changed": sorted(changed),
         }
 
@@ -1805,6 +1930,15 @@ class MemoryVectorStore:
         recurring job is already enabled, so its flag is untouched. Returns
         the new retry count, or ``None`` when the job no longer exists
         (deleted between poll and failure).
+
+        Run 105 (OpenClaw cron maxRuns): the same re-enable applies to
+        a job whose budget was spent by the claim that fired it — the
+        claim retired it, so without this the retry of its final
+        occurrence could never be polled and would be silently lost.
+        A job the owner paused mid-trigger is NOT re-enabled: its
+        count is still below its budget, so the ``ELSE enabled`` arm
+        keeps the pause, and the retry stays swallowed by the pause
+        (the same as before this run).
         """
         now = now_ms if now_ms is not None else int(time.time() * 1000)
         try:
@@ -1818,7 +1952,10 @@ class MemoryVectorStore:
                 """UPDATE cron_jobs
                    SET retry_count = retry_count + 1,
                        retry_at = ?,
-                       enabled = CASE WHEN schedule_type = 'once' THEN 1 ELSE enabled END
+                       enabled = CASE WHEN schedule_type = 'once' THEN 1
+                                      WHEN max_runs IS NOT NULL
+                                           AND run_count >= max_runs THEN 1
+                                      ELSE enabled END
                    WHERE id = ?""",
                 (now + delay, int(job_id)),
             )
@@ -1875,7 +2012,6 @@ class MemoryVectorStore:
             ).fetchall()
             due: List[Dict[str, Any]] = []
             for r in rows:
-                due.append(dict(r))
                 stype = r["schedule_type"]
                 retry_due = r["retry_at"] is not None and r["retry_at"] <= now
                 # A once job's next_run_at stays in the past forever after
@@ -1884,10 +2020,56 @@ class MemoryVectorStore:
                 # once job with a due retry IS the retry. For recurring
                 # jobs, a due retry is a retry only while the next
                 # occurrence is still in the future; otherwise the fresh
-                # occurrence subsumes it (see below).
-                is_retry_poll = retry_due and (
-                    stype == "once" or r["next_run_at"] > now
+                # occurrence subsumes it (see below). A job whose budget
+                # is spent (Run 105) is the third case: the exhausting
+                # claim deliberately leaves next_run_at where it was, so
+                # a stale past value can never mean a fresh occurrence
+                # for it either — any due retry of an exhausted job IS
+                # its retry (its only remaining fire).
+                max_runs = (
+                    r["max_runs"] if "max_runs" in r.keys() else None
                 )
+                run_count = (
+                    r["run_count"] if "run_count" in r.keys() else 0
+                )
+                is_retry_poll = retry_due and (
+                    stype == "once"
+                    or r["next_run_at"] > now
+                    or is_exhausted(run_count, max_runs)
+                )
+                # Run budget (Run 105, OpenClaw cron maxRuns): a job
+                # whose spent count already reached its budget never
+                # fires again — retire it here (disabled, like a spent
+                # one-shot) instead of handing it to the loop. This is
+                # purely defensive: the claim below retires atomically
+                # with the increment, and update_cron_job retires when
+                # the budget is lowered onto the count, so an enabled
+                # job can only reach this state through a hand-edited
+                # row or a retry that re-enabled an exhausted job whose
+                # final occurrence then succeeded. A due retry is the
+                # one exception — it is the same occurrence's re-attempt,
+                # already counted at its fresh claim, so it still fires.
+                if (
+                    not is_retry_poll
+                    and is_exhausted(run_count, max_runs)
+                ):
+                    logger.info(
+                        "cron job retired: run budget spent (%s/%s runs) "
+                        "(job id=%s title=%r)",
+                        run_count,
+                        max_runs,
+                        r["id"],
+                        r["title"],
+                    )
+                    conn.execute(
+                        """UPDATE cron_jobs
+                           SET enabled = 0, last_run_at = ?,
+                               retry_count = 0, retry_at = NULL
+                           WHERE id = ?""",
+                        (now, r["id"]),
+                    )
+                    continue
+                due.append(dict(r))
                 if is_retry_poll:
                     # Retry poll (Run 81): this is the same failed
                     # occurrence, not a new one — consume the retry slot
@@ -1908,10 +2090,37 @@ class MemoryVectorStore:
                         (now, r["id"]),
                     )
                 elif stype == "once":
+                    # Run budget (Run 105): the claim spends one run,
+                    # in the same write as the disable.
+                    due[-1]["run_count"] = run_count + 1
                     conn.execute(
-                        "UPDATE cron_jobs SET enabled = 0, last_run_at = ? WHERE id = ?",
+                        "UPDATE cron_jobs SET enabled = 0, last_run_at = ?, run_count = run_count + 1 WHERE id = ?",
                         (now, r["id"]),
                     )
+                elif is_exhausted(run_count + 1, max_runs):
+                    # Run budget (Run 105): this claim spends the last
+                    # run of the budget — the job retires here, disabled
+                    # like a spent one-shot, and next_run_at is left
+                    # alone (there is no next occurrence) instead of
+                    # advancing it onto a dead job.
+                    due[-1]["run_count"] = run_count + 1
+                    conn.execute(
+                        """UPDATE cron_jobs
+                           SET enabled = 0, last_run_at = ?,
+                               run_count = run_count + 1
+                           WHERE id = ?""",
+                        (now, r["id"]),
+                    )
+                    if retry_due:
+                        # Same subsumption as the fresh-claim branch
+                        # below: the stale retry belongs to an older
+                        # occurrence of a job that is now dead.
+                        due[-1]["retry_count"] = 0
+                        due[-1]["retry_at"] = None
+                        conn.execute(
+                            "UPDATE cron_jobs SET retry_count = 0, retry_at = NULL WHERE id = ?",
+                            (r["id"],),
+                        )
                 else:
                     try:
                         nxt = compute_next_run_ms(
@@ -1927,9 +2136,13 @@ class MemoryVectorStore:
                             stagger_ms=r["stagger_ms"] if "stagger_ms" in r.keys() else None,
                         )
                         conn.execute(
-                            "UPDATE cron_jobs SET next_run_at = ?, last_run_at = ? WHERE id = ?",
+                            "UPDATE cron_jobs SET next_run_at = ?, last_run_at = ?, run_count = run_count + 1 WHERE id = ?",
                             (nxt, now, r["id"]),
                         )
+                        # Run budget (Run 105): the fresh claim spends
+                        # one run; the dict the loop fires from carries
+                        # the spent count.
+                        due[-1]["run_count"] = run_count + 1
                     except Exception:
                         conn.execute(
                             "UPDATE cron_jobs SET enabled = 0, last_run_at = ? WHERE id = ?",

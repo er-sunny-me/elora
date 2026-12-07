@@ -3823,6 +3823,7 @@ def make_http_handler(backend: RosePcBackend):
                 active_hours = str(body.get("activeHours") or "").strip() or None
                 timezone = str(body.get("timezone") or "").strip() or None
                 stagger_ms = body.get("staggerMs")
+                max_runs = body.get("maxRuns")
                 try:
                     res = backend.memory_store.create_cron_job(
                         title=title,
@@ -3835,6 +3836,7 @@ def make_http_handler(backend: RosePcBackend):
                         active_hours=active_hours,
                         timezone=timezone,
                         stagger_ms=stagger_ms,
+                        max_runs=max_runs,
                     )
                     backend._broadcast({"type": "data_changed"})
                     self._send_json(200, res)
@@ -4112,6 +4114,7 @@ def make_http_handler(backend: RosePcBackend):
                     "activeHours": "active_hours",
                     "timezone": "timezone",
                     "staggerMs": "stagger_ms",
+                    "maxRuns": "max_runs",
                     "enabled": "enabled",
                 }
                 unknown = sorted(set(body) - set(api_to_store))

@@ -3,6 +3,7 @@ import { Calendar, CircleDot, Clock, Database, FileText, FolderSearch, Pause, Pe
 import { api } from "../api";
 import { QUEUE_BADGE_POLL_MS, mergeQueueBadges, queueBadgeText } from "../cronQueue";
 import { createStaggerMs, formatStaggerLabel, parseStaggerMinutes, staggerInputValue } from "../cronStagger";
+import { createMaxRuns, formatMaxRunsLabel, maxRunsInputValue, parseMaxRuns } from "../cronMaxRuns";
 import type { CronJobItem, CronManualQueue, MacrosOverview, MemoryFilesOverview, MemoryItem, RagHit, RagStatus, UiMode } from "../types";
 
 type MemoryFileTab = "identity" | "memory" | "soul";
@@ -44,6 +45,11 @@ export function MemoryCronPanel({
   // the Run 100 edit form; blank omits the key on create (the edit
   // form sends null to clear, a new job has nothing to clear).
   const [cronStagger, setCronStagger] = useState("");
+  // Run 105 — run budget for the job being created, as typed:
+  // blank = unlimited, otherwise a whole number 1–100. Same helpers
+  // as the stagger field; blank omits the key on create (the edit
+  // form sends null to clear, a new job has nothing to clear).
+  const [cronMaxRuns, setCronMaxRuns] = useState("");
   const [macroName, setMacroName] = useState("");
   const [macroBusy, setMacroBusy] = useState("");
   const [ragQuery, setRagQuery] = useState("");
@@ -121,6 +127,14 @@ export function MemoryCronPanel({
       onToast("error", stagger.error);
       return;
     }
+    // Run 105 — max runs: parse first, so a bad value stops the
+    // create with a toast instead of failing the whole POST on the
+    // backend (same rule as the stagger field above).
+    const budget = createMaxRuns(cronMaxRuns);
+    if (!budget.ok) {
+      onToast("error", budget.error);
+      return;
+    }
     try {
       await api.addCronJob({
         title,
@@ -129,9 +143,11 @@ export function MemoryCronPanel({
         scheduleValue: cronVal.trim() || "10m",
         autoExecute: cronAuto,
         ...(stagger.staggerMs !== undefined ? { staggerMs: stagger.staggerMs } : {}),
+        ...(budget.maxRuns !== undefined ? { maxRuns: budget.maxRuns } : {}),
       });
       setCronTitle("");
       setCronStagger("");
+      setCronMaxRuns("");
       await onRefresh(memInput);
       onToast("info", `Scheduled: ${title}`);
     } catch (e) {
@@ -246,6 +262,10 @@ export function MemoryCronPanel({
   // staggerInputValue; compared as a string on save, so an untouched
   // field never rewrites the stored value.
   const [editStagger, setEditStagger] = useState("");
+  // Run 105 — run budget, as typed: blank = unlimited. Prefilled
+  // from the stored value via maxRunsInputValue; compared as a
+  // string on save, so an untouched field never rewrites it.
+  const [editMaxRuns, setEditMaxRuns] = useState("");
   const [cronSaving, setCronSaving] = useState(0);
 
   const startEditCron = (j: CronJobItem) => {
@@ -258,6 +278,7 @@ export function MemoryCronPanel({
     setEditTz(j.timezone ?? "");
     setEditHours(j.active_hours ?? "");
     setEditStagger(staggerInputValue(j.stagger_ms));
+    setEditMaxRuns(maxRunsInputValue(j.max_runs));
   };
 
   const handleSaveCronEdit = async (j: CronJobItem) => {
@@ -297,6 +318,17 @@ export function MemoryCronPanel({
         return;
       }
       patch.staggerMs = parsed.staggerMs;
+    }
+    // Run 105 — max runs: parse first, same toast-before-save rule
+    // as stagger. String comparison against the prefill: an untouched
+    // field sends nothing; blank clears back to unlimited (null).
+    if (editMaxRuns !== maxRunsInputValue(j.max_runs)) {
+      const parsed = parseMaxRuns(editMaxRuns);
+      if (!parsed.ok) {
+        onToast("error", parsed.error);
+        return;
+      }
+      patch.maxRuns = parsed.maxRuns;
     }
     if (Object.keys(patch).length === 0) {
       setEditingCronId(null);
@@ -785,6 +817,19 @@ export function MemoryCronPanel({
             aria-label="Stagger in minutes"
             inputMode="decimal"
           />
+          {/* Run 105 — run budget for the new job: blank = unlimited,
+              a whole number 1–100 caps the total fires, then the job
+              disables itself. A bad value stops the create with a
+              toast — nothing is sent. */}
+          <input
+            className="field"
+            style={{ flex: 1, minWidth: 200 }}
+            value={cronMaxRuns}
+            onChange={(e) => setCronMaxRuns(e.target.value)}
+            placeholder="Max runs, 1–100 (blank = unlimited)"
+            aria-label="Max runs"
+            inputMode="numeric"
+          />
         </div>
 
         <div className="list-stack">
@@ -863,6 +908,16 @@ export function MemoryCronPanel({
                   {j.stagger_ms !== null && j.stagger_ms !== undefined && (
                     <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>
                       Stagger · {formatStaggerLabel(j.stagger_ms)}
+                    </div>
+                  )}
+                  {/* Run 105 — run budget, when set: "Runs 2/5" while
+                      it still has runs left, "Completed · 5/5 runs"
+                      once the budget is spent (the job is disabled by
+                      then — this line says why it stopped). A job
+                      without a budget shows nothing here. */}
+                  {j.max_runs !== null && j.max_runs !== undefined && (
+                    <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>
+                      {formatMaxRunsLabel(j.max_runs, j.run_count ?? 0)}
                     </div>
                   )}
                 </div>
@@ -982,6 +1037,20 @@ export function MemoryCronPanel({
                       placeholder="Stagger in minutes, 0 = exact (blank = default 5 min)"
                       aria-label="Stagger in minutes"
                       inputMode="decimal"
+                    />
+                    {/* Run 105 — run budget: blank = unlimited, a
+                        whole number 1–100 caps the total fires
+                        (scheduled + manual), then the job disables
+                        itself. Raising it above the spent count on a
+                        job that stopped on its budget starts it again. */}
+                    <input
+                      className="field"
+                      style={{ flex: 1, minWidth: 140 }}
+                      value={editMaxRuns}
+                      onChange={(e) => setEditMaxRuns(e.target.value)}
+                      placeholder="Max runs, 1–100 (blank = unlimited)"
+                      aria-label="Max runs"
+                      inputMode="numeric"
                     />
                   </div>
                   <div style={{ display: "flex", gap: 8 }}>

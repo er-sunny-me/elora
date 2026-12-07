@@ -133,6 +133,9 @@ export const api = {
   // (0 = exact); omitted entirely when the create input is blank,
   // so the backend default window applies. The backend validates it
   // in create_cron_job and refuses a bad value with a 400.
+  // Run 105 — maxRuns joins it the same way (OpenClaw maxRuns
+  // 1–100): omitted when the create input is blank, so the job is
+  // unlimited; the backend validates it the same way.
   addCronJob: (payload: {
     title: string;
     instruction: string;
@@ -140,6 +143,7 @@ export const api = {
     scheduleValue: string;
     autoExecute: boolean;
     staggerMs?: number;
+    maxRuns?: number;
   }) =>
     requestJson<{ ok: boolean; id?: number }>("/api/cron", {
       method: "POST",
@@ -201,6 +205,8 @@ export const api = {
   // so a bad schedule/timezone/window surfaces as the toast message.
   // Run 100 — staggerMs joined the patch: the edit form sends it in
   // milliseconds (0 = exact), null clears back to the default window.
+  // Run 105 — maxRuns joined it the same way: a whole number 1–100,
+  // null clears back to unlimited.
   updateCronJob: (id: number, patch: {
     title?: string;
     instruction?: string;
@@ -210,6 +216,7 @@ export const api = {
     activeHours?: string | null;
     timezone?: string | null;
     staggerMs?: number | null;
+    maxRuns?: number | null;
   }) =>
     requestJson<CronJobItem & { changed?: string[] }>(`/api/cron/${id}`, {
       method: "PUT",
