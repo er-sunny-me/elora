@@ -41,6 +41,9 @@ export function App() {
   });
   const [tab, setTab] = useState<ActiveTab>("voice");
   const [showProviderDrawer, setShowProviderDrawer] = useState(false);
+  const [onboardingKey, setOnboardingKey] = useState("");
+  const [onboardingBusy, setOnboardingBusy] = useState(false);
+  const [onboardingDismissed, setOnboardingDismissed] = useState(false);
 
   const {
     wsConnected,
@@ -227,6 +230,88 @@ export function App() {
       </button>
     </>
   );
+
+  const showOnboarding = wsConnected && !settings.api_key?.trim() && !envSources?.api_key && !onboardingDismissed;
+
+  const handleQuickSaveKey = async () => {
+    const trimmed = onboardingKey.trim();
+    if (!trimmed) {
+      pushToast("warn", "Paste your Gemini API Key first.");
+      return;
+    }
+    setOnboardingBusy(true);
+    try {
+      const res = await api.saveSettings({ ...settings, api_key: trimmed });
+      setSettings(res.settings);
+      setOnboardingKey("");
+      pushToast("info", "Gemini API Key saved! Tap Start / Ask Rose to begin.");
+    } catch (e) {
+      pushToast("error", e instanceof Error ? e.message : String(e));
+    } finally {
+      setOnboardingBusy(false);
+    }
+  };
+
+  const onboardingBanner = showOnboarding ? (
+    <div
+      className="panel"
+      style={{
+        marginBottom: 12,
+        padding: "12px 16px",
+        border: "1px solid rgba(56, 189, 248, 0.45)",
+        background: "rgba(14, 24, 42, 0.86)",
+        display: "flex",
+        alignItems: "center",
+        gap: 10,
+        flexWrap: "wrap",
+      }}
+    >
+      <KeyRound size={16} color="#38bdf8" />
+      <div style={{ flex: "1 1 240px", fontSize: 13 }}>
+        <strong style={{ color: "#e0f2fe" }}>First-Run Quick Setup:</strong>{" "}
+        <span style={{ color: "var(--text-muted)" }}>
+          Paste your{" "}
+          <a
+            href="https://aistudio.google.com/apikey"
+            target="_blank"
+            rel="noreferrer"
+            style={{ color: "#38bdf8" }}
+          >
+            Gemini API Key
+          </a>{" "}
+          to enable Voice Live &amp; AI tools.
+        </span>
+      </div>
+      <input
+        type="password"
+        className="field"
+        style={{ flex: "1 1 220px", maxWidth: 320 }}
+        value={onboardingKey}
+        onChange={(e) => setOnboardingKey(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") void handleQuickSaveKey();
+        }}
+        placeholder="AIza... (saved encrypted in Rose_AI_Workspace)"
+      />
+      <button
+        type="button"
+        className="btn btn-primary"
+        disabled={onboardingBusy}
+        onClick={() => void handleQuickSaveKey()}
+      >
+        {onboardingBusy ? "Saving..." : "Save & Start"}
+      </button>
+      <button
+        type="button"
+        className="btn btn-ghost"
+        style={{ padding: "5px 8px" }}
+        onClick={() => setOnboardingDismissed(true)}
+        title="Dismiss for now"
+      >
+        <X size={13} />
+      </button>
+    </div>
+  ) : null;
 
   const mainViews = (
     <>
@@ -508,7 +593,10 @@ export function App() {
             </div>
           )}
 
-          <main className="simple-main">{mainViews}</main>
+          <main className="simple-main">
+            {onboardingBanner}
+            {mainViews}
+          </main>
         </div>
 
         {toasts.length > 0 && (
@@ -688,7 +776,10 @@ export function App() {
         </div>
       )}
 
-      <main className="main-content">{mainViews}</main>
+      <main className="main-content">
+        {onboardingBanner}
+        {mainViews}
+      </main>
 
       {toasts.length > 0 && (
         <div className="toast-stack" aria-live="polite">

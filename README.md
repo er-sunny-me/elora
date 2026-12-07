@@ -238,6 +238,18 @@ flowchart TD
 
 ## Quick Start (Windows)
 
+### Option A: One-Click Install (Recommended)
+
+Run **one command** in Windows PowerShell (no Node.js required; auto-installs Python 3.11 via `winget` if missing, sets up `.venv`, creates Desktop & Start Menu **`Elora AI`** shortcuts with system tray support, and launches Elora):
+
+```powershell
+irm https://raw.githubusercontent.com/er-sunny-me/elora/main/scripts/install.ps1 | iex
+```
+
+Or if you already cloned/downloaded this folder, simply double-click **`Install_Elora.bat`**.
+
+### Option B: Manual Developer Setup
+
 1. **Clone the repository**
 
    ```bat

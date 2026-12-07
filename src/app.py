@@ -11,6 +11,7 @@ import logging
 import mimetypes
 import os
 import socket
+import sys
 import threading
 import tempfile
 import time
@@ -4474,11 +4475,33 @@ def _is_already_running(port: int) -> bool:
         return False
 
 
+def _ensure_stdio_streams() -> None:
+    """Redirect None stdout/stderr when launched silently via pythonw.exe."""
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    try:
+        logs_dir = get_workspace_paths()["agent_logs_dir"]
+        os.makedirs(logs_dir, exist_ok=True)
+        log_file = open(os.path.join(logs_dir, "elora_runtime.log"), "a", encoding="utf-8", errors="replace")
+        if sys.stdout is None:
+            sys.stdout = log_file
+        if sys.stderr is None:
+            sys.stderr = log_file
+    except Exception:
+        devnull = open(os.devnull, "w", encoding="utf-8")
+        if sys.stdout is None:
+            sys.stdout = devnull
+        if sys.stderr is None:
+            sys.stderr = devnull
+
+
 def main() -> None:
+    _ensure_stdio_streams()
     parser = argparse.ArgumentParser(description="Rose PC Web Agent")
     parser.add_argument("--port", type=int, default=DEFAULT_HTTP_PORT)
     parser.add_argument("--ws-port", type=int, default=DEFAULT_WS_PORT)
     parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument("--tray", action="store_true", help="Show Windows system tray icon for silent desktop app mode")
     args = parser.parse_args()
 
     url = f"http://127.0.0.1:{args.port}"
@@ -4500,6 +4523,22 @@ def main() -> None:
 
     httpd = ThreadingHTTPServer(("127.0.0.1", args.port), make_http_handler(backend))
     print(f"Rose PC Web Agent running at {url} (WS: ws://127.0.0.1:{args.ws_port})")
+
+    tray = None
+    if args.tray:
+        try:
+            from src.integrations.tray_icon import EloraTrayIcon
+
+            tray = EloraTrayIcon(
+                dashboard_url=url,
+                on_toggle_hud=lambda: backend.desktop_hud.toggle(),
+                on_toggle_voice=lambda: backend.toggle_voice_from_hud(),
+                on_quit=lambda: httpd.shutdown(),
+            )
+            tray.start()
+        except Exception:
+            tray = None
+
     if not args.no_browser:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
 
@@ -4508,6 +4547,8 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        if tray is not None:
+            tray.stop()
         backend.stop_all()
         httpd.server_close()
 
