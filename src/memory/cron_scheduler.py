@@ -527,19 +527,22 @@ class PcCronScheduler:
             return {"jobId": jid, "runningRunId": state["runningRunId"], "queued": queued}
 
     def get_all_manual_queues(self) -> Dict[int, Dict[str, Any]]:
-        """Live queue state for every job with waiting manual runs (Run 96).
+        """Live queue state for every job with a firing or waiting manual run.
 
-        ``{jobId: {"jobId", "runningRunId", "queued": [{runId,
-        queuePosition, runsAhead, createdAtMs}]}}`` — the same shape
-        ``get_job_manual_queue`` returns for one job, for all jobs at
-        once, so the dashboard's queue badges need one GET instead of
-        one per job per sweep (Run 95 limitation (73)). Only jobs with
-        at least one waiting run appear: a firing-only job has no
-        badge to show, and a job that left the list (deleted) never
-        appears. Like the per-job read this is live-only — positions
-        are computed from the in-memory records at read time, never
-        stored. One lock hold snapshots the active records; the store
-        lookups for still-existing jobs happen outside it.
+        Run 96 (extended Run 98): ``{jobId: {"jobId", "runningRunId",
+        "queued": [{runId, queuePosition, runsAhead, createdAtMs}]}}`` —
+        the same shape ``get_job_manual_queue`` returns for one job, for
+        all jobs at once, so the dashboard's queue badges need one GET
+        instead of one per job per sweep (Run 95 limitation (73)). A
+        firing-only job appears too, with ``runningRunId`` set and
+        ``queued`` empty — its card badge says "Running…" (Run 98, Run
+        95 limitation (74)); before Run 98 only jobs with at least one
+        waiting run appeared, so a run the agent tool enqueued was
+        invisible while it fired. A job that left the list (deleted)
+        never appears. Like the per-job read this is live-only —
+        positions are computed from the in-memory records at read time,
+        never stored. One lock hold snapshots the active records; the
+        store lookups for still-existing jobs happen outside it.
         """
         with self._manual_runs_lock:
             snapshot = [
@@ -575,8 +578,11 @@ class PcCronScheduler:
                         "createdAtMs": record.get("createdAtMs"),
                     }
                 )
-            if not queued:
-                continue
+            # Run 98 — no "waiting only" gate: a firing-only job
+            # appears with runningRunId set and queued [], so its card
+            # badge can say "Running…" (Run 95 limitation (74)). A
+            # job with nothing firing or waiting never reaches here —
+            # the snapshot above only holds running/queued records.
             out[jid] = {"jobId": jid, "runningRunId": running_run_id, "queued": queued}
         return out
 

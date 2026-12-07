@@ -6,11 +6,12 @@ job list. OpenClaw has no batched read at all (it has no per-job
 queue view in the first place — see Run 94), so this endpoint is
 Elora-only: ``get_all_manual_queues`` returns one map
 ``{jobId: {jobId, runningRunId, queued: [...]}}`` with the same entry
-shape ``get_job_manual_queue`` returns for one job. Only jobs with
-at least one waiting run appear — a firing-only job has no badge to
-show, and a deleted job never appears. Positions are live-only,
-computed from the in-memory records at read time, never stored.
-The HTTP handler is not tested here — the backend cannot be
+shape ``get_job_manual_queue`` returns for one job. Jobs with a
+firing or waiting run appear — a firing-only job shows with
+``runningRunId`` set and ``queued`` empty (Run 98: its card badge
+says "Running…"); a deleted job never appears. Positions are
+live-only, computed from the in-memory records at read time, never
+stored. The HTTP handler is not tested here — the backend cannot be
 constructed on this Linux box without PortAudio (Run 87 limitation
 (51) class) — it is code-reviewed, like Runs 88–95.
 """
@@ -205,7 +206,13 @@ class TestManualRunQueuesBatched(unittest.TestCase):
                         sched.wait_for_manual_run(run["runId"], timeout_sec=5.0)
                     )
 
-    def test_running_only_job_is_absent(self):
+    def test_running_only_job_appears_with_empty_queue(self):
+        # Run 98 (Run 95 limitation (74)): a firing-only job now
+        # appears in the batched map — before, only jobs with waiting
+        # runs did, so a run the agent tool enqueued was invisible
+        # while it fired. Deliberate behaviour change, not a weakened
+        # test: the old test pinned the absence, this one pins the
+        # presence (same entry shape as the per-job read).
         with tempfile.TemporaryDirectory() as tmp:
             store = self._store(tmp)
             res = self._due_daily(store)
@@ -221,8 +228,16 @@ class TestManualRunQueuesBatched(unittest.TestCase):
                     == "running"
                 )
             )
-            # Firing, nothing waiting: no badge to show.
-            self.assertEqual(sched.get_all_manual_queues(), {})
+            # Firing, nothing waiting: the job appears with its
+            # running run id and an empty queue — the card badge says
+            # "Running…".
+            queues = sched.get_all_manual_queues()
+            self.assertEqual(list(queues.keys()), [res["id"]])
+            entry = queues[res["id"]]
+            self.assertEqual(entry["jobId"], res["id"])
+            self.assertEqual(entry["runningRunId"], first["runId"])
+            self.assertEqual(entry["queued"], [])
+            self.assertEqual(entry, sched.get_job_manual_queue(res["id"]))
             release.set()
             self.assertIsNotNone(
                 sched.wait_for_manual_run(first["runId"], timeout_sec=5.0)

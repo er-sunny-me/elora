@@ -146,17 +146,19 @@ export function MemoryCronPanel({
     waiting: number;
   } | null>(null);
 
-  // Run 95 — queue badges for EVERY job's waiting manual runs
-  // (Run 94 limitation (72)): the note above only follows the run
-  // the dashboard itself started, so a run enqueued by the agent
+  // Run 95 — queue badges for EVERY job's firing or waiting manual
+  // runs (Run 94 limitation (72)): the note above only follows the
+  // run the dashboard itself started, so a run enqueued by the agent
   // tool was invisible on its card. This map holds the live queue
   // (GET /api/cron/queues, Run 96 batched endpoint — one GET for
-  // every job, replacing Run 95's one-GET-per-job sweep) for each
-  // job that currently has runs waiting, polled every 5s; a job with
-  // nothing waiting has no entry. The merge keeps a badge on a
-  // failed poll (no flicker) and drops it when the queue empties or
-  // the job leaves the list. Polling pauses while the tab is hidden
-  // and resumes with an immediate sweep when it comes back.
+  // every job, replacing Run 95's one-GET-per-job sweep) for each job
+  // that currently has a run firing or waiting, polled every 5s; a
+  // job with nothing firing or waiting has no entry. Run 98: a
+  // firing-only job shows "Running…" (before, only waiting runs had
+  // a badge). The merge keeps a badge on a failed poll (no flicker)
+  // and drops it when the queue empties or the job leaves the list.
+  // Polling pauses while the tab is hidden and resumes with an
+  // immediate sweep when it comes back.
   const [cronQueueBadges, setCronQueueBadges] = useState<Record<number, CronManualQueue>>({});
 
   useEffect(() => {
@@ -176,9 +178,9 @@ export function MemoryCronPanel({
       try {
         // Run 96 — one batched GET for every job's queue (Run 95
         // did one GET per job). A job absent from the map has
-        // nothing waiting, so its badge drops; a job that left the
-        // list is not in `results` at all, so the merge drops it
-        // too. A failed sweep never reaches setState, so every
+        // nothing firing or waiting, so its badge drops; a job that
+        // left the list is not in `results` at all, so the merge drops
+        // it too. A failed sweep never reaches setState, so every
         // previous badge stays — a transient backend blip must not
         // flicker real queues off the cards; the next tick retries.
         const res = await api.getCronJobQueues();
@@ -740,10 +742,14 @@ export function MemoryCronPanel({
               // Run 95 — this job's queue badge text, computed once:
               // the dashboard's own queue note (below) wins while it
               // is following a run of this job; otherwise the polled
-              // badge from GET /api/cron/<id>/queue.
+              // badge from GET /api/cron/queues. Run 98 — a firing
+              // run of this dashboard is the same exception: its
+              // Run-now button already spins, so `ownRunFiring`
+              // hides the "Running…" badge (a queued run behind it
+              // still shows "Queued · N waiting").
               const queueBadge =
                 !cronQueueNote || cronQueueNote.id !== j.id
-                  ? queueBadgeText(cronQueueBadges[j.id])
+                  ? queueBadgeText(cronQueueBadges[j.id], cronRunning === j.id)
                   : null;
               return (
               <div key={j.id} style={{ display: "flex", flexDirection: "column", gap: 8 }}>
@@ -778,12 +784,15 @@ export function MemoryCronPanel({
                       {cronQueueNote.ahead} run{cronQueueNote.ahead === 1 ? "" : "s"} ahead)
                     </div>
                   )}
-                  {/* Run 95 — queue badge: waiting manual runs on this
-                      job, whoever enqueued them (dashboard Run-now or
-                      the agent tool). Null while the dashboard's own
-                      queue note above is showing for this job — that
-                      note names the dashboard run's own position, so
-                      the two would say the same queue twice. */}
+                  {/* Run 95 — queue badge: firing or waiting manual
+                      runs on this job, whoever enqueued them
+                      (dashboard Run-now or the agent tool). Null
+                      while the dashboard's own queue note above is
+                      showing for this job — that note names the
+                      dashboard run's own position, so the two would
+                      say the same queue twice — and null for the
+                      dashboard's own firing run, whose Run-now button
+                      already spins (Run 98). */}
                   {queueBadge !== null && (
                     <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>
                       {queueBadge}
