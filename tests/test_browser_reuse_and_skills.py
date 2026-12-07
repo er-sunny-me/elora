@@ -121,6 +121,89 @@ class TestChromeTabReuseAndAntiSpam(unittest.TestCase):
             self.assertEqual(out["lines"][0]["cx"], 450)
             self.assertEqual(out["lines"][0]["cy"], 130)
 
+    def test_browser_fill_refuses_fake_verified_when_text_not_observed(self):
+        bp = BrowserProvider(profile_getter=lambda: "Profile 1", headed_getter=lambda: True)
+        bp.chrome_exe = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+        ctrl = PcController(lambda: False, lambda _: None, browser_provider=bp)
+
+        same_thumb = b"\x80" * (96 * 54)
+        with patch.object(bp, "should_use_same_chrome_direct", return_value=True), patch.object(
+            ctrl, "_focus_chrome_window", return_value=True
+        ), patch.object(
+            ctrl, "_capture_screen_thumb", return_value=same_thumb
+        ), patch.object(
+            ctrl, "_ocr_chrome_lines", return_value={"ok": True, "lines": [{"text": "Video details", "cx": 100, "cy": 200}]}
+        ), patch("src.automation.pc_controller.pyperclip"), patch("src.automation.pc_controller.pyautogui"):
+            # Click succeeds on Description, paste runs, but OCR shows unrelated screen & pixels unchanged -> must NOT claim verified=True
+            orig_exec = ctrl._execute_inner
+
+            def fake_inner(n, a):
+                if n == "click_screen_text":
+                    return {"ok": True, "verified": True}
+                return orig_exec(n, a)
+
+            with patch.object(ctrl, "_execute_inner", side_effect=fake_inner):
+                unverified = ctrl.execute("browser_fill", {"target": "Description", "text": "Control PC using n8n"})
+                self.assertTrue(unverified["ok"])
+                self.assertFalse(unverified["verified"])
+                self.assertTrue(unverified.get("doNotClaimDone"))
+                self.assertTrue(unverified.get("nothingChangedOnScreen"))
+
+        # Now OCR DOES show the typed snippet -> verified=True and textObserved=True
+        with patch.object(bp, "should_use_same_chrome_direct", return_value=True), patch.object(
+            ctrl, "_focus_chrome_window", return_value=True
+        ), patch.object(
+            ctrl, "_capture_screen_thumb", return_value=same_thumb
+        ), patch.object(
+            ctrl,
+            "_ocr_chrome_lines",
+            return_value={"ok": True, "lines": [{"text": "Control PC using n8n workflow", "cx": 200, "cy": 400}]},
+        ), patch("src.automation.pc_controller.pyperclip"), patch("src.automation.pc_controller.pyautogui"):
+            orig_exec = ctrl._execute_inner
+
+            def fake_inner2(n, a):
+                if n == "click_screen_text":
+                    return {"ok": True, "verified": True}
+                return orig_exec(n, a)
+
+            with patch.object(ctrl, "_execute_inner", side_effect=fake_inner2):
+                ok_res = ctrl.execute("browser_fill", {"target": "Tell viewers about your video", "text": "Control PC using n8n"})
+                self.assertTrue(ok_res["ok"])
+                self.assertTrue(ok_res["verified"])
+                self.assertTrue(ok_res["textObserved"])
+                self.assertNotIn("doNotClaimDone", ok_res)
+
+    def test_ocr_chrome_lines_body_only_skips_chrome_tab_strip(self):
+        ctrl = PcController(lambda: False, lambda _: None)
+        with patch.object(ctrl, "_get_chrome_window_rect", return_value=(100, 50, 1500, 950)), patch.object(
+            ctrl, "_ocr_screen_lines", return_value={"ok": True, "lines": []}
+        ) as mock_ocr:
+            ctrl._ocr_chrome_lines(body_only=True)
+            mock_ocr.assert_called_once_with(crop_rect=(100, 160, 1500, 950))
+
+    def test_agent_banner_shown_on_browser_tools_and_hidden_on_close(self):
+        bp = BrowserProvider(profile_getter=lambda: "Profile 1", headed_getter=lambda: True)
+        bp.chrome_exe = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+        ctrl = PcController(lambda: False, lambda _: None, browser_provider=bp)
+
+        with patch.object(ctrl.agent_banner, "show", return_value=True) as mock_show, patch.object(
+            ctrl.agent_banner, "hide", return_value=True
+        ) as mock_hide, patch.object(
+            bp, "should_use_same_chrome_direct", return_value=True
+        ), patch.object(
+            ctrl, "_focus_chrome_window", return_value=True
+        ), patch.object(
+            bp, "list_real_chrome_tabs", return_value={"ok": True, "tabs": [{"index": 1, "title": "Google Keep", "active": True}]}
+        ), patch.object(bp, "close", return_value={"ok": True}):
+            ctrl.execute("browser_tabs", {"action": "list"})
+            mock_show.assert_called()
+            ctrl.execute("browser_close", {})
+            mock_hide.assert_called_once()
+
+    def test_system_prompt_enforces_silent_execution_until_done(self):
+        prompt = GeminiLivePcClient()._build_system_prompt(PcSettings())
+        self.assertIn("ACT DIRECTLY & SILENTLY UNTIL DONE", prompt)
+
     def test_open_url_reuses_already_active_or_open_tab_instead_of_spawning(self):
         bp = BrowserProvider(profile_getter=lambda: "Profile 1", headed_getter=lambda: True)
         bp.chrome_exe = r"C:\Program Files\Google\Chrome\Application\chrome.exe"

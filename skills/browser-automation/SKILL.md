@@ -16,11 +16,11 @@ Follow this workflow whenever working in Google Chrome or any web application:
 2. **READ & TRANSFER DATA ACROSS WEBSITES (e.g. Google Keep / Website -> YouTube Studio)**
    - Step 1: Read and note ALL required values from the source tab in ONE pass (`browser_snapshot` / `browser_get_text` — e.g. video file path, Title, Description, schedule time) BEFORE switching tabs so you never ping-pong back and forth.
    - Step 2: Switch cleanly to the destination tab using `browser_tabs(action="switch", value="YouTube Studio")` (or `browser_open("https://studio.youtube.com")` which auto-switches to the existing Studio tab).
-   - Step 3: Run `browser_snapshot` to inspect visible buttons/fields (`Create`, `Upload videos`, `Select files`, `Title`, `Description`, `Next`, `Save`).
+   - Step 3: Run `browser_snapshot` to inspect visible buttons/fields (`Create`, `Upload videos`, `Select files`, `Add a title`, `Tell viewers about your video`, `Next`, `Save`).
    - Step 4: Click & fill accurately:
      - When CDP refs exist (`provider == "agent-browser"`), pass `@e...` ref to `browser_click` / `browser_fill`.
-     - When in `real-chrome-same-window` mode, pass **exact visible button/label text** (e.g. `"Create"`, `"Upload videos"`, `"Select files"`, `"Title"`, `"Description"`) or an exact `id` returned by `browser_snapshot`'s `elements` list — NEVER guess `@e8` / `@e166`!
-   - Step 5: Verify every click, file selection, field fill, and draft/schedule state with `browser_snapshot` before announcing completion.
+     - When in `real-chrome-same-window` mode, pass the **exact editable placeholder or button text** (e.g. `"Tell viewers about your video"` for YouTube Studio Description rather than only the `"Description"` heading, `"Create"`, `"Upload videos"`, `"Select files"`) or an exact `id` returned by `browser_snapshot`'s `elements` list — NEVER guess `@e8` / `@e166`!
+   - Step 5: Check `verified` and `textObserved` in tool output! If `verified: false` or `doNotClaimDone: true`, it did NOT paste/click — re-run `browser_snapshot`, target the placeholder/box below the heading, and verify via `browser_snapshot` before announcing completion.
 
 3. **REAL CHROME PROFILE & CAPTCHA RULES**
    - Always work inside the user's active real Chrome window/profile (`browser_list_profiles` / `browser_switch_profile`).

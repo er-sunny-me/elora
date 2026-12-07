@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src.core.click_overlay import ClickHighlightOverlay
+from src.core.click_overlay import AgentControlBanner, ClickHighlightOverlay
 from src.voice.gemini_live import PcSettings
 from src.automation.pc_controller import PcController
 
@@ -51,6 +51,18 @@ class TestClickOverlay(unittest.TestCase):
         args, _ = mock_ov.show_click.call_args
         self.assertEqual(args[0], 250)
         self.assertEqual(args[1], 400)
+
+    def test_agent_control_banner_respects_env_and_shows_label(self):
+        with patch.dict(os.environ, {"ROSE_DISABLE_CLICK_OVERLAY": "1"}):
+            b = AgentControlBanner(enabled=True)
+            self.assertFalse(b.show((0, 0, 1280, 720), label="Controlled by Agent"))
+
+        with patch.dict(os.environ, {"ROSE_DISABLE_CLICK_OVERLAY": ""}):
+            b = AgentControlBanner(enabled=True)
+            with patch.object(b, "_ensure_thread", return_value=True):
+                self.assertTrue(b.show((10, 10, 1000, 700), label="Controlled by Agent"))
+                self.assertTrue(b._visible)
+            b.close()
 
 
 if __name__ == "__main__":

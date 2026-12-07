@@ -24,7 +24,7 @@ import src.automation.agent_caller as agent_caller
 from src.core.approval import ApprovalAudit, ApprovalDialog, needs_approval
 import src.automation.research_helper as research_helper
 from src.automation.browser_provider import BrowserProvider
-from src.core.click_overlay import ClickHighlightOverlay
+from src.core.click_overlay import AgentControlBanner, ClickHighlightOverlay
 from src.automation.desktop_provider import DesktopProvider, activate_named_control
 from src.core.vault_manager import BlindPasswordVault
 from src.core.workspace_manager import get_workspace_paths, save_hermes_report
@@ -1119,6 +1119,13 @@ class PcController:
         self.vault = vault_manager or (BlindPasswordVault(memory_store) if memory_store is not None else None)
         self.mcp_manager = mcp_manager
         self.click_overlay = click_overlay if click_overlay is not None else ClickHighlightOverlay(enabled=bool(visible_shell))
+        self.agent_banner = AgentControlBanner(
+            enabled_getter=lambda: (
+                self.click_overlay.is_enabled()
+                if hasattr(self.click_overlay, "is_enabled")
+                else bool(visible_shell)
+            ),
+        )
         self.rag_index = rag_index
         self.self_config_bridge = self_config_bridge
         self._start_apps_cache: List[Tuple[str, str]] = []
@@ -1401,11 +1408,52 @@ class PcController:
             pass
         return None
 
-    def _ocr_chrome_lines(self) -> Dict[str, Any]:
+    def _ocr_chrome_lines(self, body_only: bool = False) -> Dict[str, Any]:
         rect = self._get_chrome_window_rect()
         if rect is not None:
+            if body_only and (rect[3] - rect[1]) >= 360:
+                rect = (rect[0], rect[1] + 110, rect[2], rect[3])
             return self._ocr_screen_lines(crop_rect=rect)
         return self._ocr_screen_lines()
+
+    def _show_agent_browser_banner(self, label: str = "Controlled by Agent") -> None:
+        banner = getattr(self, "agent_banner", None)
+        if banner is None:
+            return
+        try:
+            bounds = self._get_chrome_window_rect()
+            banner.show(bounds=bounds, label=label, duration_ms=15000)
+        except Exception:
+            pass
+
+    def hide_agent_banner(self) -> None:
+        banner = getattr(self, "agent_banner", None)
+        if banner is None:
+            return
+        try:
+            banner.hide()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _text_visible_in_ocr(typed_text: str, ocr_lines: List[Dict[str, Any]]) -> bool:
+        """Return True if a recognizable prefix or word of typed_text is visible in OCR output."""
+        norm_typed = re.sub(r"\s+", " ", (typed_text or "").strip().lower())
+        if len(norm_typed) < 3 or not ocr_lines:
+            return False
+        haystack = " ".join(str(ln.get("text") or "").strip().lower() for ln in ocr_lines)
+        if not haystack:
+            return False
+        # Check prefix up to 18 chars or meaningful 4+ char words
+        alnum_typed = re.sub(r"[^a-z0-9]+", "", norm_typed)
+        alnum_hay = re.sub(r"[^a-z0-9]+", "", haystack)
+        if len(alnum_typed) >= 4 and alnum_typed[: min(16, len(alnum_typed))] in alnum_hay:
+            return True
+        words = [w for w in re.findall(r"[a-z0-9]{4,}", norm_typed)]
+        if words:
+            hits = sum(1 for w in words[:5] if w in haystack)
+            return hits >= 1
+        return norm_typed in haystack
 
     def _ocr_screen_lines(self, crop_rect: Optional[Tuple[int, int, int, int]] = None) -> Dict[str, Any]:
         """Run built-in Windows WinRT OCR via persistent worker and return lines with screen (cx, cy)."""
@@ -2136,6 +2184,7 @@ class PcController:
             if name == "type_text":
                 text = str(args.get("text", ""))
                 press_enter = bool(args.get("pressEnter", False))
+                before_thumb = self._capture_screen_thumb()
                 if text.isascii():
                     ok, err, attempts = self._retry_ui(
                         lambda: pyautogui.write(text, interval=0.015),
@@ -2153,8 +2202,23 @@ class PcController:
                     time.sleep(0.08)
                     pyautogui.press("enter")
                 time.sleep(0.3)
+                after_thumb = self._capture_screen_thumb()
+                thumb_diff = self._screen_thumb_diff(before_thumb, after_thumb)
+                screen_changed = True if thumb_diff is None else (thumb_diff >= 0.002)
                 self._push_screen_frame()
-                res = {"ok": True, "typed": text, "verified": False}
+                res: Dict[str, Any] = {
+                    "ok": True,
+                    "typed": text,
+                    "verified": bool(screen_changed),
+                    "screenChanged": bool(screen_changed),
+                }
+                if not screen_changed:
+                    res["nothingChangedOnScreen"] = True
+                    res["doNotClaimDone"] = True
+                    res["verificationNote"] = (
+                        "Screen pixels did not change after typing — the input box may not be focused. "
+                        "Inspect the target box and click it before typing again."
+                    )
                 if attempts > 1:
                     res.update(attempts=attempts, retried=True)
                 return res
@@ -2198,6 +2262,7 @@ class PcController:
                         time.sleep(0.35)
                         if user32.GetForegroundWindow() != hwnd:
                             return {"ok": False, "error": "Windows did not focus the requested window."}
+                        self._observed_hwnd = hwnd
                         self._push_screen_frame()
                         return {"ok": True, "focused": win["title"]}
                 return {"ok": False, "error": f"No window matching '{q}'"}
@@ -2549,6 +2614,7 @@ class PcController:
                                     )[:4500]
                             except Exception:
                                 pass
+                    self._show_agent_browser_banner()
                     self._push_screen_frame()
                 return res
             if name in (
@@ -2561,15 +2627,19 @@ class PcController:
                 "browser_scroll",
                 "browser_tabs",
             ) and self.browser.should_use_same_chrome_direct():
+                self._show_agent_browser_banner()
                 return self._execute_same_chrome_fallback(name, args)
             if name == "browser_snapshot":
+                self._show_agent_browser_banner()
                 return self.browser.snapshot(interactive=bool(args.get("interactive", True)))
             if name == "browser_click":
+                self._show_agent_browser_banner()
                 res = self.browser.click(str(args.get("target", "")))
                 if res.get("ok"):
                     self._push_screen_frame()
                 return res
             if name == "browser_fill":
+                self._show_agent_browser_banner()
                 res = self.browser.fill(
                     str(args.get("target", "")),
                     str(args.get("text", "")),
@@ -2579,22 +2649,28 @@ class PcController:
                     self._push_screen_frame()
                 return res
             if name == "browser_get_text":
+                self._show_agent_browser_banner()
                 return self.browser.get_text(str(args.get("target", "body") or "body"))
             if name == "browser_wait":
+                self._show_agent_browser_banner()
                 return self.browser.wait(str(args.get("targetOrMs", "2000")))
             if name == "browser_press":
+                self._show_agent_browser_banner()
                 return self.browser.press(str(args.get("key", "")))
             if name == "browser_scroll":
+                self._show_agent_browser_banner()
                 return self.browser.scroll(
                     direction=str(args.get("direction", "down")),
                     pixels=int(args.get("pixels", 600) or 600),
                 )
             if name == "browser_tabs":
+                self._show_agent_browser_banner()
                 return self.browser.tabs(
                     action=str(args.get("action", "list")),
                     value=str(args.get("value", "") or ""),
                 )
             if name == "browser_close":
+                self.hide_agent_banner()
                 return self.browser.close()
             if name == "browser_list_profiles":
                 return {"ok": True, **self.browser.get_profile_status()}
@@ -3198,6 +3274,11 @@ class PcController:
         if getattr(self, "click_overlay", None) is not None:
             try:
                 self.click_overlay.close()
+            except Exception:
+                pass
+        if getattr(self, "agent_banner", None) is not None:
+            try:
+                self.agent_banner.close()
             except Exception:
                 pass
 
@@ -4184,7 +4265,7 @@ class PcController:
                 out["activeUrl"] = state["activeUrl"]
             return out
         if name == "browser_get_text":
-            ocr = self._ocr_chrome_lines()
+            ocr = self._ocr_chrome_lines(body_only=True)
             return {
                 "ok": bool(ocr.get("ok")),
                 "provider": "real-chrome-same-window",
@@ -4259,6 +4340,7 @@ class PcController:
                         "clickResult": click_res,
                     }
                 time.sleep(0.15)
+            before_thumb = self._capture_screen_thumb()
             prev_clip = ""
             try:
                 prev_clip = pyperclip.paste()
@@ -4268,24 +4350,50 @@ class PcController:
                 pyperclip.copy(text)
                 time.sleep(0.05)
                 pyautogui.hotkey("ctrl", "v")
-                time.sleep(0.1)
+                time.sleep(0.2)
                 if submit:
                     pyautogui.press("enter")
-                    time.sleep(0.2)
+                    time.sleep(0.25)
             finally:
                 try:
                     pyperclip.copy(prev_clip)
                 except Exception:
                     pass
+            after_thumb = self._capture_screen_thumb()
+            thumb_diff = self._screen_thumb_diff(before_thumb, after_thumb)
+            screen_changed = False if thumb_diff is None else (thumb_diff >= 0.002)
+            text_observed = False
+            ocr_lines: List[Dict[str, Any]] = []
+            try:
+                ocr_after = self._ocr_chrome_lines(body_only=True)
+                if ocr_after.get("ok"):
+                    ocr_lines = ocr_after.get("lines") or []
+                    text_observed = self._text_visible_in_ocr(text, ocr_lines)
+            except Exception:
+                pass
+            verified = bool(text_observed or (thumb_diff is None and not target) or (screen_changed and len(text.strip()) < 4))
+            # If screen pixels changed AND OCR wasn't explicitly empty of our snippet (e.g. offscreen/password/short), verify when text_observed or screen_changed with no long mismatch
+            if not verified and screen_changed:
+                verified = text_observed or not ocr_lines
             self._push_screen_frame()
-            return {
+            res: Dict[str, Any] = {
                 "ok": True,
-                "verified": True,
+                "verified": verified,
+                "textObserved": text_observed,
+                "screenChanged": bool(screen_changed or thumb_diff is None),
                 "provider": "real-chrome-same-window",
                 "sameWindow": True,
                 "filledTarget": target,
                 "submitted": submit,
             }
+            if not verified:
+                res["nothingChangedOnScreen"] = not screen_changed
+                res["doNotClaimDone"] = True
+                res["verificationNote"] = (
+                    f"Text '{text[:28]}' was NOT verified on screen after pasting into '{target or 'current focus'}'. "
+                    "Do NOT tell the user it was filled! Click the actual editable box placeholder (e.g. 'Tell viewers about your video') and verify."
+                )
+            return res
         if name == "browser_wait":
             arg = str(args.get("targetOrMs", "2000") or "2000").strip()
             sec = min(10.0, max(0.3, float(arg) / 1000.0)) if arg.isdigit() else 2.0

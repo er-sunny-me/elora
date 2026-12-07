@@ -2891,6 +2891,7 @@ class RosePcBackend:
         self.live_client.stop()
         self.audio_engine.stop()
         self.wake_detector.reset()
+        self.controller.hide_agent_banner()
         self._broadcast({"type": "audio_flush"})
         self.mic_amp = 0.0
         self.speaker_amp = 0.0
