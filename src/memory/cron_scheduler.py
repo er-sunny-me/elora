@@ -855,28 +855,57 @@ class PcCronScheduler:
     def _finish_manual_run(self, run_id: str, result: Dict[str, Any]) -> None:
         """Mark one queued run done and wake its waiters (never raises).
 
+        Run 102 — durable-first (limitation (76)): the "done" status
+        becomes visible in memory only AFTER the durable row says
+        "done" and the durable cap prune has run. Before this run
+        the in-memory record flipped to "done" first and the store
+        update followed, so a poller reading ``get_manual_run`` could
+        see "done" while the store still said "running" — and a
+        crash in that window left recovery marking the run
+        interrupted even though the dashboard had already shown it
+        done. Now the order is: persist the settled row, prune the
+        durable cap, then flip the in-memory record (and prune the
+        in-memory cap in the same lock hold, so memory and store
+        stay in step as Run 92 intended), then set the event. A
+        poller can therefore only ever see "running" while the store
+        is settling — stale but never ahead of the truth — and an
+        event waiter always wakes to a settled + persisted record.
+
         The finish callback fires outside the records lock, best-
         effort — a throwing callback must not lose the record or
         leave a waiter blocked: the event is set before the callback
-        runs, so waiters always see the finished record.
+        runs, so waiters always see the finished record. The event
+        reference is captured under the lock before the in-memory
+        prune, so even a run pruned at its own finish (it was the
+        oldest finished record by created time) still wakes its
+        waiter — the waiter then reads the settled row back from the
+        store fallback.
         """
-        record = None
         with self._manual_runs_lock:
             record = self._manual_runs.get(run_id)
             if record is None:
                 return
-            record["status"] = "done"
-            record["result"] = dict(result)
-            record["finishedAtMs"] = int(time.time() * 1000)
             event = self._manual_run_events.get(run_id)
-        # Durable first, then wake the waiters: a waiter that reads
+        finished_at_ms = int(time.time() * 1000)
+        result_copy = dict(result)
+        # Durable first, then visible: a waiter or poller that reads
         # through the store fallback sees the settled row either way.
         # The store row carries the same finished timestamp as the
         # in-memory record, so the two never disagree by a millisecond.
         self._persist_manual_run_update(
-            run_id, "done", result=dict(result), finished_at_ms=record["finishedAtMs"]
+            run_id, "done", result=result_copy, finished_at_ms=finished_at_ms
         )
         self._prune_persisted_manual_runs()
+        with self._manual_runs_lock:
+            record = self._manual_runs.get(run_id)
+            if record is not None:
+                record["status"] = "done"
+                record["result"] = dict(result_copy)
+                record["finishedAtMs"] = finished_at_ms
+                self._prune_manual_runs_locked()
+                # Keep the pre-prune event: this record may itself
+                # have been the oldest finished one and just pruned.
+                event = self._manual_run_events.get(run_id) or event
         if event is not None:
             event.set()
         if self.on_manual_run_finished is not None and record is not None:

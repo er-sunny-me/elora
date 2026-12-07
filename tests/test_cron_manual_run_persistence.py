@@ -101,12 +101,16 @@ class TestManualRunPersistence(unittest.TestCase):
             got = sched.enqueue_job_run(res["id"])
             self.assertTrue(got.get("enqueued"))
             # The durable commit happens at admission — before the
-            # worker even fires, the row is already in SQLite.
+            # worker even fires, the row is already in SQLite. The
+            # worker may already have flipped it to "running" by the
+            # time this read lands (it fires on its own thread), so
+            # the status here is "queued" or "running" — the point is
+            # the row exists at all, durably, before the fire.
             rows = _stored_rows(store)
             self.assertEqual(len(rows), 1)
             self.assertEqual(rows[0]["run_id"], got["runId"])
             self.assertEqual(rows[0]["job_id"], res["id"])
-            self.assertEqual(rows[0]["status"], "queued")
+            self.assertIn(rows[0]["status"], ("queued", "running"))
             self.assertIsNone(rows[0]["result_json"])
             self.assertIsNone(rows[0]["finished_at"])
             release.set()
@@ -357,6 +361,113 @@ class TestManualRunPersistence(unittest.TestCase):
             stored_ids = {r["run_id"] for r in _stored_rows(store)}
             self.assertEqual(stored_ids, set(sched._manual_runs))
             self.assertIn(run_ids[-1], stored_ids)
+
+    # --- Run 102: "done" is durable-first (limitation (76)) -----------
+
+    def test_done_is_not_visible_before_durable_persist(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._store(tmp)
+            res = self._due_daily(store)
+            sched = self._sched(store, lambda j: None)
+            seen_at_done_persist = []
+            original_update = store.update_manual_run
+
+            def _spy(run_id, status, result=None, finished_at_ms=None):
+                if status == "done":
+                    # The in-memory flip to "done" must not have
+                    # happened yet: a poller reading get_manual_run
+                    # during the persist must still see "running".
+                    record = sched.get_manual_run(run_id)
+                    seen_at_done_persist.append(
+                        record["status"] if record else None
+                    )
+                return original_update(
+                    run_id,
+                    status,
+                    result=result,
+                    finished_at_ms=finished_at_ms,
+                )
+
+            store.update_manual_run = _spy
+            got = sched.enqueue_job_run(res["id"])
+            self.assertTrue(got.get("enqueued"))
+            settled = sched.wait_for_manual_run(got["runId"], timeout_sec=5.0)
+            self.assertEqual(settled, {"ok": True, "ran": True, "jobId": res["id"]})
+            self.assertEqual(seen_at_done_persist, ["running"])
+            # And once the waiter woke, both views agree it is done.
+            self.assertEqual(
+                sched.get_manual_run(got["runId"])["status"], "done"
+            )
+            rows = _stored_rows(store)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["status"], "done")
+            self.assertIsNotNone(rows[0]["finished_at"])
+
+    def test_finish_prunes_memory_in_step_with_store(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._store(tmp)
+            res = self._due_daily(store)
+            release = threading.Event()
+            sched = self._sched(store, lambda j: release.wait(5.0))
+            got = sched.enqueue_job_run(res["id"])
+            self.assertTrue(got.get("enqueued"))
+            # Fill memory to over the cap AFTER admission, so the
+            # admission-time prune cannot have run yet: only the
+            # finish itself may bring it back to the cap.
+            for i in range(MAX_MANUAL_RUN_RECORDS):
+                run_id = f"cron-run-seed-{i:03d}"
+                sched._manual_runs[run_id] = {
+                    "runId": run_id,
+                    "jobId": res["id"],
+                    "status": "done",
+                    "result": {"ok": True, "ran": True, "jobId": res["id"]},
+                    "createdAtMs": 1000 + i,
+                    "finishedAtMs": 1001 + i,
+                }
+            release.set()
+            settled = sched.wait_for_manual_run(got["runId"], timeout_sec=5.0)
+            self.assertEqual(settled, {"ok": True, "ran": True, "jobId": res["id"]})
+            # The finish itself pruned the oldest finished record —
+            # memory did not wait for the next admission to catch up.
+            self.assertEqual(len(sched._manual_runs), MAX_MANUAL_RUN_RECORDS)
+            self.assertNotIn("cron-run-seed-000", sched._manual_runs)
+            self.assertIn(got["runId"], sched._manual_runs)
+
+    def test_waiter_gets_result_when_finished_record_pruned_at_finish(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._store(tmp)
+            res = self._due_daily(store)
+            release = threading.Event()
+            sched = self._sched(store, lambda j: release.wait(5.0))
+            got = sched.enqueue_job_run(res["id"])
+            self.assertTrue(got.get("enqueued"))
+            # The live run is the OLDEST finished record by created
+            # time: 50 younger finished records fill the cap, so its
+            # own finish prunes it from memory before the event is
+            # set. The waiter must still get the result — the event
+            # reference survives the prune and the settled row is
+            # read back from the store.
+            live_created = sched._manual_runs[got["runId"]]["createdAtMs"]
+            for i in range(MAX_MANUAL_RUN_RECORDS):
+                run_id = f"cron-run-seed-{i:03d}"
+                sched._manual_runs[run_id] = {
+                    "runId": run_id,
+                    "jobId": res["id"],
+                    "status": "done",
+                    "result": {"ok": True, "ran": True, "jobId": res["id"]},
+                    "createdAtMs": live_created + 1000 + i,
+                    "finishedAtMs": live_created + 1001 + i,
+                }
+            release.set()
+            settled = sched.wait_for_manual_run(got["runId"], timeout_sec=5.0)
+            self.assertEqual(settled, {"ok": True, "ran": True, "jobId": res["id"]})
+            self.assertNotIn(got["runId"], sched._manual_runs)
+            stored = store.get_manual_run(got["runId"])
+            self.assertIsNotNone(stored)
+            self.assertEqual(stored["status"], "done")
+            self.assertEqual(
+                sched.get_manual_run(got["runId"])["status"], "done"
+            )
 
 
 if __name__ == "__main__":
