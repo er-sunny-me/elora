@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Calendar, CircleDot, Clock, Database, FileText, FolderSearch, Pause, Pencil, Play, Plus, RefreshCw, Save, Search, Sparkles, Square, Trash2, Zap } from "lucide-react";
 import { api } from "../api";
 import { QUEUE_BADGE_POLL_MS, mergeQueueBadges, queueBadgeText } from "../cronQueue";
+import { formatStaggerLabel, parseStaggerMinutes, staggerInputValue } from "../cronStagger";
 import type { CronJobItem, CronManualQueue, MacrosOverview, MemoryFilesOverview, MemoryItem, RagHit, RagStatus, UiMode } from "../types";
 
 type MemoryFileTab = "identity" | "memory" | "soul";
@@ -215,7 +216,8 @@ export function MemoryCronPanel({
   // Save sends only the fields that actually changed, so an untouched
   // edit is a no-op (the backend would return changed == [] anyway).
   // A blank timezone/active-hours clears that field (null); the store
-  // normalises a blank string to None the same way.
+  // normalises a blank string to None the same way. Run 100 added the
+  // stagger field to the same form (blank = default window).
   const [editingCronId, setEditingCronId] = useState<number | null>(null);
   const [editTitle, setEditTitle] = useState("");
   const [editInstruction, setEditInstruction] = useState("");
@@ -224,6 +226,11 @@ export function MemoryCronPanel({
   const [editAuto, setEditAuto] = useState(false);
   const [editTz, setEditTz] = useState("");
   const [editHours, setEditHours] = useState("");
+  // Run 100 — stagger window in minutes, as typed: blank = default
+  // (5 min), "0" = exact. Prefilled from the stored milliseconds via
+  // staggerInputValue; compared as a string on save, so an untouched
+  // field never rewrites the stored value.
+  const [editStagger, setEditStagger] = useState("");
   const [cronSaving, setCronSaving] = useState(0);
 
   const startEditCron = (j: CronJobItem) => {
@@ -235,6 +242,7 @@ export function MemoryCronPanel({
     setEditAuto(Boolean(j.auto_execute));
     setEditTz(j.timezone ?? "");
     setEditHours(j.active_hours ?? "");
+    setEditStagger(staggerInputValue(j.stagger_ms));
   };
 
   const handleSaveCronEdit = async (j: CronJobItem) => {
@@ -263,6 +271,18 @@ export function MemoryCronPanel({
     if (editAuto !== Boolean(j.auto_execute)) patch.autoExecute = editAuto;
     if (tz !== (j.timezone ?? "")) patch.timezone = tz === "" ? null : tz;
     if (hours !== (j.active_hours ?? "")) patch.activeHours = hours === "" ? null : hours;
+    // Run 100 — stagger: parse first, so a bad value stops the save
+    // with a toast instead of failing the whole patch at the backend.
+    // String comparison against the prefill: an untouched field sends
+    // nothing, even when the stored milliseconds round for display.
+    if (editStagger !== staggerInputValue(j.stagger_ms)) {
+      const parsed = parseStaggerMinutes(editStagger);
+      if (!parsed.ok) {
+        onToast("error", parsed.error);
+        return;
+      }
+      patch.staggerMs = parsed.staggerMs;
+    }
     if (Object.keys(patch).length === 0) {
       setEditingCronId(null);
       return;
@@ -803,6 +823,15 @@ export function MemoryCronPanel({
                       Last run · {j.lastOutcome}
                     </div>
                   )}
+                  {/* Run 100 — explicit stagger, when set: the card
+                      already shows the staggered next-run time, this
+                      line says why. A job on the default window shows
+                      nothing here (its stagger_ms is null). */}
+                  {j.stagger_ms !== null && j.stagger_ms !== undefined && (
+                    <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>
+                      Stagger · {formatStaggerLabel(j.stagger_ms)}
+                    </div>
+                  )}
                 </div>
                 <div style={{ display: "flex", gap: 6 }}>
                   <button
@@ -907,6 +936,19 @@ export function MemoryCronPanel({
                       onChange={(e) => setEditHours(e.target.value)}
                       placeholder="Active hours, e.g. 09:00-17:00 (blank = always)"
                       aria-label="Active hours"
+                    />
+                    {/* Run 100 — stagger window in minutes: blank =
+                        default (5 min), 0 = fire exactly on schedule.
+                        Only top-of-hour recurring schedules stagger;
+                        once/interval jobs ignore it (backend rule). */}
+                    <input
+                      className="field"
+                      style={{ flex: 1, minWidth: 140 }}
+                      value={editStagger}
+                      onChange={(e) => setEditStagger(e.target.value)}
+                      placeholder="Stagger in minutes, 0 = exact (blank = default 5 min)"
+                      aria-label="Stagger in minutes"
+                      inputMode="decimal"
                     />
                   </div>
                   <div style={{ display: "flex", gap: 8 }}>
