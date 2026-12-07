@@ -1416,6 +1416,72 @@ class MemoryVectorStore:
                 return "exhausted"
             return False
 
+    def restore_cron_job_claim(self, job_id: int,
+                               next_run_at_ms: Optional[int] = None) -> bool:
+        """Undo a poll claim whose fire never happened (Run 109).
+
+        OpenClaw never needs this: its claim, budget check and
+        charge share one transaction (``src/cron/store/run-queue.
+        worker.ts`` — "The guard, receipt activation, and monotonic
+        charge share this transaction"), so a failed charge leaves
+        no claimed-but-unspent occurrence behind. Elora splits the
+        claim (``poll_due_jobs`` advances ``next_run_at`` / disables
+        a one-shot) from the spend (``_fire_job``), so when the
+        spend itself fails — the store raised, the fire was refused
+        with ``budget-spend-failed`` (Run 106, limitation (84)) —
+        the occurrence is stranded: the next run already moved on,
+        the budget is intact, and the occurrence never fires. This
+        puts the claim back, so the next poll re-claims the same
+        occurrence and fires it once the store works again:
+
+        - recurring job: ``next_run_at`` goes back to the passed
+          (pre-advance) value — but only when the stored value is
+          still later than it, i.e. the restore only ever moves the
+          next run backwards, never forwards over a row that is
+          already due (or was hand-edited to an earlier time);
+        - one-shot job: the claim disabled it, so it is re-enabled
+          (its ``next_run_at`` was never advanced); a one-shot
+          that is already enabled was never claimed-disabled, so
+          nothing is undone for it.
+
+        ``last_run_at`` is left as the claim stamped it — it is only
+        a stamp, the job has not run. Returns True when a row was
+        actually put back; False when the job is missing, already
+        due/enabled, or ``next_run_at_ms`` was not given. One
+        residual edge is honest, not hidden: if the owner edited
+        the job to a *later* next run in the milliseconds between
+        the claim and the failed spend, this moves it back to the
+        claimed time — the edit is clobbered, because the store
+        cannot tell a claim advance from a later edit with the
+        values it has. (A store that is broken enough to fail a
+        spend is unlikely to have persisted such an edit.)
+        """
+        if next_run_at_ms is None:
+            return False
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT schedule_type, next_run_at, enabled "
+                "FROM cron_jobs WHERE id = ?",
+                (int(job_id),),
+            ).fetchone()
+            if row is None:
+                return False
+            if row["schedule_type"] == "once":
+                if row["enabled"]:
+                    return False
+                conn.execute(
+                    "UPDATE cron_jobs SET enabled = 1 WHERE id = ?",
+                    (int(job_id),),
+                )
+                return True
+            if row["next_run_at"] <= next_run_at_ms:
+                return False
+            conn.execute(
+                "UPDATE cron_jobs SET next_run_at = ? WHERE id = ?",
+                (int(next_run_at_ms), int(job_id)),
+            )
+            return True
+
     def retire_cron_job_if_exhausted(self, job_id: int,
                                      now_ms: Optional[int] = None) -> bool:
         """Retire a job whose run budget is spent, right now (Run 107).

@@ -1126,6 +1126,282 @@ class TestSkippedOccurrenceSpendsNothing(unittest.TestCase):
         self.assertEqual(fired, [7])
 
 
+class TestSpendFailureRestoresOccurrence(unittest.TestCase):
+    """Run 109 — a spend failure restores the poll claim (limitation (84)).
+
+    OpenClaw never strands an occurrence: its claim, budget check
+    and charge share one transaction (``src/cron/store/run-queue.
+    worker.ts`` — "The guard, receipt activation, and monotonic
+    charge share this transaction"). Elora splits the claim (the
+    poll advances ``next_run_at`` / disables a one-shot) from the
+    spend (the fire), so a store that raises on the spend used to
+    leave the occurrence stranded — the next run had already moved
+    on, the budget was intact, and the occurrence never fired.
+    Now the scheduler puts the claim back on a spend failure, so
+    the next poll re-claims the same occurrence.
+    """
+
+    def setUp(self):
+        self._schedulers = []
+
+    def tearDown(self):
+        for sched in self._schedulers:
+            try:
+                sched.stop(timeout=2.0)
+            except Exception:
+                pass
+
+    def _sched(self, store, on_trigger):
+        sched = PcCronScheduler(
+            store,
+            on_trigger,
+            poll_interval_sec=60.0,
+            now_fn=lambda: datetime.now(),
+        )
+        self._schedulers.append(sched)
+        return sched
+
+    def _interval_job(self, store, max_runs=5):
+        res = store.create_cron_job(
+            "Ping", "ping", "interval", "1m", max_runs=max_runs
+        )
+        return res["id"], res["nextRunAt"]
+
+    def test_restore_puts_next_run_back(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            jid, nxt = self._interval_job(store)
+            due = store.poll_due_jobs(now_ms=nxt + 1000)
+            self.assertEqual(len(due), 1)
+            self.assertGreater(_row(store, jid)["next_run_at"], nxt)
+            self.assertTrue(store.restore_cron_job_claim(jid, nxt))
+            job = _row(store, jid)
+            self.assertEqual(job["next_run_at"], nxt)
+            self.assertEqual(job["enabled"], 1)
+            self.assertEqual(job["run_count"], 0)
+            # Already due: a second restore is a no-op.
+            self.assertFalse(store.restore_cron_job_claim(jid, nxt))
+
+    def test_restore_reenables_claimed_one_shot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            res = store.create_cron_job(
+                "Once", "do it", "once", PAST_ONCE, max_runs=1
+            )
+            jid = res["id"]
+            due = store.poll_due_jobs()
+            self.assertEqual(len(due), 1)
+            self.assertEqual(_row(store, jid)["enabled"], 0)
+            self.assertTrue(
+                store.restore_cron_job_claim(jid, due[0]["next_run_at"])
+            )
+            job = _row(store, jid)
+            self.assertEqual(job["enabled"], 1)
+            self.assertEqual(job["next_run_at"], due[0]["next_run_at"])
+            self.assertEqual(job["run_count"], 0)
+            # Already enabled: a second restore is a no-op.
+            self.assertFalse(
+                store.restore_cron_job_claim(jid, due[0]["next_run_at"])
+            )
+
+    def test_restore_refuses_when_already_due_or_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            jid, nxt = self._interval_job(store)
+            # Never claimed: the next run is in the future, but the
+            # passed value is that same future time — nothing to put
+            # back (the guard only moves the next run backwards).
+            self.assertFalse(store.restore_cron_job_claim(jid, nxt))
+            self.assertFalse(store.restore_cron_job_claim(jid, None))
+            self.assertFalse(store.restore_cron_job_claim(999, nxt))
+            self.assertEqual(_row(store, jid)["next_run_at"], nxt)
+
+    def test_spend_failure_restores_next_run_and_refires(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            jid, nxt = self._interval_job(store)
+            fired = []
+            sched = self._sched(store, lambda j: fired.append(j["id"]))
+            due = store.poll_due_jobs(now_ms=nxt + 1000)
+            self.assertEqual(len(due), 1)
+
+            orig_spend = store.mark_cron_job_fired
+
+            def _raising_spend(job_id, **kwargs):
+                raise RuntimeError("store is broken")
+
+            store.mark_cron_job_fired = _raising_spend
+            try:
+                result = sched._fire_job(due[0])
+            finally:
+                store.mark_cron_job_fired = orig_spend
+            self.assertFalse(result["ran"])
+            self.assertEqual(result["reason"], "budget-spend-failed")
+            self.assertEqual(fired, [])
+            job = _row(store, jid)
+            self.assertEqual(job["run_count"], 0)
+            self.assertEqual(job["enabled"], 1)
+            # The claim is back: the next run is the claimed time
+            # again, not the advanced one.
+            self.assertEqual(job["next_run_at"], nxt)
+            # And the next poll re-claims the same occurrence, which
+            # fires once the store works again.
+            due2 = store.poll_due_jobs(now_ms=nxt + 1000)
+            self.assertEqual([d["id"] for d in due2], [jid])
+            self.assertTrue(sched._fire_job(due2[0])["ran"])
+            self.assertEqual(fired, [jid])
+            self.assertEqual(_row(store, jid)["run_count"], 1)
+
+    def test_spend_failure_reenables_one_shot_and_refires(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            res = store.create_cron_job(
+                "Once", "do it", "once", PAST_ONCE, max_runs=1
+            )
+            jid = res["id"]
+            fired = []
+            sched = self._sched(store, lambda j: fired.append(j["id"]))
+            due = store.poll_due_jobs()
+            self.assertEqual(len(due), 1)
+            self.assertEqual(_row(store, jid)["enabled"], 0)
+
+            orig_spend = store.mark_cron_job_fired
+
+            def _raising_spend(job_id, **kwargs):
+                raise RuntimeError("store is broken")
+
+            store.mark_cron_job_fired = _raising_spend
+            try:
+                result = sched._fire_job(due[0])
+            finally:
+                store.mark_cron_job_fired = orig_spend
+            self.assertFalse(result["ran"])
+            self.assertEqual(result["reason"], "budget-spend-failed")
+            self.assertEqual(fired, [])
+            job = _row(store, jid)
+            self.assertEqual(job["run_count"], 0)
+            # The claim is back: the one-shot is enabled again.
+            self.assertEqual(job["enabled"], 1)
+            due2 = store.poll_due_jobs()
+            self.assertEqual([d["id"] for d in due2], [jid])
+            self.assertTrue(sched._fire_job(due2[0])["ran"])
+            self.assertEqual(fired, [jid])
+            job = _row(store, jid)
+            self.assertEqual(job["run_count"], 1)
+            self.assertEqual(job["enabled"], 0)
+
+    def test_restore_is_best_effort_without_method(self):
+        # A pre-Run-109 store double has no restore method: the
+        # refusal stands exactly as before (the occurrence is lost),
+        # and nothing raises.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            jid, nxt = self._interval_job(store)
+            fired = []
+            sched = self._sched(store, lambda j: fired.append(j["id"]))
+            due = store.poll_due_jobs(now_ms=nxt + 1000)
+            self.assertEqual(len(due), 1)
+
+            orig_spend = store.mark_cron_job_fired
+            def _raising_spend(job_id, **kwargs):
+                raise RuntimeError("store is broken")
+
+            store.mark_cron_job_fired = _raising_spend
+            store.restore_cron_job_claim = None
+            try:
+                result = sched._fire_job(due[0])
+            finally:
+                store.mark_cron_job_fired = orig_spend
+                del store.restore_cron_job_claim
+            self.assertFalse(result["ran"])
+            self.assertEqual(result["reason"], "budget-spend-failed")
+            self.assertEqual(fired, [])
+            # Old behaviour: the next run stays advanced.
+            self.assertGreater(_row(store, jid)["next_run_at"], nxt)
+
+    def test_restore_failure_leaves_refusal_unchanged(self):
+        # The restore itself is best-effort: if it fails too, the
+        # refusal stands and nothing raises out of _fire_job.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            jid, nxt = self._interval_job(store)
+            fired = []
+            sched = self._sched(store, lambda j: fired.append(j["id"]))
+            due = store.poll_due_jobs(now_ms=nxt + 1000)
+            self.assertEqual(len(due), 1)
+
+            orig_spend = store.mark_cron_job_fired
+            orig_restore = getattr(store, "restore_cron_job_claim", None)
+
+            def _raising_spend(job_id, **kwargs):
+                raise RuntimeError("store is broken")
+
+            def _raising_restore(job_id, next_run_at_ms):
+                raise RuntimeError("store is still broken")
+
+            store.mark_cron_job_fired = _raising_spend
+            store.restore_cron_job_claim = _raising_restore
+            try:
+                result = sched._fire_job(due[0])
+            finally:
+                store.mark_cron_job_fired = orig_spend
+                store.restore_cron_job_claim = orig_restore
+            self.assertFalse(result["ran"])
+            self.assertEqual(result["reason"], "budget-spend-failed")
+            self.assertEqual(fired, [])
+            self.assertEqual(_row(store, jid)["run_count"], 0)
+
+    def test_restore_does_not_move_next_run_over_an_earlier_edit(self):
+        # The guard only ever moves the next run backwards: a row
+        # already edited to an earlier time stays exactly there.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            jid, nxt = self._interval_job(store)
+            fired = []
+            sched = self._sched(store, lambda j: fired.append(j["id"]))
+            due = store.poll_due_jobs(now_ms=nxt + 1000)
+            self.assertEqual(len(due), 1)
+            _force_due(store, jid, nxt - 60_000)
+
+            orig_spend = store.mark_cron_job_fired
+            def _raising_spend(job_id, **kwargs):
+                raise RuntimeError("store is broken")
+
+            store.mark_cron_job_fired = _raising_spend
+            try:
+                result = sched._fire_job(due[0])
+            finally:
+                store.mark_cron_job_fired = orig_spend
+            self.assertFalse(result["ran"])
+            self.assertEqual(result["reason"], "budget-spend-failed")
+            self.assertEqual(_row(store, jid)["next_run_at"], nxt - 60_000)
+
+    def test_restore_on_deleted_job_is_a_noop(self):
+        # The job is gone between poll and fire and the spend raises:
+        # the restore matches no row and nothing raises.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            jid, nxt = self._interval_job(store)
+            fired = []
+            sched = self._sched(store, lambda j: fired.append(j["id"]))
+            due = store.poll_due_jobs(now_ms=nxt + 1000)
+            self.assertEqual(len(due), 1)
+            self.assertTrue(store.delete_cron_job(jid))
+
+            orig_spend = store.mark_cron_job_fired
+            def _raising_spend(job_id, **kwargs):
+                raise RuntimeError("store is broken")
+
+            store.mark_cron_job_fired = _raising_spend
+            try:
+                result = sched._fire_job(due[0])
+            finally:
+                store.mark_cron_job_fired = orig_spend
+            self.assertFalse(result["ran"])
+            self.assertEqual(result["reason"], "budget-spend-failed")
+            self.assertEqual(fired, [])
+
+
 class TestUpdateMaxRuns(unittest.TestCase):
     def setUp(self):
         self._schedulers = []

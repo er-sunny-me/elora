@@ -267,6 +267,34 @@ class PcCronScheduler:
                 "cron scheduler could not retire spent job (job id=%s)", job_id
             )
 
+    def _restore_claim(self, job_id: Any, next_run_at_ms: Any) -> None:
+        # Run 109 — best-effort like _retire_if_exhausted: the
+        # store's restore_cron_job_claim puts a poll claim back
+        # (next_run_at to its pre-advance value, a claimed
+        # one-shot re-enabled) after a spend failure refused the
+        # fire, so the occurrence is re-claimed by the next poll
+        # instead of being lost. An old store double without the
+        # method simply keeps the previous behaviour (the
+        # occurrence is lost, as before); a restore that fails too
+        # leaves the refusal standing — a failed restore must never
+        # turn a refused fire into a different outcome. Only an
+        # int pre-advance value restores anything: a poll dict
+        # without one (an old double) has nothing to put back.
+        if not isinstance(next_run_at_ms, int):
+            return
+        try:
+            restore = getattr(self.store, "restore_cron_job_claim", None)
+            if restore is not None and restore(job_id, next_run_at_ms):
+                logger.info(
+                    "cron job claim restored: occurrence due again "
+                    "(job id=%s)",
+                    job_id,
+                )
+        except Exception:
+            logger.exception(
+                "cron scheduler could not restore claim (job id=%s)", job_id
+            )
+
     def _disable_job(self, job_id: Any) -> None:
         # Run 86: the store's public toggle_cron_job emits
         # cron:job:updated — a user-facing mutation event. A disable
@@ -490,6 +518,18 @@ class PcCronScheduler:
                             "not firing",
                             job_id,
                         )
+                        # Run 109 (Run 105 limitation (84)): the poll
+                        # already advanced next_run_at, so a refused
+                        # fire would strand the occurrence — it would
+                        # never be claimed again, even though the
+                        # budget is intact. Put the claim back, so
+                        # the next poll re-claims the same occurrence
+                        # and fires it once the store works again.
+                        # Best-effort (see _restore_claim): a store
+                        # that cannot restore either leaves the
+                        # occurrence lost, exactly as before — the
+                        # refusal itself never changes.
+                        self._restore_claim(job_id, restore)
                         return {
                             "ok": False,
                             "ran": False,
