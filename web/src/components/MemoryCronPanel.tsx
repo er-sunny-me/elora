@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { Calendar, CircleDot, Clock, Database, FileText, FolderSearch, Pause, Pencil, Play, Plus, RefreshCw, Save, Search, Sparkles, Square, Trash2, Zap } from "lucide-react";
 import { api } from "../api";
-import type { CronJobItem, MacrosOverview, MemoryFilesOverview, MemoryItem, RagHit, RagStatus, UiMode } from "../types";
+import { QUEUE_BADGE_POLL_MS, mergeQueueBadges, queueBadgeText } from "../cronQueue";
+import type { CronJobItem, CronManualQueue, MacrosOverview, MemoryFilesOverview, MemoryItem, RagHit, RagStatus, UiMode } from "../types";
 
 type MemoryFileTab = "identity" | "memory" | "soul";
 
@@ -144,6 +145,68 @@ export function MemoryCronPanel({
     ahead: number;
     waiting: number;
   } | null>(null);
+
+  // Run 95 — queue badges for EVERY job's waiting manual runs
+  // (Run 94 limitation (72)): the note above only follows the run
+  // the dashboard itself started, so a run enqueued by the agent
+  // tool was invisible on its card. This map holds the live queue
+  // (GET /api/cron/<id>/queue, Run 94 endpoint) for each job that
+  // currently has runs waiting, polled every 5s; a job with nothing
+  // waiting has no entry. The merge keeps a badge on a failed poll
+  // (no flicker) and drops it when the queue empties or the job
+  // leaves the list. Polling pauses while the tab is hidden and
+  // resumes with an immediate sweep when it comes back.
+  const [cronQueueBadges, setCronQueueBadges] = useState<Record<number, CronManualQueue>>({});
+
+  useEffect(() => {
+    if (cronJobs.length === 0) {
+      setCronQueueBadges({});
+      return;
+    }
+    let cancelled = false;
+    let inFlight = false;
+    const sweep = async () => {
+      if (document.visibilityState === "hidden") return;
+      // A slow backend must not stack sweeps: a sweep that is still
+      // waiting skips its tick, and the next tick retries. The
+      // finally keeps a stray throw from wedging polling off.
+      if (inFlight) return;
+      inFlight = true;
+      try {
+        const results = await Promise.all(
+          cronJobs.map(async (j) => {
+            try {
+              const res = await api.getCronJobQueue(j.id);
+              return {
+                id: j.id,
+                queue: res.queue.queued.length > 0 ? res.queue : null,
+              };
+            } catch {
+              // One job's failed fetch keeps its previous badge
+              // (mergeQueueBadges); a deleted job's 404 is the same
+              // shape, and its badge drops when the job leaves the
+              // list on the next refresh.
+              return { id: j.id, queue: undefined as CronManualQueue | null | undefined };
+            }
+          }),
+        );
+        if (!cancelled) setCronQueueBadges((prev) => mergeQueueBadges(prev, results));
+      } finally {
+        inFlight = false;
+      }
+    };
+    void sweep();
+    const timer = setInterval(() => void sweep(), QUEUE_BADGE_POLL_MS);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void sweep();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [cronJobs]);
 
   // Run 90 — dashboard edit UI (OpenClaw cron.update, Run 88 endpoint).
   // One job editable at a time; the draft is prefilled from the job and
@@ -673,7 +736,16 @@ export function MemoryCronPanel({
           {cronJobs.length === 0 ? (
             <div style={{ color: "var(--text-muted)", fontSize: 13 }}>No scheduled reminders or cron jobs.</div>
           ) : (
-            cronJobs.map((j) => (
+            cronJobs.map((j) => {
+              // Run 95 — this job's queue badge text, computed once:
+              // the dashboard's own queue note (below) wins while it
+              // is following a run of this job; otherwise the polled
+              // badge from GET /api/cron/<id>/queue.
+              const queueBadge =
+                !cronQueueNote || cronQueueNote.id !== j.id
+                  ? queueBadgeText(cronQueueBadges[j.id])
+                  : null;
+              return (
               <div key={j.id} style={{ display: "flex", flexDirection: "column", gap: 8 }}>
               <div className="list-card">
                 <div style={{ flex: 1 }}>
@@ -704,6 +776,17 @@ export function MemoryCronPanel({
                     <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>
                       Queued · position {cronQueueNote.position} of {cronQueueNote.waiting} waiting (
                       {cronQueueNote.ahead} run{cronQueueNote.ahead === 1 ? "" : "s"} ahead)
+                    </div>
+                  )}
+                  {/* Run 95 — queue badge: waiting manual runs on this
+                      job, whoever enqueued them (dashboard Run-now or
+                      the agent tool). Null while the dashboard's own
+                      queue note above is showing for this job — that
+                      note names the dashboard run's own position, so
+                      the two would say the same queue twice. */}
+                  {queueBadge !== null && (
+                    <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>
+                      {queueBadge}
                     </div>
                   )}
                   {j.lastOutcome && (
@@ -839,7 +922,8 @@ export function MemoryCronPanel({
                 </div>
               )}
               </div>
-            ))
+              );
+            })
           )}
         </div>
       </div>
