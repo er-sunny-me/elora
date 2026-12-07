@@ -1377,6 +1377,306 @@ class TestAlreadyRunningOneShotRestoresClaim(unittest.TestCase):
                 del store.restore_cron_job_claim
 
 
+class TestAlreadyRunningSkipDeduped(unittest.TestCase):
+    """Run 113 — a restored one-shot that keeps losing the race
+    records its skip once per occurrence, not once per poll
+    (Run 112 limitation (92)).
+
+    OpenClaw never re-skips the same occurrence — its claim, budget
+    check and charge share one transaction (``src/cron/store/
+    run-queue.worker.ts``) — but it still treats repeats as one
+    incident: ``src/cron/service/timer-outcomes.ts`` counts
+    ``job.state.consecutiveSkipped`` and ``src/cron/service/
+    failure-alerts.ts`` alerts on the count, not on N separate
+    rows. Elora's restore (Run 112) re-enables the one-shot, so
+    every poll re-claimed it and wrote another
+    ``skipped_already_running`` row + ``cron:job:skipped`` event
+    while the in-flight fire ran — and ``cron_runs`` keeps only 50
+    rows per job, so a long macro evicted the job's real history.
+    Now the scheduler notes the first skip per (job, occurrence)
+    and only a debug line follows until the occurrence fires or a
+    new one is claimed.
+    """
+
+    def setUp(self):
+        self._schedulers = []
+
+    def tearDown(self):
+        for sched in self._schedulers:
+            try:
+                sched.stop(timeout=2.0)
+            except Exception:
+                pass
+
+    def _sched(self, store, on_trigger, on_event=None):
+        sched = PcCronScheduler(
+            store,
+            on_trigger,
+            poll_interval_sec=60.0,
+            now_fn=lambda: datetime.now(),
+            on_event=on_event,
+        )
+        self._schedulers.append(sched)
+        return sched
+
+    def _outcomes(self, store, job_id):
+        with store._connect() as conn:
+            rows = conn.execute(
+                "SELECT outcome FROM cron_runs WHERE job_id = ? "
+                "ORDER BY id",
+                (job_id,),
+            ).fetchall()
+        return [r[0] for r in rows]
+
+    def test_repeated_skips_of_restored_one_shot_record_once(self):
+        # The Run 112 scenario, stretched: a long manual fire holds
+        # the slot while three polls in a row re-claim the restored
+        # one-shot and lose the race. Only the first skip is a row
+        # + an event; the claim is still put back every time, so the
+        # occurrence fires once the slot frees.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            res = store.create_cron_job("Once", "do it", "once", PAST_ONCE)
+            jid = res["id"]
+            fired = []
+            skipped = []
+            entered = threading.Event()
+            release = threading.Event()
+
+            def on_trigger(job):
+                fired.append(job["id"])
+                entered.set()
+                release.wait(10.0)
+
+            def on_event(event, payload):
+                if event == CRON_JOB_SKIPPED:
+                    skipped.append(payload)
+
+            sched = self._sched(store, on_trigger, on_event=on_event)
+            due = store.poll_due_jobs()
+            self.assertEqual(len(due), 1)
+            thread = threading.Thread(
+                target=lambda: sched._fire_job(due[0], manual=True),
+                daemon=True,
+            )
+            try:
+                thread.start()
+                self.assertTrue(entered.wait(5.0))
+                for _ in range(3):
+                    result = sched._fire_job(due[0])
+                    self.assertFalse(result["ran"])
+                    self.assertEqual(result["reason"], "already-running")
+                self.assertEqual(
+                    self._outcomes(store, jid),
+                    [SKIPPED_ALREADY_RUNNING],
+                )
+                self.assertEqual(len(skipped), 1)
+                self.assertEqual(
+                    skipped[0].get("reason"), SKIP_REASON_ALREADY_RUNNING
+                )
+                # The restore still ran every poll: the job is
+                # enabled and the budget unspent by the skips.
+                self.assertEqual(_row(store, jid)["enabled"], 1)
+                self.assertEqual(_row(store, jid)["run_count"], 1)
+            finally:
+                release.set()
+                thread.join(timeout=5.0)
+            due2 = store.poll_due_jobs()
+            self.assertEqual([d["id"] for d in due2], [jid])
+            self.assertTrue(sched._fire_job(due2[0])["ran"])
+            self.assertEqual(fired, [jid, jid])
+            self.assertEqual(_row(store, jid)["run_count"], 2)
+            self.assertEqual(_row(store, jid)["enabled"], 0)
+
+    def test_two_one_shot_jobs_skip_independently(self):
+        # The dedupe key is per (job, occurrence): one job's skip
+        # never suppresses another job's first skip.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            res_a = store.create_cron_job("A", "do a", "once", PAST_ONCE)
+            res_b = store.create_cron_job("B", "do b", "once", PAST_ONCE)
+            jid_a, jid_b = res_a["id"], res_b["id"]
+            fired = []
+            skipped = []
+
+            def on_trigger(job):
+                fired.append(job["id"])
+
+            def on_event(event, payload):
+                if event == CRON_JOB_SKIPPED:
+                    skipped.append(payload)
+
+            sched = self._sched(store, on_trigger, on_event=on_event)
+            due = {d["id"]: d for d in store.poll_due_jobs()}
+            self.assertEqual(set(due), {jid_a, jid_b})
+            for jid in (jid_a, jid_b):
+                entered = threading.Event()
+                release = threading.Event()
+
+                def holding_trigger(job, _e=entered, _r=release):
+                    _e.set()
+                    _r.wait(10.0)
+
+                sched.on_trigger = holding_trigger
+                thread = threading.Thread(
+                    target=lambda _d=due[jid]: sched._fire_job(_d, manual=True),
+                    daemon=True,
+                )
+                try:
+                    thread.start()
+                    self.assertTrue(entered.wait(5.0))
+                    # Job A is skipped twice, job B once — each
+                    # job's first skip is still its own row + event.
+                    for _ in range(2 if jid == jid_a else 1):
+                        result = sched._fire_job(due[jid])
+                        self.assertFalse(result["ran"])
+                        self.assertEqual(result["reason"], "already-running")
+                finally:
+                    release.set()
+                    thread.join(timeout=5.0)
+                sched.on_trigger = on_trigger
+            self.assertEqual(
+                self._outcomes(store, jid_a), [SKIPPED_ALREADY_RUNNING]
+            )
+            self.assertEqual(
+                self._outcomes(store, jid_b), [SKIPPED_ALREADY_RUNNING]
+            )
+            self.assertEqual(len(skipped), 2)
+            self.assertEqual(
+                {p.get("jobId") for p in skipped}, {jid_a, jid_b}
+            )
+
+    def test_recurring_skips_are_never_deduped(self):
+        # A recurring occurrence's next run advances on every claim,
+        # so each skip is already a different occurrence: both are
+        # still emitted, exactly as before Run 113.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            res = store.create_cron_job("Ping", "ping", "interval", "1m")
+            jid, nxt = res["id"], res["nextRunAt"]
+            fired = []
+            skipped = []
+            entered = threading.Event()
+            release = threading.Event()
+
+            def on_trigger(job):
+                fired.append(job["id"])
+                entered.set()
+                release.wait(10.0)
+
+            def on_event(event, payload):
+                if event == CRON_JOB_SKIPPED:
+                    skipped.append(payload)
+
+            sched = self._sched(store, on_trigger, on_event=on_event)
+            due = store.poll_due_jobs(now_ms=nxt + 1000)
+            self.assertEqual(len(due), 1)
+            thread = threading.Thread(
+                target=lambda: sched._fire_job(due[0]), daemon=True
+            )
+            try:
+                thread.start()
+                self.assertTrue(entered.wait(5.0))
+                result = sched._fire_job(due[0])
+                self.assertFalse(result["ran"])
+                self.assertEqual(result["reason"], "already-running")
+            finally:
+                release.set()
+                thread.join(timeout=5.0)
+            # The next occurrence, claimed later, loses the race
+            # again — a second, distinct skip, still emitted.
+            advanced = _row(store, jid)["next_run_at"]
+            self.assertGreater(advanced, nxt)
+            due2 = store.poll_due_jobs(now_ms=advanced + 1000)
+            self.assertEqual([d["id"] for d in due2], [jid])
+            entered2 = threading.Event()
+            release2 = threading.Event()
+
+            def on_trigger2(job):
+                fired.append(job["id"])
+                entered2.set()
+                release2.wait(10.0)
+
+            sched.on_trigger = on_trigger2
+            thread2 = threading.Thread(
+                target=lambda: sched._fire_job(due2[0]), daemon=True
+            )
+            try:
+                thread2.start()
+                self.assertTrue(entered2.wait(5.0))
+                result = sched._fire_job(due2[0])
+                self.assertFalse(result["ran"])
+                self.assertEqual(result["reason"], "already-running")
+            finally:
+                release2.set()
+                thread2.join(timeout=5.0)
+            self.assertEqual(len(skipped), 2)
+            self.assertEqual(self._outcomes(store, jid), [])
+            self.assertEqual(fired, [jid, jid])
+
+    def test_fresh_scheduler_records_skip_again(self):
+        # The dedupe map is in-memory (like the in-flight guard
+        # itself): after a restart the same occurrence's skip is
+        # recorded once more — one extra row, never a hidden skip.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            res = store.create_cron_job("Once", "do it", "once", PAST_ONCE)
+            jid = res["id"]
+            entered = threading.Event()
+            release = threading.Event()
+
+            def on_trigger(job):
+                entered.set()
+                release.wait(10.0)
+
+            sched1 = self._sched(store, on_trigger)
+            due = store.poll_due_jobs()
+            self.assertEqual(len(due), 1)
+            thread = threading.Thread(
+                target=lambda: sched1._fire_job(due[0], manual=True),
+                daemon=True,
+            )
+            try:
+                thread.start()
+                self.assertTrue(entered.wait(5.0))
+                self.assertFalse(sched1._fire_job(due[0])["ran"])
+                self.assertEqual(
+                    self._outcomes(store, jid),
+                    [SKIPPED_ALREADY_RUNNING],
+                )
+            finally:
+                release.set()
+                thread.join(timeout=5.0)
+            # A new scheduler object — the restart shape — has an
+            # empty map, so the same occurrence's skip is recorded
+            # again rather than silently dropped.
+            entered2 = threading.Event()
+            release2 = threading.Event()
+
+            def on_trigger2(job):
+                entered2.set()
+                release2.wait(10.0)
+
+            sched2 = self._sched(store, on_trigger2)
+            due2 = store.poll_due_jobs()
+            self.assertEqual([d["id"] for d in due2], [jid])
+            thread2 = threading.Thread(
+                target=lambda: sched2._fire_job(due2[0], manual=True),
+                daemon=True,
+            )
+            try:
+                thread2.start()
+                self.assertTrue(entered2.wait(5.0))
+                self.assertFalse(sched2._fire_job(due2[0])["ran"])
+                self.assertEqual(
+                    self._outcomes(store, jid),
+                    [SKIPPED_ALREADY_RUNNING, SKIPPED_ALREADY_RUNNING],
+                )
+            finally:
+                release2.set()
+                thread2.join(timeout=5.0)
+
+
 class TestSpendFailureRestoresOccurrence(unittest.TestCase):
     """Run 109 — a spend failure restores the poll claim (limitation (84)).
 

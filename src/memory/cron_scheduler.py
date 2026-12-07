@@ -176,6 +176,24 @@ class PcCronScheduler:
         # can wait for the slot instead of failing at once.
         self._in_flight_jobs: Dict[Any, threading.Event] = {}
         self._in_flight_lock = threading.Lock()
+        # Already-running skips already recorded (Run 113): job id ->
+        # the ``next_run_at`` of the one-shot occurrence whose skip
+        # was recorded + emitted. A restored one-shot (Run 112) is
+        # re-claimed by every poll while the in-flight fire runs, so
+        # without this the same occurrence writes one
+        # ``skipped_already_running`` row + one ``cron:job:skipped``
+        # event per poll — and ``cron_runs`` keeps only 50 rows per
+        # job, so a long macro evicted the job's real history. The
+        # poll dict's ``next_run_at`` is the pre-advance value and
+        # never changes across re-claims of the same occurrence,
+        # while every new occurrence carries a different one, so the
+        # key is exact. In-memory only, like the in-flight guard
+        # itself: a restart may write one extra row before the map
+        # re-learns, which is harmless. Entries are bounded by the
+        # number of one-shot jobs that ever skipped — tiny, so no
+        # pruning is needed.
+        self._already_running_skips: Dict[Any, Any] = {}
+        self._already_running_skips_lock = threading.Lock()
         # Queued manual runs (Run 91, OpenClaw enqueueRun / run-queue):
         # enqueue_job_run only admits the run and returns its run id —
         # the actual fire happens on this worker thread, never on the
@@ -242,6 +260,30 @@ class PcCronScheduler:
                 outcome,
                 job_id,
             )
+
+    def _note_already_running_skip(self, job_id: Any, next_run_at: Any) -> bool:
+        """Run 113 — True when this already-running skip is the first
+        for this occurrence, False when the same occurrence was
+        already skipped (row + event already emitted).
+
+        Only the caller decides what "first" gates: the record and
+        the hook event. The claim restore (Run 112) is NOT gated —
+        it runs on every poll, because it is what keeps the
+        occurrence alive until the in-flight fire finishes. Only
+        one-shot jobs are deduped (see the call site): a recurring
+        occurrence's next run advances on every claim, so its skips
+        are already one per occurrence.
+        """
+        try:
+            with self._already_running_skips_lock:
+                if self._already_running_skips.get(job_id) == next_run_at:
+                    return False
+                self._already_running_skips[job_id] = next_run_at
+                return True
+        except TypeError:
+            # An unhashable next_run_at (never from the real store):
+            # fail open — record the skip rather than hide it.
+            return True
 
     def _clear_retry(self, job_id: Any) -> None:
         try:
@@ -501,20 +543,57 @@ class PcCronScheduler:
             # the in-flight fire outlasted that wait. The manual
             # caller gets the refusal directly; a poll occurrence
             # that loses the race is a skip, visible to hooks (Run 85
-            # rule: every skip is visible) — and a one-shot
-            # occurrence is recorded, because the poll already
-            # consumed it and it would otherwise vanish without a
-            # trace. The losing occurrence spends no run of the
-            # budget (Run 106): the spend happens below, after this
-            # claim, so only the fire that actually runs is counted.
-            logger.info(
-                "cron job skipped: already running (job id=%s title=%r)",
-                job_id,
-                job.get("title"),
-            )
-            if not manual:
-                if str(job.get("schedule_type")) == "once":
-                    self._record_run(job_id, SKIPPED_ALREADY_RUNNING)
+            # rule: every skip is visible — once per occurrence since
+            # Run 113; repeats of the same restored one-shot are not
+            # re-emitted) — and a one-shot occurrence is recorded,
+            # because the poll already consumed it and it would
+            # otherwise vanish without a trace. The losing occurrence
+            # spends no run of the budget (Run 106): the spend
+            # happens below, after this claim, so only the fire that
+            # actually runs is counted.
+            is_once = str(job.get("schedule_type")) == "once"
+            if manual:
+                # A manual run only lands here when the in-flight
+                # fire outlasted its wait (Runs 97/104) — the caller
+                # gets the refusal directly, nothing is recorded.
+                logger.info(
+                    "cron job skipped: already running (job id=%s title=%r)",
+                    job_id,
+                    job.get("title"),
+                )
+            else:
+                # Run 113 — dedupe: a restored one-shot (Run 112) is
+                # re-claimed by every poll while the in-flight fire
+                # runs, so the same occurrence would otherwise write
+                # one skip row + one skip event per poll. The first
+                # skip is recorded + emitted exactly as before; a
+                # repeat of the same occurrence is only a debug line.
+                # Recurring skips are never deduped (their next run
+                # advances on every claim, so each skip is already a
+                # different occurrence) — ``first_skip`` stays True
+                # for them and their behaviour is unchanged.
+                first_skip = True
+                if is_once:
+                    first_skip = self._note_already_running_skip(
+                        job_id, job.get("next_run_at")
+                    )
+                if first_skip:
+                    logger.info(
+                        "cron job skipped: already running (job id=%s title=%r)",
+                        job_id,
+                        job.get("title"),
+                    )
+                else:
+                    logger.debug(
+                        "cron job still skipped: already running "
+                        "(job id=%s title=%r); same occurrence, skip "
+                        "not recorded again",
+                        job_id,
+                        job.get("title"),
+                    )
+                if is_once:
+                    if first_skip:
+                        self._record_run(job_id, SKIPPED_ALREADY_RUNNING)
                     if not job.get("is_retry"):
                         # Run 112 — OpenClaw has no such shape: its
                         # claim, budget check and charge share one
@@ -551,10 +630,11 @@ class PcCronScheduler:
                             job_id, job.get("next_run_at"),
                             job.get("claimed_next_run_at"),
                         )
-                self._emit_event(
-                    CRON_JOB_SKIPPED,
-                    self._job_payload(job, reason=SKIP_REASON_ALREADY_RUNNING),
-                )
+                if first_skip:
+                    self._emit_event(
+                        CRON_JOB_SKIPPED,
+                        self._job_payload(job, reason=SKIP_REASON_ALREADY_RUNNING),
+                    )
             return {"ok": True, "ran": False, "reason": "already-running", "jobId": job_id}
         try:
             if manual:
