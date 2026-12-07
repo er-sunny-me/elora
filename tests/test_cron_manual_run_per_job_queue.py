@@ -230,12 +230,19 @@ class TestPerJobManualRunQueue(unittest.TestCase):
             for got in waiting:
                 self.assertTrue(got.get("enqueued"))
             self.assertEqual(len(sched._manual_runs), 1 + MAX_QUEUED_MANUAL_RUNS_PER_JOB)
-            # One more: refused, no record, queue untouched.
+            # One more: refused, no record, queue untouched. Run 94:
+            # the refusal also carries how many runs are waiting.
             before = len(sched._manual_runs)
             refused = sched.enqueue_job_run(res["id"])
             self.assertEqual(
                 refused,
-                {"ok": True, "ran": False, "reason": "queue-full", "jobId": res["id"]},
+                {
+                    "ok": True,
+                    "ran": False,
+                    "reason": "queue-full",
+                    "jobId": res["id"],
+                    "queuedCount": MAX_QUEUED_MANUAL_RUNS_PER_JOB,
+                },
             )
             self.assertEqual(len(sched._manual_runs), before)
             self.assertEqual(len(store.list_manual_runs(100)), before)

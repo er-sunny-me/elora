@@ -1,4 +1,4 @@
-import type { CronJobItem, CronRunRecord, ExecutionSnapshot, MemoryItem, PcSettings, SnapshotPayload } from "./types";
+import type { CronJobItem, CronManualQueue, CronRunRecord, ExecutionSnapshot, MemoryItem, PcSettings, SnapshotPayload } from "./types";
 
 const API_BASE =
   window.location.port === "5173" ? "http://127.0.0.1:8765" : "";
@@ -155,18 +155,29 @@ export const api = {
   // queue-full) is still a 200 with ran:false; only a missing
   // job is a 404, which requestJson throws as an Error. Run 93: a
   // repeat run of a job that is already firing is admitted and
-  // queues behind it instead of being refused.
+  // queues behind it instead of being refused. Run 94: an admitted
+  // run's answer carries its live queue position (queuePosition /
+  // runsAhead / queuedCount), and a queue-full refusal carries the
+  // waiting count — OpenClaw returns neither.
   runCronJob: (id: number) =>
-    requestJson<{ ok: boolean; enqueued?: boolean; runId?: string; ran?: boolean; reason?: string; jobId?: number }>(`/api/cron/${id}/run`, {
+    requestJson<{ ok: boolean; enqueued?: boolean; runId?: string; ran?: boolean; reason?: string; jobId?: number; queuePosition?: number; runsAhead?: number; queuedCount?: number }>(`/api/cron/${id}/run`, {
       method: "POST",
       body: "{}",
     }),
   // Run 91 — follow a queued manual run to its outcome (OpenClaw
   // waitForManualRun): polls GET /api/cron/runs/<runId> until the
   // record says done. A 404 means the run is no longer tracked (the
-  // app restarted, or the finished-records cap dropped it).
+  // app restarted, or the finished-records cap dropped it). Run 94:
+  // while the record is queued it carries queuePosition/runsAhead/
+  // queuedCount, so the poller can show where the run stands.
   getCronRun: (runId: string) =>
     requestJson<{ ok: boolean; run: CronRunRecord }>(`/api/cron/runs/${encodeURIComponent(runId)}`),
+  // Run 94 — per-job manual-run queue state without knowing any
+  // run id: the firing run plus the waiting runs in firing order.
+  // OpenClaw has no such read (its queuedManualRuns map is keyed
+  // by run id with no per-job view).
+  getCronJobQueue: (id: number) =>
+    requestJson<{ ok: boolean; queue: CronManualQueue }>(`/api/cron/${id}/queue`),
   // Run 90 — dashboard edit UI for the Run 88 PUT /api/cron/<id>
   // endpoint (OpenClaw cron.update). A partial patch: only the fields
   // present change; explicit null clears activeHours / timezone.

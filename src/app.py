@@ -3304,6 +3304,24 @@ def make_http_handler(backend: RosePcBackend):
                     return
                 self._send_json(200, {"ok": True, "run": record})
                 return
+            if path.startswith("/api/cron/") and path.endswith("/queue"):
+                # Run 94 — per-job manual-run queue state (OpenClaw
+                # has no such read: its queuedManualRuns map is
+                # keyed by run id with no per-job view). The
+                # dashboard can ask how many runs wait for a job
+                # without knowing any run id; the record endpoint
+                # above answers the same for one known run.
+                try:
+                    jid = int(path[len("/api/cron/") : -len("/queue")].strip("/"))
+                except ValueError:
+                    self._send_json(400, {"ok": False, "error": "Invalid job ID"})
+                    return
+                summary = backend.cron_scheduler.get_job_manual_queue(jid)
+                if summary is None:
+                    self._send_json(404, {"ok": False, "error": "Job not found"})
+                    return
+                self._send_json(200, {"ok": True, "queue": summary})
+                return
             if path == "/api/intelligence/overview":
                 qs = urllib.parse.parse_qs(parsed.query)
                 q = (qs.get("q") or [""])[0]

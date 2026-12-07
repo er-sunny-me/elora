@@ -389,6 +389,27 @@ export interface CronRunRecord {
   result: { ok: boolean; ran?: boolean; reason?: string; jobId?: number } | null;
   createdAtMs: number;
   finishedAtMs: number | null;
+  // Run 94 — live queue position while the run is still waiting
+  // (OpenClaw exposes none): 1-based among the job's waiting
+  // runs, runsAhead counts the runs that must fire first, and
+  // queuedCount is how many runs of the job are waiting in total.
+  // A settled record has queuePosition null and the counts 0.
+  queuePosition: number | null;
+  runsAhead: number;
+  queuedCount: number;
+}
+
+// Run 94 — per-job manual-run queue state (GET /api/cron/<id>/queue):
+// the firing run, if any, plus the waiting runs in firing order.
+export interface CronManualQueue {
+  jobId: number;
+  runningRunId: string | null;
+  queued: Array<{
+    runId: string;
+    queuePosition: number;
+    runsAhead: number;
+    createdAtMs: number;
+  }>;
 }
 
 export interface EnvSources {

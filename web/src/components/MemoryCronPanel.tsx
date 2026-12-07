@@ -133,6 +133,18 @@ export function MemoryCronPanel({
 
   const [cronRunning, setCronRunning] = useState(0);
 
+  // Run 94 — queue position of the run the dashboard is currently
+  // following (OpenClaw exposes none): while the polled record is
+  // still queued, the job card shows "Queued · position N of M
+  // waiting (K ahead)" under its schedule line, updated once a
+  // second from the record. Cleared when the run settles.
+  const [cronQueueNote, setCronQueueNote] = useState<{
+    id: number;
+    position: number;
+    ahead: number;
+    waiting: number;
+  } | null>(null);
+
   // Run 90 — dashboard edit UI (OpenClaw cron.update, Run 88 endpoint).
   // One job editable at a time; the draft is prefilled from the job and
   // Save sends only the fields that actually changed, so an untouched
@@ -224,15 +236,18 @@ export function MemoryCronPanel({
   const handleRunCron = async (id: number, title: string) => {
     if (cronRunning !== 0) return;
     setCronRunning(id);
-    const toastRunResult = (result: { ran?: boolean; reason?: string }) => {
+    const toastRunResult = (result: { ran?: boolean; reason?: string; queuedCount?: number }) => {
       if (result.ran) {
         onToast("info", `Ran now: ${title}`);
       } else if (result.reason === "disabled") {
         onToast("warn", `"${title}" is paused — enable it to run it now.`);
       } else if (result.reason === "queue-full") {
-        // Run 93: the job already has 3 manual runs waiting behind
-        // the one that is firing — try again when one finishes.
-        onToast("warn", `"${title}" already has 3 runs waiting — try again when one finishes.`);
+        // Run 93: the job already has waiting runs behind the one
+        // that is firing. Run 94: the refusal carries the waiting
+        // count, so the toast says the real number; 3 is only the
+        // fallback for a stale server that does not send it yet.
+        const waiting = result.queuedCount ?? 3;
+        onToast("warn", `"${title}" already has ${waiting} runs waiting — try again when one finishes.`);
       } else if (result.reason === "already-running") {
         // Only a poll fire racing the worker can still return this
         // as a run outcome (Run 93 admission never refuses it).
@@ -250,6 +265,19 @@ export function MemoryCronPanel({
         toastRunResult(res);
         return;
       }
+      // Run 94 — the admission answer says where the run stands:
+      // only toast when it is actually waiting behind other runs;
+      // a run that fires at once needs no queue note.
+      if ((res.runsAhead ?? 0) > 0) {
+        const position = res.queuePosition ?? 1;
+        const waiting = res.queuedCount ?? 1;
+        const ahead = res.runsAhead ?? 0;
+        setCronQueueNote({ id, position, ahead, waiting });
+        onToast(
+          "info",
+          `"${title}" queued — position ${position} of ${waiting} waiting (${ahead} run${ahead === 1 ? "" : "s"} ahead).`,
+        );
+      }
       for (let attempt = 0; attempt < 120; attempt++) {
         await new Promise((resolve) => setTimeout(resolve, 1000));
         let run;
@@ -259,6 +287,18 @@ export function MemoryCronPanel({
           await onRefresh(memInput);
           onToast("error", `"${title}" run is no longer tracked — it may still have run. Check the job list.`);
           return;
+        }
+        // Run 94 — while the record is still queued, keep the card
+        // note live: the position moves up as earlier runs finish.
+        if (run.run.status === "queued" && run.run.queuePosition !== null) {
+          setCronQueueNote({
+            id,
+            position: run.run.queuePosition,
+            ahead: run.run.runsAhead,
+            waiting: run.run.queuedCount,
+          });
+        } else {
+          setCronQueueNote(null);
         }
         if (run.run.status === "done" && run.run.result) {
           await onRefresh(memInput);
@@ -272,6 +312,7 @@ export function MemoryCronPanel({
       onToast("error", e instanceof Error ? e.message : String(e));
     } finally {
       setCronRunning(0);
+      setCronQueueNote(null);
     }
   };
 
@@ -659,6 +700,12 @@ export function MemoryCronPanel({
                   <div style={{ fontSize: 12, color: "var(--text-secondary)", fontFamily: "var(--font-mono)" }}>
                     {j.schedule_type}: {j.schedule_value} → {j.nextRunFormatted}
                   </div>
+                  {cronQueueNote && cronQueueNote.id === j.id && (
+                    <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>
+                      Queued · position {cronQueueNote.position} of {cronQueueNote.waiting} waiting (
+                      {cronQueueNote.ahead} run{cronQueueNote.ahead === 1 ? "" : "s"} ahead)
+                    </div>
+                  )}
                   {j.lastOutcome && (
                     <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>
                       Last run · {j.lastOutcome}

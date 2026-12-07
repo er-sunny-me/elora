@@ -401,6 +401,78 @@ class PcCronScheduler:
 
     # -- queued manual run (Run 91, OpenClaw enqueueRun / run-queue) --
 
+    def _manual_queue_state_locked(self, job_id: int, run_id: Optional[str] = None) -> Dict[str, Any]:
+        """Live queue state for one job's manual runs (lock held).
+
+        Run 94 — queue position (Run 93 limitation (70)): OpenClaw
+        exposes no queue position at all — its ``enqueueRun`` returns
+        only ``{ok, enqueued, runId}`` and its ``queuedManualRuns``
+        is an unordered ``Map<runId, Promise>`` — so the dashboard
+        could never say where a queued run stands. Elora can: the
+        records dict keeps admission order, so a queued run's
+        position is its index among the same job's queued records.
+        ``queuePosition`` is 1-based among the waiting runs;
+        ``runsAhead`` counts the runs that must fire before this one
+        (the firing run, if any, plus the queued runs ahead of it);
+        ``queuedCount`` is how many runs of the job are waiting in
+        total. All three are live-only — a settled record has no
+        position, so callers must read them only while the run is
+        queued (``get_manual_run`` attaches them at read time, never
+        stored, so a persisted snapshot can never go stale).
+        """
+        running_run_id = None
+        queued_run_ids = []
+        for rid, record in self._manual_runs.items():
+            if record.get("jobId") != job_id:
+                continue
+            if record.get("status") == "running":
+                running_run_id = rid
+            elif record.get("status") == "queued":
+                queued_run_ids.append(rid)
+        queue_position = None
+        runs_ahead = 0
+        if run_id is not None and run_id in queued_run_ids:
+            queue_position = queued_run_ids.index(run_id) + 1
+            runs_ahead = (1 if running_run_id is not None else 0) + (queue_position - 1)
+        return {
+            "runningRunId": running_run_id,
+            "queuedRunIds": queued_run_ids,
+            "queuePosition": queue_position,
+            "runsAhead": runs_ahead,
+            "queuedCount": len(queued_run_ids),
+        }
+
+    def get_job_manual_queue(self, job_id: Any) -> Optional[Dict[str, Any]]:
+        """Live queue state for one job's manual runs (Run 94).
+
+        ``{"jobId", "runningRunId", "queued": [{runId,
+        queuePosition, runsAhead, createdAtMs}]}`` — the queued list
+        is in firing order, so the dashboard (or an agent tool) can
+        show how many runs wait for a job without knowing any run
+        id. A missing job is None; a job with nothing waiting
+        returns an empty ``queued`` list.
+        """
+        try:
+            jid = int(job_id)
+        except (TypeError, ValueError):
+            return None
+        if self._get_job(jid) is None:
+            return None
+        with self._manual_runs_lock:
+            state = self._manual_queue_state_locked(jid)
+            queued = []
+            for index, rid in enumerate(state["queuedRunIds"]):
+                record = self._manual_runs[rid]
+                queued.append(
+                    {
+                        "runId": rid,
+                        "queuePosition": index + 1,
+                        "runsAhead": (1 if state["runningRunId"] is not None else 0) + index,
+                        "createdAtMs": record.get("createdAtMs"),
+                    }
+                )
+            return {"jobId": jid, "runningRunId": state["runningRunId"], "queued": queued}
+
     def _prune_manual_runs_locked(self) -> None:
         """Drop the oldest finished records past the cap (lock held).
 
@@ -712,7 +784,13 @@ class PcCronScheduler:
                     jid,
                     job.get("title"),
                 )
-                return {"ok": True, "ran": False, "reason": "queue-full", "jobId": jid}
+                return {
+                    "ok": True,
+                    "ran": False,
+                    "reason": "queue-full",
+                    "jobId": jid,
+                    "queuedCount": queued,
+                }
             self._manual_runs[run_id] = {
                 "runId": run_id,
                 "jobId": jid,
@@ -724,6 +802,18 @@ class PcCronScheduler:
             self._manual_run_events[run_id] = threading.Event()
             self._prune_manual_runs_locked()
             admitted = dict(self._manual_runs[run_id])
+            # Run 94 — the admission answer says where the run
+            # stands: its 1-based position among the job's waiting
+            # runs, how many runs must fire before it, and how many
+            # are waiting in total. Computed under the same lock as
+            # the admission, before the queue put, so the numbers
+            # describe this exact admission — the worker cannot have
+            # picked the run up yet. The position is NOT stored in
+            # the record: it is live-only and recomputed on read.
+            state = self._manual_queue_state_locked(jid, run_id)
+            queue_position = state["queuePosition"]
+            runs_ahead = state["runsAhead"]
+            queued_count = state["queuedCount"]
         # Run 92: the durable commit (OpenClaw commitCronRunRequests)
         # happens at admission — the request survives a restart even
         # if the worker never gets to it. Best-effort: a store that
@@ -731,7 +821,15 @@ class PcCronScheduler:
         self._persist_manual_run(admitted)
         self._ensure_manual_worker()
         self._manual_queue.put((run_id, jid))
-        return {"ok": True, "enqueued": True, "runId": run_id, "jobId": jid}
+        return {
+            "ok": True,
+            "enqueued": True,
+            "runId": run_id,
+            "jobId": jid,
+            "queuePosition": queue_position,
+            "runsAhead": runs_ahead,
+            "queuedCount": queued_count,
+        }
 
     def get_manual_run(self, run_id: Any) -> Optional[Dict[str, Any]]:
         """One queued manual run's record, or None when unknown.
@@ -743,18 +841,40 @@ class PcCronScheduler:
         the dashboard keeps showing what happened to the run it
         asked for. The fallback returns a copy and never re-caches:
         a record the cap pruned from memory stays pruned.
+
+        Run 94 — the record carries its live queue position while it
+        is still waiting: ``queuePosition`` (1-based among the job's
+        waiting runs), ``runsAhead`` (runs that must fire first) and
+        ``queuedCount`` (waiting runs in total), recomputed under the
+        records lock on every read, so the dashboard's poll sees the
+        position move as earlier runs finish. A settled record has
+        no position — ``queuePosition`` is None and the counts are 0
+        — and a durable record read back from the store carries the
+        same settled shape, because queue state is live-only.
         """
         if not isinstance(run_id, str):
             return None
         with self._manual_runs_lock:
             record = self._manual_runs.get(run_id)
             if record is not None:
-                return dict(record)
+                out = dict(record)
+                state = self._manual_queue_state_locked(record.get("jobId"), run_id)
+                out["queuePosition"] = state["queuePosition"]
+                out["runsAhead"] = state["runsAhead"]
+                out["queuedCount"] = state["queuedCount"]
+                return out
         try:
             getter = getattr(self.store, "get_manual_run", None)
             if getter is not None:
                 stored = getter(run_id)
-                return dict(stored) if stored is not None else None
+                if stored is not None:
+                    # Settled durable record: no live queue state.
+                    out = dict(stored)
+                    out["queuePosition"] = None
+                    out["runsAhead"] = 0
+                    out["queuedCount"] = 0
+                    return out
+                return None
         except Exception:
             logger.exception(
                 "cron manual run lookup failed in store (run id=%s); treating as unknown",
