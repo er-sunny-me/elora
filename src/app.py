@@ -10,7 +10,9 @@ import json
 import logging
 import mimetypes
 import os
+import signal
 import socket
+import subprocess
 import sys
 import threading
 import tempfile
@@ -3333,7 +3335,17 @@ def make_http_handler(backend: RosePcBackend):
                 return
 
             if path == "/api/health":
-                self._send_json(200, {"ok": True, "app": "rose-pc-web", "wsPort": backend.ws_port})
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "app": "rose-pc-web",
+                        "wsPort": backend.ws_port,
+                        "repoRoot": str(REPO_ROOT),
+                        "pid": os.getpid(),
+                        "hasGeminiKey": bool((backend.settings.api_key or "").strip()),
+                    },
+                )
                 return
             if path == "/api/state":
                 self._send_json(200, backend.get_snapshot())
@@ -4466,15 +4478,45 @@ async def _run_ws_server(backend: RosePcBackend) -> None:
             await asyncio.sleep(0.5)
 
 
-def _is_already_running(port: int) -> bool:
+def _get_running_instance(port: int) -> Optional[Dict[str, Any]]:
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=0.6):
             pass
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=1.0) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-            return bool(data.get("ok"))
+            if isinstance(data, dict) and data.get("ok"):
+                return data
+    except Exception:
+        pass
+    return None
+
+
+def _is_already_running(port: int) -> bool:
+    return _get_running_instance(port) is not None
+
+
+def _stop_running_instance(port: int, info: Dict[str, Any]) -> bool:
+    pid = info.get("pid")
+    if not isinstance(pid, int) or pid <= 0 or pid == os.getpid():
+        return False
+    try:
+        if sys.platform == "win32":
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                capture_output=True,
+                timeout=8,
+                check=False,
+            )
+        else:
+            os.kill(pid, signal.SIGTERM)
     except Exception:
         return False
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        if not _is_already_running(port):
+            return True
+        time.sleep(0.2)
+    return not _is_already_running(port)
 
 
 def _ensure_stdio_streams() -> None:
@@ -4504,14 +4546,26 @@ def main() -> None:
     parser.add_argument("--ws-port", type=int, default=DEFAULT_WS_PORT)
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--tray", action="store_true", help="Show Windows system tray icon for silent desktop app mode")
+    parser.add_argument("--replace", action="store_true", help="Stop an older running Elora instance on this port before starting")
     args = parser.parse_args()
 
     url = f"http://127.0.0.1:{args.port}"
-    if _is_already_running(args.port):
-        print(f"Rose PC Web Agent already running at {url}")
-        if not args.no_browser:
-            webbrowser.open(url)
-        return
+    running_info = _get_running_instance(args.port)
+    if running_info is not None:
+        if args.replace and _stop_running_instance(args.port, running_info):
+            running_info = None
+        else:
+            other_root = str(running_info.get("repoRoot") or "").strip()
+            other_pid = running_info.get("pid")
+            print(f"Rose PC Web Agent already running at {url}")
+            if other_root and os.path.normcase(os.path.abspath(other_root)) != os.path.normcase(os.path.abspath(str(REPO_ROOT))):
+                print(f"Running instance path: {other_root} (PID {other_pid or 'unknown'}).")
+                print(f"Current folder is {REPO_ROOT}. Pass --replace or quit the old tray instance to use this folder's .env.")
+            elif not running_info.get("hasGeminiKey"):
+                print("Note: The running instance has no GEMINI_API_KEY loaded; restart it or pass --replace after editing .env.")
+            if not args.no_browser:
+                webbrowser.open(url)
+            return
 
     backend = RosePcBackend(http_port=args.port, ws_port=args.ws_port)
     backend.start_background_workers()

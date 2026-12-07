@@ -13,4 +13,4 @@ if not exist "web\dist\index.html" (
     call npm run build
     popd
 )
-".venv\Scripts\python.exe" app.py
+".venv\Scripts\python.exe" app.py %*
