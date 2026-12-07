@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Calendar, CircleDot, Clock, Database, FileText, FolderSearch, Pause, Pencil, Play, Plus, RefreshCw, Save, Search, Sparkles, Square, Trash2, Zap } from "lucide-react";
 import { api } from "../api";
 import { QUEUE_BADGE_POLL_MS, mergeQueueBadges, queueBadgeText } from "../cronQueue";
-import { formatStaggerLabel, parseStaggerMinutes, staggerInputValue } from "../cronStagger";
+import { createStaggerMs, formatStaggerLabel, parseStaggerMinutes, staggerInputValue } from "../cronStagger";
 import type { CronJobItem, CronManualQueue, MacrosOverview, MemoryFilesOverview, MemoryItem, RagHit, RagStatus, UiMode } from "../types";
 
 type MemoryFileTab = "identity" | "memory" | "soul";
@@ -39,6 +39,11 @@ export function MemoryCronPanel({
   const [cronType, setCronType] = useState("once");
   const [cronVal, setCronVal] = useState("10m");
   const [cronAuto, setCronAuto] = useState(false);
+  // Run 101 — stagger window for the job being created, in minutes
+  // as typed: blank = default (5 min), "0" = exact. Same helpers as
+  // the Run 100 edit form; blank omits the key on create (the edit
+  // form sends null to clear, a new job has nothing to clear).
+  const [cronStagger, setCronStagger] = useState("");
   const [macroName, setMacroName] = useState("");
   const [macroBusy, setMacroBusy] = useState("");
   const [ragQuery, setRagQuery] = useState("");
@@ -108,6 +113,14 @@ export function MemoryCronPanel({
 
   const handleAddCron = async () => {
     const title = cronTitle.trim() || "Reminder";
+    // Run 101 — stagger: parse first, so a bad value stops the
+    // create with a toast instead of failing the whole POST on the
+    // backend (same rule as the Run 100 edit save).
+    const stagger = createStaggerMs(cronStagger);
+    if (!stagger.ok) {
+      onToast("error", stagger.error);
+      return;
+    }
     try {
       await api.addCronJob({
         title,
@@ -115,8 +128,10 @@ export function MemoryCronPanel({
         scheduleType: cronType,
         scheduleValue: cronVal.trim() || "10m",
         autoExecute: cronAuto,
+        ...(stagger.staggerMs !== undefined ? { staggerMs: stagger.staggerMs } : {}),
       });
       setCronTitle("");
+      setCronStagger("");
       await onRefresh(memInput);
       onToast("info", `Scheduled: ${title}`);
     } catch (e) {
@@ -753,6 +768,24 @@ export function MemoryCronPanel({
           />
           Auto-execute autonomously with tools when due
         </label>
+
+        {/* Run 101 — stagger window for the new job, in minutes:
+            blank = default (5 min), 0 = fire exactly on schedule.
+            Only top-of-hour recurring schedules stagger; once /
+            interval jobs ignore it (backend rule, same as the Run
+            100 edit form). A bad value stops the create with a
+            toast — nothing is sent. */}
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
+          <input
+            className="field"
+            style={{ flex: 1, minWidth: 200 }}
+            value={cronStagger}
+            onChange={(e) => setCronStagger(e.target.value)}
+            placeholder="Stagger in minutes, 0 = exact (blank = default 5 min)"
+            aria-label="Stagger in minutes"
+            inputMode="decimal"
+          />
+        </div>
 
         <div className="list-stack">
           {cronJobs.length === 0 ? (

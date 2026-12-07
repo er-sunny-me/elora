@@ -128,12 +128,18 @@ export const api = {
       method: "DELETE",
     }),
   getCronJobs: () => requestJson<{ items: CronJobItem[] }>("/api/cron"),
+  // Run 101 — the create form sends staggerMs too (OpenClaw
+  // staggerMs, Run 100 limitation (77)): optional, in milliseconds
+  // (0 = exact); omitted entirely when the create input is blank,
+  // so the backend default window applies. The backend validates it
+  // in create_cron_job and refuses a bad value with a 400.
   addCronJob: (payload: {
     title: string;
     instruction: string;
     scheduleType: string;
     scheduleValue: string;
     autoExecute: boolean;
+    staggerMs?: number;
   }) =>
     requestJson<{ ok: boolean; id?: number }>("/api/cron", {
       method: "POST",

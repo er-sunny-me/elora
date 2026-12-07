@@ -101,3 +101,22 @@ export function parseStaggerMinutes(
   }
   return { ok: true, staggerMs: Math.floor(minutes * MS_PER_MINUTE) };
 }
+
+// Parse the create form's stagger input into the payload field.
+// Same rules as parseStaggerMinutes, but blank means "omit the key"
+// (a new job has nothing to clear — the backend default applies),
+// while an explicit value, including 0 = exact, is sent. The
+// component spreads the returned field only when present, so a
+// blank create input never sends staggerMs at all.
+export function createStaggerMs(
+  text: string,
+): { ok: true; staggerMs?: number } | { ok: false; error: string } {
+  const parsed = parseStaggerMinutes(text);
+  if (!parsed.ok) {
+    return parsed;
+  }
+  if (parsed.staggerMs === null) {
+    return { ok: true };
+  }
+  return { ok: true, staggerMs: parsed.staggerMs };
+}
