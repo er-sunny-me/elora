@@ -14,6 +14,20 @@ from src.voice.gemini_live import GeminiLivePcClient, PcSettings
 class TestChromeTabReuseAndAntiSpam(unittest.TestCase):
     def test_tab_matching_handles_youtube_studio_and_domains(self):
         self.assertTrue(_tab_matches_target("https://studio.youtube.com", "Channel dashboard - YouTube Studio"))
+        # CRITICAL regression guard: studio.youtube.com must NEVER match a regular youtube.com video tab
+        self.assertFalse(
+            _tab_matches_target(
+                "https://studio.youtube.com",
+                "(1370) Lyrical: Chammak Challo | Ra One - YouTube - Audio playing",
+            )
+        )
+        self.assertFalse(
+            _tab_matches_target(
+                "https://studio.youtube.com",
+                "(1370) Lyrical: Chammak Challo - YouTube",
+                tab_url="youtube.com/watch?v=oAVhUAaVCVQ",
+            )
+        )
         self.assertTrue(
             _tab_matches_target(
                 "https://studio.youtube.com",
@@ -22,6 +36,90 @@ class TestChromeTabReuseAndAntiSpam(unittest.TestCase):
             )
         )
         self.assertFalse(_tab_matches_target("https://github.com/er-sunny-me/elora", "YouTube Studio"))
+
+    def test_match_tab_query_handles_youtube_creator_studio_alias(self):
+        tabs = [
+            {"index": 1, "title": "(1370) Lyrical: Chammak Challo - YouTube - Audio playing", "active": True, "hwnd": 1},
+            {"index": 2, "title": "er-sunny-me/elora", "active": False, "hwnd": 1},
+            {"index": 3, "title": "Google Keep", "active": False, "hwnd": 1},
+            {"index": 4, "title": "Channel dashboard - YouTube Studio", "active": False, "hwnd": 1},
+        ]
+        hit = BrowserProvider._match_tab_query("YouTube Creator Studio", tabs)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["title"], "Channel dashboard - YouTube Studio")
+
+    def test_same_chrome_browser_click_resolves_element_ref_or_rejects_missing_ref(self):
+        bp = BrowserProvider(profile_getter=lambda: "Profile 1", headed_getter=lambda: True)
+        bp.chrome_exe = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+        ctrl = PcController(lambda: False, lambda _: None, browser_provider=bp)
+        ctrl._last_elements["e8"] = {"id": "e8", "name": "Create", "type": "Button", "center": [500, 120]}
+
+        with patch.object(bp, "should_use_same_chrome_direct", return_value=True), patch.object(
+            ctrl, "_focus_chrome_window", return_value=True
+        ):
+            # When e99 is missing, rejects cleanly instead of OCR-searching literal "@e99"
+            miss = ctrl.execute("browser_click", {"target": "@e99"})
+            self.assertFalse(miss["ok"])
+            self.assertIn("not in Chrome's current elements", miss["error"])
+
+        # When e8 IS in _last_elements, resolves to click_element(elementId='e8')
+        calls = []
+        orig_inner = ctrl._execute_inner
+
+        def fake_inner(n, a):
+            if n == "click_element":
+                calls.append((n, a))
+                return {"ok": True, "verified": True, "elementId": a.get("elementId")}
+            return orig_inner(n, a)
+
+        with patch.object(bp, "should_use_same_chrome_direct", return_value=True), patch.object(
+            ctrl, "_focus_chrome_window", return_value=True
+        ), patch.object(ctrl, "_execute_inner", side_effect=fake_inner):
+            hit = ctrl.execute("browser_click", {"target": "@e8"})
+            self.assertTrue(hit["ok"], hit)
+            self.assertEqual(calls, [("click_element", {"elementId": "e8"})])
+
+    def test_ocr_screen_lines_crop_rect_offsets_coordinates(self):
+        from PIL import Image
+
+        ctrl = PcController(lambda: False, lambda _: None)
+
+        class _FakeShot:
+            def __init__(self, w, h):
+                self.size = (w, h)
+                self.bgra = b"\x00\x00\x00\xff" * (w * h)
+
+        class _FakeSct:
+            monitors = [{"left": 0, "top": 0, "width": 1920, "height": 1080}, {"left": 0, "top": 0, "width": 1920, "height": 1080}]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def grab(self, mon):
+                return _FakeShot(mon["width"], mon["height"])
+
+        recorded = {}
+
+        def fake_run_ocr(path, left_off=0, top_off=0):
+            with Image.open(path) as im:
+                recorded["crop_size"] = im.size
+            recorded["left_off"] = left_off
+            recorded["top_off"] = top_off
+            return {"ok": True, "lines": [{"text": "Create", "cx": 50 + left_off, "cy": 30 + top_off}]}
+
+        with patch("src.automation.pc_controller.mss.mss", return_value=_FakeSct()), patch.object(
+            ctrl, "_run_ocr_on_image_file", side_effect=fake_run_ocr
+        ):
+            out = ctrl._ocr_screen_lines(crop_rect=(400, 100, 1400, 900))
+            self.assertTrue(out["ok"])
+            self.assertEqual(recorded["crop_size"], (1000, 800))
+            self.assertEqual(recorded["left_off"], 400)
+            self.assertEqual(recorded["top_off"], 100)
+            self.assertEqual(out["lines"][0]["cx"], 450)
+            self.assertEqual(out["lines"][0]["cy"], 130)
 
     def test_open_url_reuses_already_active_or_open_tab_instead_of_spawning(self):
         bp = BrowserProvider(profile_getter=lambda: "Profile 1", headed_getter=lambda: True)

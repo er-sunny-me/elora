@@ -13,14 +13,14 @@ Follow this workflow whenever working in Google Chrome or any web application:
    - `browser_open(url)` automatically checks open tabs and switches to a matching already-open tab when `newTab` is not set. **NEVER** call `browser_open` repeatedly for the same site/URL if a tab is already open — use `browser_tabs(action="switch", value="<tab title or site>")` instead.
    - Only pass `newTab: true` when you genuinely need a separate second tab for a different site.
 
-2. **READ & TRANSFER DATA ACROSS WEBSITES (e.g. Website Info -> YouTube Studio)**
-   - Step 1: Read the source page/tab cleanly via `browser_get_text` / `browser_snapshot` (or `fetch_webpage` for static pages) until you have the exact facts/titles/descriptions. Do NOT invent unverified page text or wait on a loading screen (`Please, wait...`).
-   - Step 2: Switch back to the existing target tab (e.g. `browser_tabs(action="switch", value="YouTube Studio")`) instead of opening a fresh YouTube Studio tab.
-   - Step 3: Run `browser_snapshot` (or `read_screen_text`) to see exact visible field labels/placeholders (`Title`, `Description`, `Add title`, `Next`, `Save`).
-   - Step 4: Fill fields accurately:
-     - When CDP remote debugging is connected (`@e1` refs present), pass the `@e...` ref to `browser_fill` / `browser_click`.
-     - When in `real-chrome-same-window` OCR mode (no `@e` refs), pass the **exact visible label/placeholder text** from the snapshot (or use `click_screen_text` then `type_text`) — NEVER pass fake `@e1` or CSS selectors in OCR mode.
-   - Step 5: Verify every click, fill, and save with `browser_snapshot` / `get_screen_state` before announcing completion.
+2. **READ & TRANSFER DATA ACROSS WEBSITES (e.g. Google Keep / Website -> YouTube Studio)**
+   - Step 1: Read and note ALL required values from the source tab in ONE pass (`browser_snapshot` / `browser_get_text` — e.g. video file path, Title, Description, schedule time) BEFORE switching tabs so you never ping-pong back and forth.
+   - Step 2: Switch cleanly to the destination tab using `browser_tabs(action="switch", value="YouTube Studio")` (or `browser_open("https://studio.youtube.com")` which auto-switches to the existing Studio tab).
+   - Step 3: Run `browser_snapshot` to inspect visible buttons/fields (`Create`, `Upload videos`, `Select files`, `Title`, `Description`, `Next`, `Save`).
+   - Step 4: Click & fill accurately:
+     - When CDP refs exist (`provider == "agent-browser"`), pass `@e...` ref to `browser_click` / `browser_fill`.
+     - When in `real-chrome-same-window` mode, pass **exact visible button/label text** (e.g. `"Create"`, `"Upload videos"`, `"Select files"`, `"Title"`, `"Description"`) or an exact `id` returned by `browser_snapshot`'s `elements` list — NEVER guess `@e8` / `@e166`!
+   - Step 5: Verify every click, file selection, field fill, and draft/schedule state with `browser_snapshot` before announcing completion.
 
 3. **REAL CHROME PROFILE & CAPTCHA RULES**
    - Always work inside the user's active real Chrome window/profile (`browser_list_profiles` / `browser_switch_profile`).

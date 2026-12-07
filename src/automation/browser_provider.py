@@ -110,6 +110,7 @@ _SITE_TITLE_HINTS = {
     "mail.google.com": ("gmail",),
     "drive.google.com": ("google drive",),
     "docs.google.com": ("google docs",),
+    "keep.google.com": ("google keep",),
     "instagram.com": ("instagram",),
     "discord.com": ("discord",),
     "web.whatsapp.com": ("whatsapp",),
@@ -127,6 +128,8 @@ def _parse_url_parts(url: str) -> Tuple[str, str, str]:
         host = (parsed.netloc or "").lower().split(":")[0]
         if host.startswith("www."):
             host = host[4:]
+        elif host.startswith("m."):
+            host = host[2:]
         path = (parsed.path or "").rstrip("/")
         norm = f"{host}{path}"
         if parsed.query:
@@ -150,13 +153,14 @@ def _tab_matches_target(target_url: str, tab_title: str = "", tab_url: str = "")
             return True
         if t_path and a_norm.startswith(t_norm):
             return True
+        if a_host != t_host:
+            return False
     low_title = (tab_title or "").lower()
     if not low_title:
         return False
-    for hint_host, hints in _SITE_TITLE_HINTS.items():
-        if t_host == hint_host or t_host.endswith("." + hint_host):
-            if any(h in low_title for h in hints):
-                return True
+    # Exact host match only — never let studio.youtube.com fall back onto generic youtube.com hints.
+    if t_host in _SITE_TITLE_HINTS:
+        return any(h in low_title for h in _SITE_TITLE_HINTS[t_host])
     # Generic second-level domain match when navigating to a site root
     if not t_path:
         parts = [p for p in t_host.split(".") if p and p not in ("www", "app", "web", "m")]
@@ -487,73 +491,123 @@ class BrowserProvider:
         return hwnds
 
     def list_real_chrome_tabs(self) -> Dict[str, Any]:
-        """Inspect open Chrome tabs and active address-bar URL via Windows UI Automation."""
+        """Inspect all open Chrome tabs and active address-bar URL via native UIA FindAll."""
         hwnds = self._find_real_chrome_hwnds()
         if not hwnds:
             return {"ok": False, "tabs": [], "activeUrl": "", "activeTitle": ""}
         try:
+            import comtypes.client
             import uiautomation as auto
 
             tabs: List[Dict[str, Any]] = []
+            seen_tabs: set[Tuple[int, str, int]] = set()
             active_url = ""
             active_title = ""
             with auto.UIAutomationInitializerInThread():
+                library = comtypes.client.GetModule("UIAutomationCore.dll")
+                client = comtypes.client.CreateObject(
+                    "{ff48dba4-60ef-4201-aa87-54103eef594e}",
+                    interface=library.IUIAutomation,
+                )
+                tab_cond = client.CreatePropertyCondition(30003, 50019)   # UIA_ControlTypePropertyId == TabItem
+                edit_cond = client.CreatePropertyCondition(30003, 50004)  # UIA_ControlTypePropertyId == Edit
+
                 for hwnd in hwnds[:2]:
                     win = auto.ControlFromHandle(hwnd)
-                    if not win:
+                    root = client.ElementFromHandle(hwnd)
+                    if not win or not root:
                         continue
                     if not active_title:
                         active_title = (win.Name or "").strip()
 
-                    def _walk(ctrl, depth: int):
-                        nonlocal active_url
-                        if depth > 11 or len(tabs) >= 40:
-                            return
+                    tab_matches = root.FindAll(library.TreeScope_Descendants, tab_cond)
+                    for i in range(min(40, tab_matches.Length)):
                         try:
-                            ctype = ctrl.ControlTypeName
-                            if ctype == "TabItemControl":
-                                title = (ctrl.Name or "").strip()
-                                if title:
-                                    sel = False
-                                    try:
-                                        pat = ctrl.GetPattern(auto.PatternId.SelectionItemPattern)
-                                        sel = bool(pat and pat.IsSelected)
-                                    except Exception:
-                                        pass
-                                    rect = getattr(ctrl, "BoundingRectangle", None)
-                                    cx = (rect.left + rect.right) // 2 if rect and rect.width() > 0 else None
-                                    cy = (rect.top + rect.bottom) // 2 if rect and rect.height() > 0 else None
-                                    tabs.append(
-                                        {
-                                            "index": len(tabs) + 1,
-                                            "title": title,
-                                            "active": sel,
-                                            "hwnd": hwnd,
-                                            "center": [cx, cy] if cx is not None else None,
-                                        }
-                                    )
-                                return
-                            if not active_url and ctype == "EditControl":
+                            ctrl = auto.Control.CreateControlFromElement(tab_matches.GetElement(i))
+                            title = (ctrl.Name or "").strip()
+                            if not title:
+                                continue
+                            sel = False
+                            try:
+                                pat = ctrl.GetPattern(auto.PatternId.SelectionItemPattern)
+                                sel = bool(pat and pat.IsSelected)
+                            except Exception:
+                                pass
+                            rect = getattr(ctrl, "BoundingRectangle", None)
+                            cx = (rect.left + rect.right) // 2 if rect and rect.width() > 0 else None
+                            cy = (rect.top + rect.bottom) // 2 if rect and rect.height() > 0 else None
+                            dedup = (hwnd, title, cx or -1)
+                            if dedup in seen_tabs:
+                                continue
+                            seen_tabs.add(dedup)
+                            tabs.append(
+                                {
+                                    "index": len(tabs) + 1,
+                                    "title": title,
+                                    "active": sel,
+                                    "hwnd": hwnd,
+                                    "center": [cx, cy] if cx is not None else None,
+                                }
+                            )
+                        except Exception:
+                            continue
+
+                    if not active_url:
+                        edit_matches = root.FindAll(library.TreeScope_Descendants, edit_cond)
+                        for i in range(min(12, edit_matches.Length)):
+                            try:
+                                ctrl = auto.Control.CreateControlFromElement(edit_matches.GetElement(i))
                                 cname = (ctrl.Name or "").lower()
                                 if "address" in cname or "search bar" in cname or "omnibox" in cname:
-                                    try:
-                                        vpat = ctrl.GetPattern(auto.PatternId.ValuePattern)
-                                        if vpat and vpat.Value:
-                                            active_url = str(vpat.Value).strip()
-                                    except Exception:
-                                        pass
-                            for child in ctrl.GetChildren():
-                                _walk(child, depth + 1)
-                        except Exception:
-                            pass
-
-                    _walk(win, 0)
+                                    vpat = ctrl.GetPattern(auto.PatternId.ValuePattern)
+                                    if vpat and vpat.Value:
+                                        active_url = str(vpat.Value).strip()
+                                        break
+                            except Exception:
+                                continue
             return {"ok": True, "tabs": tabs, "activeUrl": active_url, "activeTitle": active_title}
         except Exception:
             return {"ok": False, "tabs": [], "activeUrl": "", "activeTitle": ""}
 
+    @staticmethod
+    def _match_tab_query(query: str, tabs: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """Match a tab by index, substring, domain/URL, or significant keyword overlap."""
+        q = (query or "").strip()
+        if not q or not tabs:
+            return None
+        if q.isdigit():
+            idx = int(q)
+            hit = next((t for t in tabs if t["index"] == idx), None)
+            if hit is not None:
+                return hit
+        ql = q.lower()
+        hit = next((t for t in tabs if ql in t["title"].lower()), None)
+        if hit is not None:
+            return hit
+        if "." in q or "/" in q or q.startswith("http"):
+            hit = next((t for t in tabs if _tab_matches_target(q, t["title"])), None)
+            if hit is not None:
+                return hit
+        # Token overlap handles aliases like "YouTube Creator Studio" -> "Channel dashboard - YouTube Studio"
+        filler = {"tab", "page", "chrome", "google", "the", "open", "creator", "app", "website", "site"}
+        q_tokens = [tok for tok in re.findall(r"[a-z0-9]+", ql) if len(tok) >= 3 and tok not in filler]
+        if q_tokens:
+            best_score = 0.0
+            best_tab = None
+            for t in tabs:
+                tl = t["title"].lower()
+                matched = sum(1 for tok in q_tokens if tok in tl)
+                if matched == len(q_tokens) or (len(q_tokens) >= 2 and matched >= 2):
+                    score = matched / len(q_tokens)
+                    if score > best_score:
+                        best_score = score
+                        best_tab = t
+            if best_tab is not None:
+                return best_tab
+        return None
+
     def switch_real_chrome_tab(self, query: str) -> Dict[str, Any]:
-        """Switch to an existing real Chrome tab by index, title substring, or target URL."""
+        """Switch to an existing real Chrome tab by index, title/keyword match, or target URL."""
         q = (query or "").strip()
         if not q:
             return {"ok": False, "error": "Tab title, URL, or index is required."}
@@ -562,20 +616,17 @@ class BrowserProvider:
         if not tabs:
             return {"ok": False, "error": "Could not inspect open Chrome tabs via UIA."}
 
-        match = None
-        if q.isdigit():
-            idx = int(q)
-            match = next((t for t in tabs if t["index"] == idx), None)
+        match = self._match_tab_query(q, tabs)
         if match is None:
-            ql = q.lower()
-            match = next((t for t in tabs if ql in t["title"].lower()), None)
-        if match is None and ("." in q or "/" in q or q.startswith("http")):
-            match = next((t for t in tabs if _tab_matches_target(q, t["title"])), None)
-        if match is None:
-            return {"ok": False, "error": f"No open Chrome tab matches '{q}'.", "tabs": [{"index": t["index"], "title": t["title"], "active": t["active"]} for t in tabs]}
+            return {
+                "ok": False,
+                "error": f"No open Chrome tab matches '{q}'.",
+                "tabs": [{"index": t["index"], "title": t["title"], "active": t["active"]} for t in tabs],
+            }
 
         try:
             import ctypes
+            import comtypes.client
             import pyautogui
             import uiautomation as auto
 
@@ -584,29 +635,32 @@ class BrowserProvider:
             ctypes.windll.user32.SetForegroundWindow(hwnd)
             selected = False
             with auto.UIAutomationInitializerInThread():
-                win = auto.ControlFromHandle(hwnd)
-                if win:
-                    def _find_and_select(ctrl, depth: int) -> bool:
-                        if depth > 11:
-                            return False
+                library = comtypes.client.GetModule("UIAutomationCore.dll")
+                client = comtypes.client.CreateObject(
+                    "{ff48dba4-60ef-4201-aa87-54103eef594e}",
+                    interface=library.IUIAutomation,
+                )
+                root = client.ElementFromHandle(hwnd)
+                if root:
+                    tab_cond = client.CreatePropertyCondition(30003, 50019)
+                    tab_matches = root.FindAll(library.TreeScope_Descendants, tab_cond)
+                    for i in range(min(40, tab_matches.Length)):
                         try:
-                            if ctrl.ControlTypeName == "TabItemControl" and (ctrl.Name or "").strip() == match["title"]:
-                                pat = ctrl.GetPattern(auto.PatternId.SelectionItemPattern)
-                                if pat:
-                                    pat.Select(waitTime=0)
-                                    return True
-                                inv = ctrl.GetPattern(auto.PatternId.InvokePattern)
-                                if inv:
-                                    inv.Invoke(waitTime=0)
-                                    return True
-                            for ch in ctrl.GetChildren():
-                                if _find_and_select(ch, depth + 1):
-                                    return True
+                            ctrl = auto.Control.CreateControlFromElement(tab_matches.GetElement(i))
+                            if (ctrl.Name or "").strip() != match["title"]:
+                                continue
+                            pat = ctrl.GetPattern(auto.PatternId.SelectionItemPattern)
+                            if pat:
+                                pat.Select(waitTime=0)
+                                selected = True
+                                break
+                            inv = ctrl.GetPattern(auto.PatternId.InvokePattern)
+                            if inv:
+                                inv.Invoke(waitTime=0)
+                                selected = True
+                                break
                         except Exception:
-                            pass
-                        return False
-
-                    selected = _find_and_select(win, 0)
+                            continue
             if not selected and match.get("center"):
                 pyautogui.click(match["center"][0], match["center"][1])
                 selected = True

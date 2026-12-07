@@ -1384,7 +1384,30 @@ class PcController:
                 lines.append(rec)
         return {"ok": True, "lines": lines}
 
-    def _ocr_screen_lines(self) -> Dict[str, Any]:
+    def _get_chrome_window_rect(self) -> Optional[Tuple[int, int, int, int]]:
+        try:
+            title = (self.get_active_window_title() or "").lower()
+            if "chrome" not in title:
+                return None
+            hwnd = user32.GetForegroundWindow()
+            if not hwnd:
+                return None
+            rect = ctypes.wintypes.RECT()
+            if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                return None
+            if (rect.right - rect.left) >= 200 and (rect.bottom - rect.top) >= 200:
+                return (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+        except Exception:
+            pass
+        return None
+
+    def _ocr_chrome_lines(self) -> Dict[str, Any]:
+        rect = self._get_chrome_window_rect()
+        if rect is not None:
+            return self._ocr_screen_lines(crop_rect=rect)
+        return self._ocr_screen_lines()
+
+    def _ocr_screen_lines(self, crop_rect: Optional[Tuple[int, int, int, int]] = None) -> Dict[str, Any]:
         """Run built-in Windows WinRT OCR via persistent worker and return lines with screen (cx, cy)."""
         tmp_path = None
         try:
@@ -1394,6 +1417,16 @@ class PcController:
                 img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
                 left_off = int(mon.get("left", 0))
                 top_off = int(mon.get("top", 0))
+                if crop_rect is not None:
+                    rx1, ry1, rx2, ry2 = crop_rect
+                    cx1 = max(0, rx1 - left_off)
+                    cy1 = max(0, ry1 - top_off)
+                    cx2 = min(img.width, rx2 - left_off)
+                    cy2 = min(img.height, ry2 - top_off)
+                    if (cx2 - cx1) >= 120 and (cy2 - cy1) >= 120:
+                        img = img.crop((cx1, cy1, cx2, cy2))
+                        left_off += cx1
+                        top_off += cy1
             with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
                 tmp_path = tf.name
             img.save(tmp_path, format="PNG")
@@ -2507,7 +2540,7 @@ class PcController:
                         time.sleep(0.25 if res.get("reusedExistingTab") else 0.6)
                         if "snapshot" not in res:
                             try:
-                                ocr = self._ocr_screen_lines()
+                                ocr = self._ocr_chrome_lines()
                                 if ocr.get("ok"):
                                     res["snapshot"] = "\n".join(
                                         str(ln.get("text", ""))
@@ -4129,18 +4162,29 @@ class PcController:
 
         self._focus_chrome_window()
         if name == "browser_snapshot":
-            ocr = self.execute("read_screen_text", {})
-            state = self.get_screen_state(include_screenshot=True, include_elements=True)
-            return {
+            ocr = self._ocr_chrome_lines()
+            state = self.get_screen_state(include_screenshot=True, include_elements=True, include_ocr=False)
+            snap_text = _ocr_to_text(ocr)
+            out: Dict[str, Any] = {
                 "ok": True,
                 "provider": "real-chrome-same-window",
                 "sameWindow": True,
-                "snapshot": _ocr_to_text(ocr),
+                "snapshot": snap_text[:5000],
                 "lines": ocr.get("lines", []),
                 "activeWindow": state.get("activeWindow", ""),
+                "elements": [
+                    {"id": e["id"], "name": e.get("name", ""), "type": e.get("type", "")}
+                    for e in (state.get("elements") or [])[:60]
+                    if isinstance(e, dict)
+                ],
             }
+            if state.get("chromeTabs"):
+                out["tabs"] = state["chromeTabs"]
+            if state.get("activeUrl"):
+                out["activeUrl"] = state["activeUrl"]
+            return out
         if name == "browser_get_text":
-            ocr = self.execute("read_screen_text", {})
+            ocr = self._ocr_chrome_lines()
             return {
                 "ok": bool(ocr.get("ok")),
                 "provider": "real-chrome-same-window",
@@ -4149,9 +4193,35 @@ class PcController:
             }
         if name == "browser_click":
             target = str(args.get("target", "") or "").strip()
-            res = self.execute("click_screen_text", {"query": target})
+            if not target:
+                return {"ok": False, "verified": False, "sameWindow": True, "error": "Target text or element ID is required."}
+            ref_m = re.fullmatch(r"@?(e\d+)", target, re.I)
+            if ref_m:
+                eid = ref_m.group(1).lower()
+                if eid in self._last_elements:
+                    res = self.execute("click_element", {"elementId": eid})
+                    return {**res, "sameWindow": True}
+                return {
+                    "ok": False,
+                    "verified": False,
+                    "sameWindow": True,
+                    "error": (
+                        f"Ref '{target}' is not in Chrome's current elements. "
+                        "Call browser_snapshot first or pass the visible button/link text (e.g. 'Create', 'Upload videos', 'Select files')."
+                    ),
+                }
+            attr_m = re.search(r'(?:aria-label|title|name|placeholder)\s*=\s*["\']([^"\']+)["\']', target, re.I)
+            label_query = attr_m.group(1).strip() if attr_m else target
+            if label_query.startswith(("@", "#", ".")) or any(tok in label_query for tok in ("div.", "span.", "button.", ">", "nth-")):
+                return {
+                    "ok": False,
+                    "verified": False,
+                    "sameWindow": True,
+                    "error": f"CSS/CDP selector '{target}' cannot be matched via OCR. Pass the visible button or link label text.",
+                }
+            res = self.execute("click_screen_text", {"query": label_query})
             if not res.get("ok"):
-                res = self.execute("click_element", {"query": target})
+                res = self.execute("click_element", {"query": label_query})
             return {**res, "sameWindow": True}
         if name == "browser_fill":
             target = str(args.get("target", "") or "").strip()
