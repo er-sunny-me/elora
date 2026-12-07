@@ -515,6 +515,42 @@ class PcCronScheduler:
             if not manual:
                 if str(job.get("schedule_type")) == "once":
                     self._record_run(job_id, SKIPPED_ALREADY_RUNNING)
+                    if not job.get("is_retry"):
+                        # Run 112 — OpenClaw has no such shape: its
+                        # claim, budget check and charge share one
+                        # transaction (``src/cron/store/run-queue.
+                        # worker.ts`` — "The guard, receipt activation,
+                        # and monotonic charge share this transaction.
+                        # Recovery never refunds a launch whose
+                        # execution outcome may be unknown."), so a
+                        # launch that never starts leaves no claim to
+                        # put back. Elora's poll claim already
+                        # disabled this one-shot before the race was
+                        # lost, so without this the occurrence vanished
+                        # (Run 80 limitation (81)'s sibling — Run 105
+                        # limitation (89)): the skip is recorded and
+                        # the budget unspent, but the job never fired.
+                        # Put the claim back — the same
+                        # ``_restore_claim`` the spend-failure path
+                        # uses (Run 109, compare-and-swap since Run
+                        # 111) — so the next poll re-claims the same
+                        # occurrence and fires it once the in-flight
+                        # fire finishes. The in-flight fire is always
+                        # a different occurrence (a manual run, or a
+                        # retry): the poll claim is the only way this
+                        # occurrence could be handed out, so restoring
+                        # it can never double-fire the same occurrence.
+                        # A skipped retry is NOT restored: it is the
+                        # same failed occurrence's re-attempt, and
+                        # restoring it would fight the retry ladder
+                        # (Run 81) — the Run 110 deferral makes the
+                        # same deliberate choice for active-hours
+                        # skips, and the retry keeps the old behaviour
+                        # (skip recorded, job stays disabled).
+                        self._restore_claim(
+                            job_id, job.get("next_run_at"),
+                            job.get("claimed_next_run_at"),
+                        )
                 self._emit_event(
                     CRON_JOB_SKIPPED,
                     self._job_payload(job, reason=SKIP_REASON_ALREADY_RUNNING),
