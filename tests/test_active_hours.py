@@ -664,6 +664,227 @@ class TestSchedulerSkipDefersOneShot(unittest.TestCase):
             self.assertEqual(_runs(store, jid), [])
 
 
+# --- Run 114: last_run_at means the last real fire --------------------
+# OpenClaw stamps lastRunAtMs in recordTimerOutcome, when a run actually
+# started (src/cron/service/timer-outcomes.ts:133) — a skipped or
+# admission-deferred run never reaches it. Elora's poll claim used to
+# stamp last_run_at for every claimed job, so a one-shot the
+# active-hours gate skipped (and then deferred) looked "run" on its
+# card (Run 105 limitation (91)). The claim stamps nothing any more;
+# only a fire stamps — mark_cron_job_fired for a fresh fire, and
+# stamp_cron_job_last_run for a retry fire (same occurrence, no spend).
+
+
+class TestLastRunAtMeansActualFire(unittest.TestCase):
+    """Run 114 — claim/skip/retire never stamp; only a fire does."""
+
+    def setUp(self):
+        self._schedulers = []
+
+    def tearDown(self):
+        for sched in self._schedulers:
+            try:
+                sched.stop(timeout=2.0)
+            except Exception:
+                pass
+
+    def _sched(self, store, on_trigger, now_fn):
+        sched = PcCronScheduler(
+            store, on_trigger, poll_interval_sec=0.05, now_fn=now_fn,
+        )
+        self._schedulers.append(sched)
+        return sched
+
+    def test_poll_claim_leaves_last_run_at_unset_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            res = store.create_cron_job(
+                "Once", "do it", "once", "2020-01-01 00:00"
+            )
+            jid = res["id"]
+            due = store.poll_due_jobs()
+            self.assertEqual(len(due), 1)
+            # Claimed (disabled) but never fired: no stamp.
+            job = _row(store, jid)
+            self.assertEqual(job["enabled"], 0)
+            self.assertIsNone(job["last_run_at"])
+            # The fire itself stamps.
+            self.assertTrue(store.mark_cron_job_fired(jid))
+            self.assertIsNotNone(_row(store, jid)["last_run_at"])
+
+    def test_poll_claim_leaves_last_run_at_unset_recurring(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            res = store.create_cron_job("Daily", "do it", "daily", "23:59")
+            jid = res["id"]
+            with store._connect() as conn:
+                conn.execute(
+                    "UPDATE cron_jobs SET next_run_at = ? WHERE id = ?",
+                    (int(time.time() * 1000) - 60_000, jid),
+                )
+            before = _row(store, jid)["next_run_at"]
+            due = store.poll_due_jobs()
+            self.assertEqual(len(due), 1)
+            # Claimed (next run advanced) but never fired: no stamp.
+            job = _row(store, jid)
+            self.assertGreater(job["next_run_at"], before)
+            self.assertIsNone(job["last_run_at"])
+            self.assertTrue(store.mark_cron_job_fired(jid))
+            self.assertIsNotNone(_row(store, jid)["last_run_at"])
+
+    def test_poll_claim_leaves_last_run_at_unset_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            res = store.create_cron_job("Daily", "do it", "daily", "23:59")
+            jid = res["id"]
+            now = int(time.time() * 1000)
+            store.schedule_retry(jid, 5_000, now_ms=now)
+            due = store.poll_due_jobs(now_ms=now + 5_000)
+            self.assertEqual(len(due), 1)
+            self.assertTrue(due[0]["is_retry"])
+            # Claimed retry slot consumed, but the retry has not
+            # fired yet: no stamp.
+            job = _row(store, jid)
+            self.assertIsNone(job["retry_at"])
+            self.assertIsNone(job["last_run_at"])
+
+    def test_defensive_retire_leaves_last_run_at_unset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            res = store.create_cron_job(
+                "Spent", "do it", "daily", "23:59", max_runs=1
+            )
+            jid = res["id"]
+            # Hand-edit a spent-but-enabled row with no stamp, the
+            # shape the poll's defensive retire exists for.
+            with store._connect() as conn:
+                conn.execute(
+                    "UPDATE cron_jobs SET run_count = 1, enabled = 1,"
+                    " last_run_at = NULL, next_run_at = ? WHERE id = ?",
+                    (int(time.time() * 1000) - 60_000, jid),
+                )
+            self.assertEqual(store.poll_due_jobs(), [])
+            job = _row(store, jid)
+            self.assertEqual(job["enabled"], 0)
+            self.assertIsNone(job["last_run_at"])
+
+    def test_retire_if_exhausted_leaves_last_run_at_unset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            res = store.create_cron_job(
+                "Spent", "do it", "daily", "23:59", max_runs=1
+            )
+            jid = res["id"]
+            self.assertTrue(store.mark_cron_job_fired(jid))
+            # The fire stamped it and retired the job at once; put
+            # it back in the state the settle-point retire exists
+            # for — enabled with a spent budget (a pending retry
+            # re-enabled it) — with the stamp cleared. The retire
+            # must not re-stamp a run that never happened.
+            with store._connect() as conn:
+                conn.execute(
+                    "UPDATE cron_jobs SET enabled = 1,"
+                    " last_run_at = NULL WHERE id = ?",
+                    (jid,),
+                )
+            self.assertTrue(store.retire_cron_job_if_exhausted(jid))
+            self.assertIsNone(_row(store, jid)["last_run_at"])
+
+    def test_stamp_method(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            self.assertFalse(store.stamp_cron_job_last_run(99999))
+            res = store.create_cron_job(
+                "Once", "do it", "once", "2020-01-01 00:00"
+            )
+            jid = res["id"]
+            self.assertIsNone(_row(store, jid)["last_run_at"])
+            self.assertTrue(store.stamp_cron_job_last_run(jid, now_ms=12345))
+            self.assertEqual(_row(store, jid)["last_run_at"], 12345)
+
+    def test_deferred_one_shot_stamps_only_on_fire(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            res = store.create_cron_job(
+                "Once", "do it", "once", "2020-01-01 00:00"
+            )
+            jid = res["id"]
+            with store._connect() as conn:
+                conn.execute(
+                    "UPDATE cron_jobs SET active_hours = ? WHERE id = ?",
+                    ("08:00-22:00", jid),
+                )
+            fired = []
+            sched = self._sched(
+                store, lambda j: fired.append(j["id"]),
+                now_fn=lambda: _fdt(3, 0),
+            )
+            sched.start()
+            time.sleep(0.6)
+            sched.stop(timeout=2.0)
+            expected = int(_fdt(8, 0).timestamp() * 1000)
+            job = _row(store, jid)
+            # Deferred, not consumed — and never stamped: the job
+            # has still not run.
+            self.assertEqual(job["enabled"], 1)
+            self.assertEqual(job["next_run_at"], expected)
+            self.assertIsNone(job["last_run_at"])
+            # The deferred occurrence fires — now it stamps.
+            due = store.poll_due_jobs(now_ms=expected + 1000)
+            self.assertEqual([d["id"] for d in due], [jid])
+            self.assertIsNone(_row(store, jid)["last_run_at"])
+            self.assertTrue(sched._fire_job(due[0])["ran"])
+            self.assertEqual(fired, [jid])
+            self.assertIsNotNone(_row(store, jid)["last_run_at"])
+
+    def test_recurring_skip_leaves_last_run_at_unset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            res = store.create_cron_job(
+                "Daily", "do it", "daily", "09:00",
+                active_hours="08:00-22:00",
+            )
+            jid = res["id"]
+            with store._connect() as conn:
+                conn.execute(
+                    "UPDATE cron_jobs SET next_run_at = ? WHERE id = ?",
+                    (int(time.time() * 1000) - 60_000, jid),
+                )
+            sched = self._sched(
+                store, lambda j: None, now_fn=lambda: _fdt(3, 0),
+            )
+            sched.start()
+            time.sleep(0.6)
+            sched.stop(timeout=2.0)
+            # Skipped by the gate: next run advanced, no stamp.
+            self.assertEqual(_runs(store, jid), [])
+            self.assertIsNone(_row(store, jid)["last_run_at"])
+
+    def test_retry_fire_stamps_last_run_at_without_spending(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            res = store.create_cron_job(
+                "Daily", "do it", "daily", "23:59", max_runs=5
+            )
+            jid = res["id"]
+            now = int(time.time() * 1000)
+            store.schedule_retry(jid, 5_000, now_ms=now)
+            due = store.poll_due_jobs(now_ms=now + 5_000)
+            self.assertEqual(len(due), 1)
+            self.assertTrue(due[0]["is_retry"])
+            self.assertIsNone(_row(store, jid)["last_run_at"])
+            fired = []
+            sched = self._sched(
+                store, lambda j: fired.append(j["id"]),
+                now_fn=lambda: _dt(10, 0),
+            )
+            self.assertTrue(sched._fire_job(due[0])["ran"])
+            self.assertEqual(fired, [jid])
+            # The retry ran, so it stamps — but spends no run.
+            self.assertIsNotNone(_row(store, jid)["last_run_at"])
+            self.assertEqual(_row(store, jid)["run_count"], 0)
+
+
 class TestNextWindowOpenMs(unittest.TestCase):
     """Run 110 — scheduler helper: wall opening -> epoch ms, DST-safe."""
 

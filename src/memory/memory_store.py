@@ -1416,6 +1416,31 @@ class MemoryVectorStore:
                 return "exhausted"
             return False
 
+    def stamp_cron_job_last_run(self, job_id: int,
+                                now_ms: Optional[int] = None) -> bool:
+        """Stamp ``last_run_at`` for a fire that spends no run (Run 114).
+
+        A retry is the same occurrence's re-attempt, so it spends
+        nothing — but it IS a real run, and ``last_run_at`` means the
+        last time the job actually ran. The poll claim used to stamp
+        it for every claimed job (including ones the active-hours
+        gate then skipped, so a deferred one-shot looked "run" —
+        Run 105 limitation (91)); the claim never stamps any more,
+        and a fresh fire stamps through :meth:`mark_cron_job_fired`.
+        A retry fire stamps here instead, at the same point in
+        ``_fire_job`` where a fresh fire spends — before the trigger
+        runs, so a trigger that then fails still counts as a run,
+        exactly like a fresh fire. Returns True when a row was
+        stamped; False when the job is gone.
+        """
+        now = now_ms if now_ms is not None else int(time.time() * 1000)
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE cron_jobs SET last_run_at = ? WHERE id = ?",
+                (now, int(job_id)),
+            )
+            return cur.rowcount > 0
+
     def restore_cron_job_claim(self, job_id: int,
                                next_run_at_ms: Optional[int] = None,
                                expected_next_run_at_ms: Optional[int] = None) -> bool:
@@ -1445,8 +1470,9 @@ class MemoryVectorStore:
           that is already enabled was never claimed-disabled, so
           nothing is undone for it.
 
-        ``last_run_at`` is left as the claim stamped it — it is only
-        a stamp, the job has not run. Returns True when a row was
+        ``last_run_at`` is untouched by a restore — the claim never
+        stamps it (Run 114), so there is no false stamp to undo; it
+        stays at the job's last real fire. Returns True when a row was
         actually put back; False when the job is missing, already
         due/enabled, or ``next_run_at_ms`` was not given.
 
@@ -1525,8 +1551,9 @@ class MemoryVectorStore:
         discipline, applied to this new write too). Returns True
         when a row was actually moved; False when the job is
         missing, not a one-shot, or already at/past the target
-        time. ``last_run_at`` is left as the claim stamped it — it
-        is only a stamp, the job has not run.
+        time. ``last_run_at`` is untouched by a deferral — the claim
+        never stamps it (Run 114), so a deferred job keeps the stamp
+        of its last real fire (or none) until it actually fires.
         """
         if not isinstance(next_run_at_ms, int):
             return False
@@ -1557,9 +1584,9 @@ class MemoryVectorStore:
         """Retire a job whose run budget is spent, right now (Run 107).
 
         The same shape as the poll's defensive retire in
-        :meth:`poll_due_jobs` — disabled, retry state cleared, last run
-        stamped — but callable on demand instead of waiting for the
-        next poll. The scheduler calls it the moment a retry settles:
+        :meth:`poll_due_jobs` — disabled, retry state cleared — but
+        callable on demand instead of waiting for the next poll. The
+        scheduler calls it the moment a retry settles:
         a retry spends nothing (it is the same occurrence's re-attempt),
         so a job whose final occurrence failed transiently and then
         succeeded on retry would otherwise sit enabled with
@@ -1576,19 +1603,19 @@ class MemoryVectorStore:
         left. ``next_run_at`` is left exactly as the defensive retire
         leaves it — the occurrence time is not recoverable here, and
         the card's "Completed · N/N runs" line is the display for a
-        spent job.
+        spent job. ``last_run_at`` is untouched here: only a fire
+        stamps it (Run 114), so a retire never claims the job ran now.
         """
-        now = now_ms if now_ms is not None else int(time.time() * 1000)
         with self._lock, self._connect() as conn:
             cur = conn.execute(
                 """UPDATE cron_jobs
-                   SET enabled = 0, last_run_at = ?,
+                   SET enabled = 0,
                        retry_count = 0, retry_at = NULL
                    WHERE id = ?
                      AND enabled = 1
                      AND max_runs IS NOT NULL
                      AND run_count >= max_runs""",
-                (now, int(job_id)),
+                (int(job_id),),
             )
             return cur.rowcount > 0
 
@@ -2304,10 +2331,10 @@ class MemoryVectorStore:
                     )
                     conn.execute(
                         """UPDATE cron_jobs
-                           SET enabled = 0, last_run_at = ?,
+                           SET enabled = 0,
                                retry_count = 0, retry_at = NULL
                            WHERE id = ?""",
-                        (now, r["id"]),
+                        (r["id"],),
                     )
                     continue
                 due.append(dict(r))
@@ -2321,14 +2348,19 @@ class MemoryVectorStore:
                     # fails and another retry is due, schedule_retry
                     # re-enables it; if it succeeds, the job must not sit
                     # enabled with a past next_run_at and fire again.
+                    # Run 114: the claim stamps nothing — last_run_at
+                    # means the last real fire, and a retry that is
+                    # claimed but then skipped (active hours, race)
+                    # never ran. A retry that does fire stamps through
+                    # stamp_cron_job_last_run in _fire_job.
                     due[-1]["is_retry"] = True
                     due[-1]["retry_at"] = None
                     conn.execute(
                         """UPDATE cron_jobs
-                           SET retry_at = NULL, last_run_at = ?,
+                           SET retry_at = NULL,
                                enabled = CASE WHEN schedule_type = 'once' THEN 0 ELSE enabled END
                            WHERE id = ?""",
-                        (now, r["id"]),
+                        (r["id"],),
                     )
                 elif stype == "once":
                     # A one-shot is consumed by the claim itself (its
@@ -2341,10 +2373,14 @@ class MemoryVectorStore:
                     # (The one-shot itself is still gone — it has no
                     # next occurrence to wait for — only its budget
                     # count is no longer charged for a fire that never
-                    # happened.)
+                    # happened.) Run 114: the claim stamps nothing —
+                    # last_run_at means the last real fire, and a
+                    # one-shot the gate skips (or that loses the race)
+                    # never ran; it stamps only when _fire_job spends
+                    # it in mark_cron_job_fired.
                     conn.execute(
-                        "UPDATE cron_jobs SET enabled = 0, last_run_at = ? WHERE id = ?",
-                        (now, r["id"]),
+                        "UPDATE cron_jobs SET enabled = 0 WHERE id = ?",
+                        (r["id"],),
                     )
                 else:
                     try:
@@ -2361,8 +2397,8 @@ class MemoryVectorStore:
                             stagger_ms=r["stagger_ms"] if "stagger_ms" in r.keys() else None,
                         )
                         conn.execute(
-                            "UPDATE cron_jobs SET next_run_at = ?, last_run_at = ? WHERE id = ?",
-                            (nxt, now, r["id"]),
+                            "UPDATE cron_jobs SET next_run_at = ? WHERE id = ?",
+                            (nxt, r["id"]),
                         )
                         # Run 111 (Run 109 limitation (86)): the dict
                         # carries the value the claim advanced the job
@@ -2378,13 +2414,19 @@ class MemoryVectorStore:
                         # in _fire_job when the job actually fires, so
                         # an occurrence the active-hours gate skips (or
                         # one that loses the already-running race) never
-                        # charges the budget. The dict the loop fires
-                        # from therefore carries the pre-claim count;
-                        # the spend updates the row, not this dict.
+                        # charges the budget. Run 114 applies the same
+                        # split to last_run_at: the claim stamps nothing
+                        # either — it stamps only when _fire_job spends
+                        # the fire in mark_cron_job_fired. The dict the
+                        # loop fires from therefore carries the pre-claim
+                        # count; the spend updates the row, not this dict.
                     except Exception:
+                        # A broken schedule disables the job; the
+                        # stamp stays untouched — the job never ran
+                        # (Run 114: only a fire stamps last_run_at).
                         conn.execute(
-                            "UPDATE cron_jobs SET enabled = 0, last_run_at = ? WHERE id = ?",
-                            (now, r["id"]),
+                            "UPDATE cron_jobs SET enabled = 0 WHERE id = ?",
+                            (r["id"],),
                         )
                     if retry_due:
                         # Same subsumption as the once branch above.

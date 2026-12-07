@@ -796,6 +796,25 @@ class PcCronScheduler:
                         "firing without spending a run",
                         job_id,
                     )
+            elif job.get("is_retry"):
+                # Run 114 — a retry spends nothing (it is the same
+                # occurrence's re-attempt), but it IS a real run, so
+                # it stamps last_run_at here, at the same point a
+                # fresh fire spends — before the trigger runs, so a
+                # trigger that then fails still counts as a run,
+                # exactly like a fresh fire. Best-effort: the stamp
+                # is a display value, not the commit point, so a
+                # store that cannot stamp (old double, broken store)
+                # never refuses the fire.
+                stamp = getattr(self.store, "stamp_cron_job_last_run", None)
+                if stamp is not None:
+                    try:
+                        stamp(job_id)
+                    except Exception:
+                        logger.warning(
+                            "cron job last-run stamp failed (job id=%s)",
+                            job_id,
+                        )
             try:
                 if not manual and winsound is not None:
                     try:
