@@ -191,7 +191,11 @@ class TestManualRunPersistence(unittest.TestCase):
             store.update_manual_run("cron-run-alsorunning", "running")
             sched = self._sched(store, lambda j: None)
             recovered = sched.recover_manual_runs()
-            self.assertEqual(recovered, {"ok": True, "interrupted": 3, "loaded": 4})
+            # Run 99: the queued row is from 1970 (created_at=1000),
+            # so it is stale and interrupted, not resumed.
+            self.assertEqual(
+                recovered, {"ok": True, "interrupted": 3, "loaded": 4, "resumed": 0}
+            )
             # The unfinished runs now carry an honest interrupted
             # result — the owner sees what happened to them.
             for run_id in ("cron-run-queued", "cron-run-running", "cron-run-alsorunning"):
@@ -221,12 +225,12 @@ class TestManualRunPersistence(unittest.TestCase):
             sched = self._sched(store, lambda j: None)
             self.assertEqual(
                 sched.recover_manual_runs(),
-                {"ok": True, "interrupted": 1, "loaded": 1},
+                {"ok": True, "interrupted": 1, "loaded": 1, "resumed": 0},
             )
             # Second call: nothing left unfinished, nothing new to load.
             self.assertEqual(
                 sched.recover_manual_runs(),
-                {"ok": True, "interrupted": 0, "loaded": 0},
+                {"ok": True, "interrupted": 0, "loaded": 0, "resumed": 0},
             )
 
     def test_recovery_skips_runs_live_in_this_process(self):

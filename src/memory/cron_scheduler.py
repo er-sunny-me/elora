@@ -96,6 +96,23 @@ MAX_QUEUED_MANUAL_RUNS_PER_JOB = 3
 #: immediate answer, not a queue.
 MANUAL_RUN_WAIT_FOR_IN_FLIGHT_SEC = 120.0
 
+#: How fresh a queued manual run must be to resume after a restart
+#: (Run 99). A "run now" request is still "now" within 5 minutes of
+#: being queued — a restart inside that window is just a hiccup, and
+#: the owner asked for the action to happen, not for a record saying
+#: it was interrupted. Older than that, the owner has moved on and a
+#: late fire could do the wrong thing at the wrong time (a reminder
+#: for "now" at 3am, a macro replayed hours late) — so a stale
+#: queued run is interrupted honestly, like before. The window is
+#: deliberately short: the dashboard polls a run for 120s and the
+#: agent tool waits 120s, so nobody is watching after a few minutes
+#: — the resume is for the action, not the watcher. Only rows that
+#: never started resume: a run that was already firing when the
+#: process died may have partly executed, so it stays interrupted
+#: (never re-fired — same rule as OpenClaw's
+#: ``markInterruptedStartupRun``).
+MANUAL_RUN_RESUME_FRESH_MS = 300_000
+
 
 class PcCronScheduler:
     def __init__(
@@ -155,9 +172,10 @@ class PcCronScheduler:
         # fast get/wait AND durably in the store (Run 92, OpenClaw
         # commitCronRunRequests): a restart no longer drops them —
         # recover_manual_runs() (called by start()) marks whatever
-        # was still unfinished as interrupted and reloads the
-        # finished records, so GET /api/cron/runs/<id> keeps working
-        # across a restart. _manual_run_events holds one
+        # was still unfinished as interrupted (Run 99: except a
+        # fresh queued run, which resumes on the worker queue
+        # instead) and reloads the finished records, so GET
+        # /api/cron/runs/<id> keeps working across a restart. _manual_run_events holds one
         # threading.Event per run id so wait_for_manual_run can block
         # without polling.
         self._manual_queue: queue.Queue = queue.Queue()
@@ -667,16 +685,69 @@ class PcCronScheduler:
         call twice: the second call finds nothing unfinished and
         loads nothing new. An old store double without the new
         methods degrades to ``{"ok": True, "interrupted": 0,
-        "loaded": 0}`` — Run 91 behaviour, no crash.
+        "loaded": 0, "resumed": 0}`` — Run 91 behaviour, no crash.
+
+        Run 99 — resume (OpenClaw run-recovery model: receipts keep
+        their occurrence across a restart and startup owns recovery —
+        ``src/cron/store/run-queue.worker.ts`` "keep their occurrence
+        across a restart" + ``run-recovery.kernel.ts``): a queued run
+        that never started and is still fresh (queued within
+        ``MANUAL_RUN_RESUME_FRESH_MS``) is put back on the worker
+        queue instead of being interrupted — the restart was a
+        hiccup, the owner still wants the action. The worker
+        re-validates the job at fire time (Run 97), so a job paused
+        or deleted during the downtime settles honestly as
+        ``disabled`` / ``not_found`` instead of firing. A run that
+        was already firing stays interrupted (it may have partly
+        executed — re-firing could replay a macro), and a stale
+        queued run stays interrupted too (a "run now" from hours ago
+        firing late is the wrong action at the wrong time).
+        Resumed runs keep their original ``createdAtMs`` and queue
+        order, so the queue summary and the dashboard badge show
+        them again (Run 98 limitation (71) class) instead of going
+        blank after a restart.
         """
         interrupted = 0
         loaded = 0
+        resumed = 0
+        with self._manual_runs_lock:
+            live_ids = set(self._manual_runs)
+        # Run 99: which unfinished rows are fresh enough to resume?
+        # Decided BEFORE the marker runs, from the durable list — a
+        # store without list_unfinished_manual_runs (old double)
+        # simply resumes nothing, and the old interrupt-everything
+        # behaviour below still applies.
+        resume_rows: list = []
         try:
-            with self._manual_runs_lock:
-                live_ids = set(self._manual_runs)
+            lister = getattr(self.store, "list_unfinished_manual_runs", None)
+            if lister is not None:
+                now_ms = int(time.time() * 1000)
+                for row in lister() or []:
+                    if row.get("status") != "queued":
+                        continue
+                    if row.get("runId") in live_ids:
+                        continue
+                    # A row without an id, a job, or a timestamp
+                    # cannot be resumed safely (a hand-built double
+                    # row) — it is interrupted below, like before.
+                    if not isinstance(row.get("runId"), str):
+                        continue
+                    if row.get("jobId") is None:
+                        continue
+                    created = row.get("createdAtMs")
+                    if not isinstance(created, (int, float)):
+                        continue
+                    if now_ms - int(created) > MANUAL_RUN_RESUME_FRESH_MS:
+                        continue
+                    resume_rows.append(dict(row))
+        except Exception:
+            logger.exception("cron manual-run recovery could not list unfinished runs")
+            resume_rows = []
+        resume_ids = {row["runId"] for row in resume_rows}
+        try:
             marker = getattr(self.store, "mark_interrupted_manual_runs", None)
             if marker is not None:
-                interrupted = marker(exclude_run_ids=live_ids) or 0
+                interrupted = marker(exclude_run_ids=live_ids | resume_ids) or 0
         except Exception:
             logger.exception("cron manual-run recovery could not mark interrupted runs")
         try:
@@ -701,7 +772,45 @@ class PcCronScheduler:
                     loaded += 1
         except Exception:
             logger.exception("cron manual-run recovery could not reload finished runs")
-        return {"ok": True, "interrupted": interrupted, "loaded": loaded}
+        # Run 99: put the fresh queued runs back on the worker queue.
+        # Their DB rows stay 'queued' (the marker excluded them), the
+        # in-memory records are queued again with the original
+        # createdAtMs, and the worker fires them — re-validating the
+        # job first, exactly like a run that was never interrupted.
+        # The record goes in BEFORE the queue put: the worker looks
+        # the record up first thing, and a put without a record
+        # would make it silently drop the run. Only rows this call
+        # inserted are put — a concurrent recovery inserting the same
+        # row first must never cause a double put (double fire).
+        inserted: list = []
+        if resume_rows:
+            with self._manual_runs_lock:
+                for row in resume_rows:
+                    if row["runId"] in self._manual_runs:
+                        continue
+                    self._manual_runs[row["runId"]] = {
+                        "runId": row["runId"],
+                        "jobId": row["jobId"],
+                        "status": "queued",
+                        "result": None,
+                        "createdAtMs": row["createdAtMs"],
+                        "finishedAtMs": None,
+                    }
+                    self._manual_run_events[row["runId"]] = threading.Event()
+                    inserted.append(row)
+            # Queue puts happen outside the lock, in created_at order
+            # (list_unfinished_manual_runs orders ASC) so positions
+            # are the same as before the restart.
+            for row in inserted:
+                self._manual_queue.put((row["runId"], row["jobId"]))
+            resumed = len(inserted)
+            if resumed:
+                self._ensure_manual_worker()
+                logger.info(
+                    "cron manual-run recovery resumed %d queued run(s) after restart",
+                    resumed,
+                )
+        return {"ok": True, "interrupted": interrupted, "loaded": loaded, "resumed": resumed}
 
     def _ensure_manual_worker(self) -> None:
         """Start the manual-run worker thread if it is not alive."""
@@ -1050,7 +1159,9 @@ class PcCronScheduler:
         still queued.) A run recovered from the durable store after
         a restart (Run 92) has no live event: a settled one returns
         its stored result at once, an unfinished one was already
-        marked interrupted by recovery, so it returns that result.
+        marked interrupted by recovery, so it returns that result —
+        unless it was resumed (Run 99), in which case it has a live
+        event and waits like any queued run.
         """
         if not isinstance(run_id, str):
             return None
