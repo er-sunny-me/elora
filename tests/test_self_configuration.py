@@ -10,7 +10,7 @@ os.environ.setdefault("ROSE_DISABLE_DESKTOP_HUD", "1")
 from src.app import RosePcBackend
 from src.automation.mcp_client import McpClientManager
 from src.core.approval import is_destructive, needs_approval
-from src.voice.gemini_live import PcSettings
+from src.voice.gemini_live import LANGUAGE_MODES, PcSettings
 
 
 class TestSelfConfigurationApproval(unittest.TestCase):
@@ -71,6 +71,13 @@ class TestSelfConfigurationExecution(unittest.TestCase):
                     self.assertEqual(b.settings.language_mode, "English")
                     self.assertEqual(b.settings.coding_model, "codex_cli")
                     self.assertEqual(b.settings.session_reset_mode, "daily")
+
+                    # Default language mode and "auto" alias resolve to Auto (Match User)
+                    self.assertEqual(PcSettings().language_mode, "Auto (Match User)")
+                    self.assertEqual(LANGUAGE_MODES[0], "Auto (Match User)")
+                    upd_auto = b.controller.execute("configure_agent_settings", {"languageMode": "auto"})
+                    self.assertTrue(upd_auto["ok"], upd_auto)
+                    self.assertEqual(b.settings.language_mode, "Auto (Match User)")
 
                     # Protected settings must ALWAYS be refused
                     for bad_key, bad_val in (

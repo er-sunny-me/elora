@@ -91,7 +91,7 @@ export function VaultPanel({ mode, entries, onRefresh, onToast }: VaultPanelProp
           <strong style={{ fontSize: 13, color: "#6ee7b7" }}>Zero-Eyes Blind Password Manager Active</strong>
           <span className="pill-badge" style={{ fontSize: 11 }}>Windows DPAPI Encrypted</span>
           <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-            Rose AI kabhi aapka password, username, ya Gmail nahi dekhti — login par Python directly copy-paste/fill karke clipboard wipe kar deti hai.
+            Rose AI never sees your password, username, or email — on login, Python decrypts and copy-pastes/fills directly, then clears the clipboard.
           </span>
         </div>
       </div>
@@ -199,7 +199,7 @@ export function VaultPanel({ mode, entries, onRefresh, onToast }: VaultPanelProp
           <div className="list-stack">
             {entries.length === 0 ? (
               <div style={{ fontSize: 13, color: "var(--text-muted)" }}>
-                Abhi koi credential save nahi hai. Left form se website URL + ID/Gmail/Password add karein.
+                No saved credentials yet. Add a website URL + username/email/password from the form on the left.
               </div>
             ) : (
               entries.map((entry) => {

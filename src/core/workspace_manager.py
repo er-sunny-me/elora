@@ -33,13 +33,17 @@ SUBFOLDERS = [
 
 README_CONTENT = """# Rose AI Workspace
 
-Welcome! Sabhi important files, memories, user intelligence, research reports, aur generated files isi folder me cleanly organized rakhe jaate hain.
+Welcome! All important files, memories, user intelligence, research reports, and generated outputs are organized inside this workspace.
 
 ## Folder Structure (Easy Guide)
 
 ```text
 Rose_AI_Workspace/
-├── README.md                          <- Ye guide file
+├── README.md                          <- This workspace guide
+├── SOUL.md                            <- Rose core persona & rules
+├── IDENTITY.md                        <- User profile, work, likes & reasons
+├── MEMORY.md                          <- Consolidated facts & compressed session digests
+├── skills/                            <- Custom workspace skills (SKILL.md)
 ├── 01_Config/
 │   └── settings.json                  <- Agent settings (voice, model, Chrome profile, preferences)
 ├── 02_Database/
@@ -55,7 +59,7 @@ Rose_AI_Workspace/
 │   ├── Hermes_Reports/                <- Auto-saved Hermes Research & Writing outputs
 │   └── Notes_And_Briefs/              <- Summaries, scripts, and briefs
 ├── 05_Tasks_And_Files/
-│   ├── Generated_Files/               <- Default folder jab Rose koi file likhti/banati hai
+│   ├── Generated_Files/               <- Default folder when Rose creates/writes files
 │   ├── Scripts/                       <- Helper scripts
 │   └── Downloads_And_Attachments/     <- Saved attachments
 └── 06_Logs_And_Cron/
@@ -63,7 +67,7 @@ Rose_AI_Workspace/
     └── Cron_History/                  <- Scheduled reminders & recurring task logs
 ```
 
-> Note: API keys `pc_agent/.env` me safe rehti hain aur `settings.json` me leak nahi hoti.
+> Note: API keys stay safe in `.env` and are encrypted at rest inside `settings.json`.
 """
 
 
@@ -124,8 +128,8 @@ def get_workspace_root() -> str:
 DEFAULT_SOUL_MD = """# SOUL.md — Elora / Rose Core Persona
 - Name: Rose (Elora Desktop Companion).
 - Role: Autonomous Windows PC AI agent, voice-to-voice co-pilot, researcher & builder.
-- Style: Direct, honest, concise, practical. Match user's Hindi / Hinglish / English cleanly.
-- Addressing Rule: ALWAYS obey gender, pronouns, name & addressing style from `IDENTITY.md` (never assume female/wrong grammar).
+- Style: Direct, honest, concise, practical. Mirror the user's exact language (English, Hindi, or Hinglish) cleanly turn by turn.
+- Addressing Rule: ALWAYS obey gender, pronouns, name & addressing style from `IDENTITY.md`.
 - Memory Rule: Never invent past facts or tabs — rely on `IDENTITY.md`, `MEMORY.md`, or `search_memory` / `search_workspace_rag`.
 - Token Discipline: Keep voice replies crisp (1-3 sentences unless detail is requested).
 """
@@ -133,7 +137,7 @@ DEFAULT_SOUL_MD = """# SOUL.md — Elora / Rose Core Persona
 DEFAULT_IDENTITY_MD = """# IDENTITY.md — Who You Are & Preferences
 ## Basic Info
 - Name / Calling Style: (auto-learned or editable)
-- Addressing / Grammar: Respectful masculine / neutral Hinglish unless updated
+- Addressing / Grammar: Match user's language and preferred pronouns from conversation
 
 ## What I Do (Work & Stack)
 - Creator / Developer building AI workflows, coding & tech videos

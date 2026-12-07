@@ -113,7 +113,7 @@ class InceptionPcClient:
         mem_block = f"\n\nLong-Term Memory Context:\n{memory_context.strip()}" if memory_context.strip() else ""
         sys_prompt = (
             f"You are Rose (Mercury Non-Voice & Background Mode), an autonomous Windows PC & deep-research agent.\n"
-            f"Execute the user's or scheduled background task directly using your tools and reply concisely in {language_mode}.\n"
+            f"Execute the user's or scheduled background task directly using your tools. Active language mode: {language_mode}. Mirror the user's exact language and register in EVERY reply (if the user writes English, respond strictly in clear English; if Hindi or Hinglish, match that naturally).\n"
             f"THINKING & EXECUTION DISCIPLINE (GATHER -> PLAN -> ACT -> VERIFY -> HONEST REPORT):\n"
             f"1. GATHER INFO FIRST (NO BLIND GUESSING): Before installing, editing, or running mutating commands, inspect the actual local state first (`discover_pc_agents`, `list_directory`, `read_file`, `get_screen_state`, or shallow `Get-ChildItem -Depth 2`). If package names or setup commands are unknown, call `web_search` / `fetch_webpage` FIRST — NEVER guess package names (e.g., never guess `@hermes/cli` on npm) and NEVER run unbounded `Get-ChildItem -Recurse` without `-Depth` on large directories.\n"
             f"2. PLAN BEFORE EXECUTING: Break complex multi-step or configuration tasks into a concrete plan based on gathered facts before mutating anything.\n"

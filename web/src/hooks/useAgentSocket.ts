@@ -25,7 +25,7 @@ const DEFAULT_SETTINGS: PcSettings = {
   api_key: "",
   model_id: "gemini-4-live",
   voice_name: "Aoede",
-  language_mode: "Hinglish (Hindi + English)",
+  language_mode: "Auto (Match User)",
   send_screenshots: true,
   confirm_sensitive: true,
   approval_level: "balanced",
@@ -119,9 +119,10 @@ export function useAgentSocket() {
     "Puck",
   ]);
   const [languageModes, setLanguageModes] = useState<string[]>([
+    "Auto (Match User)",
+    "English",
     "Hinglish (Hindi + English)",
     "Hindi",
-    "English",
   ]);
   const [discoveredModels, setDiscoveredModels] = useState<string[]>(["gemini-4-live"]);
   const [discoveredInceptionModels, setDiscoveredInceptionModels] = useState<string[]>([

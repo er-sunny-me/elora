@@ -805,8 +805,10 @@ class RosePcBackend:
             clean["voice_name"] = matched_v
         if "language_mode" in clean:
             raw_l = str(clean["language_mode"] or "").strip().lower()
-            if raw_l == "hinglish":
+            if raw_l in ("auto", "match", "auto (match user)"):
                 clean["language_mode"] = LANGUAGE_MODES[0]
+            elif raw_l == "hinglish":
+                clean["language_mode"] = next((m for m in LANGUAGE_MODES if "hinglish" in m.lower()), LANGUAGE_MODES[0])
             else:
                 matched_l = next((m for m in LANGUAGE_MODES if m.lower() == raw_l), None)
                 if not matched_l:
@@ -1323,7 +1325,7 @@ class RosePcBackend:
 
     def _wire_client(self) -> None:
         def on_setup():
-            self._set_state("listening", "Listening — bolna shuru karein")
+            self._set_state("listening", "Listening...")
             self._append_log("System", f"Connected ({self.settings.model_id}).", kind="system")
             if self.settings.send_screenshots:
                 b64 = self.controller.capture_screenshot_base64()
@@ -1332,7 +1334,7 @@ class RosePcBackend:
 
         def on_audio(pcm24k: bytes):
             if self.state not in ("acting", "speaking"):
-                self._set_state("speaking", "Rose bol rahi hai...")
+                self._set_state("speaking", "Rose is speaking...")
             if self.settings.local_speaker_playback or self._local_mic_active():
                 # PC speakers: no-op while the engine isn't running, so a
                 # failed start degrades to browser-only audio. In PC-mic
@@ -2761,7 +2763,7 @@ class RosePcBackend:
                 return {"ok": True, "state": self.state}
             return {"ok": False, "error": "Another session or task is active."}
         if not self.settings.api_key.strip():
-            msg = "pc_agent/.env mein GEMINI_API_KEY add karein ya Settings tab mein save karein."
+            msg = "Add GEMINI_API_KEY in .env or save it in Settings."
             self._append_log("System", msg, kind="error")
             self._broadcast({"type": "toast", "level": "warn", "message": msg})
             return {"ok": False, "error": msg}
@@ -2926,7 +2928,7 @@ class RosePcBackend:
                     use_llm=True,
                     retries=1,
                     preferred_provider=pref,
-                    system_msg="You are Rose, a concise helpful AI PC assistant. Answer clearly in Hinglish/English matching the user.",
+                    system_msg="You are Rose, a concise helpful AI PC assistant. Always match the user's language (English by default, or Hindi/Hinglish when the user speaks it).",
                 )
                 used = str(sub.get("provider") or provider_key)
                 res_obj = sub.get("result") if isinstance(sub.get("result"), dict) else {}
@@ -2970,7 +2972,7 @@ class RosePcBackend:
         self._refresh_env_settings()
         self._append_log("You", text, kind="chat")
         if not self.settings.use_inception_for_non_voice or not self.settings.inception_api_key.strip():
-            msg = "Voice OFF hai — pc_agent/.env mein INCEPTION_API_KEY add karein ya Start Live dabaein."
+            msg = "Voice is OFF — add INCEPTION_API_KEY in .env or click Start Live."
             self._append_log("System", msg, kind="system")
             self._broadcast({"type": "toast", "level": "warn", "message": msg})
             return {"ok": False, "error": msg}

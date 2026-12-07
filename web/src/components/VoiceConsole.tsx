@@ -68,10 +68,10 @@ interface VoiceConsoleProps {
 }
 
 const QUICK_CHIPS = [
-  { label: "Screen dekho", icon: Monitor },
-  { label: "Browser kholo", icon: Globe },
-  { label: "Browser status dikhao", icon: Globe },
-  { label: "System status batao", icon: Cpu },
+  { label: "Check screen", icon: Monitor },
+  { label: "Open browser", icon: Globe },
+  { label: "Browser status", icon: Globe },
+  { label: "System status", icon: Cpu },
   { label: "Volume down", icon: Volume2 },
 ];
 
