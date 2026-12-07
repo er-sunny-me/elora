@@ -22,21 +22,21 @@ Elora's own semantics, adapted from that contract:
   "run this 100 times" both work and "0 times" / "1000 times" are
   refused at creation instead of building a job that never fires or
   never stops.
-* ``run_count`` counts *occurrences claimed*, not trigger attempts:
-  the poll increments it when it claims a fresh occurrence (the same
-  moment it advances ``next_run_at`` / consumes a one-shot), a manual
-  run increments it when ``mark_cron_job_fired`` consumes the job
-  before firing. A retry of the same occurrence does not increment
+* ``run_count`` counts *occurrences fired*, not trigger attempts:
+  the run is spent in ``_fire_job`` when the job actually fires —
+  the poll claim advances the schedule but spends nothing (Run 106),
+  so an occurrence the active-hours gate skips, or one that loses
+  the already-running race, never charges the budget. A manual run
+  spends one run when ``mark_cron_job_fired`` consumes the job
+  before firing. A retry of the same occurrence does not spend
   again — the occurrence was already spent; only its re-attempt runs.
-  A claim that is later skipped by the active-hours gate still spends
-  the run, exactly like a one-shot the poll already consumed: the
-  occurrence happened, the policy skipped the fire.
 * When the count reaches the budget the job retires in the same atomic
   write as the increment — disabled, like a spent one-shot — so it can
   never fire a (max+1)-th time. A retry of the final occurrence may
   briefly re-enable the job (Run 81: a transient failure re-enables
-  for its retry); the next poll retires it before any fresh occurrence
-  can fire.
+  for its retry); the retry's success retires it at once (Run 107),
+  and a forced run on a spent job is refused by the spend itself, so
+  no window is left for a (max+1)-th run.
 * Lowering the budget at or below the count already run retires the
   job at update time; raising the budget above the count (or clearing
   it) on an exhausted job resumes it — a paused job is never resumed

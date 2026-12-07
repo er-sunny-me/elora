@@ -1325,7 +1325,7 @@ class MemoryVectorStore:
         return d
 
     def mark_cron_job_fired(self, job_id: int, now_ms: Optional[int] = None,
-                          next_run_at_ms: Optional[int] = None) -> bool:
+                          next_run_at_ms: Optional[int] = None):
         """Record that a job fired now; consume a one-shot job (Run 89).
 
         Mirrors what :meth:`poll_due_jobs` does when it hands a job to
@@ -1336,7 +1336,13 @@ class MemoryVectorStore:
         transient failure re-enables it via :meth:`schedule_retry`,
         exactly like a polled failure). A recurring job keeps its
         ``next_run_at`` — a manual run is an extra occurrence, not the
-        scheduled one. Returns False when the job does not exist.
+        scheduled one.
+
+        Returns ``True`` when the run was spent, ``False`` when the job
+        does not exist, and ``"exhausted"`` when the job exists but its
+        budget is already spent. Callers must check for ``"exhausted"``
+        explicitly (``is False`` does not catch it): a spent job must
+        never fire a (max+1)-th time, whatever path asked for the run.
 
         Run 105 (OpenClaw cron maxRuns): a manual run spends one run of
         the budget too, in the same atomic write — when that was the
@@ -1356,6 +1362,19 @@ class MemoryVectorStore:
         must show its last scheduled time, not a tomorrow that will
         never come (Run 105's display invariant). A manual run passes
         nothing and its ``next_run_at`` is untouched.
+
+        Run 107 (OpenClaw launch gate, ``getPluginCommandRunBudgetError``
+        in ``src/cron/plugin-command-schedule.ts`` — a launch is refused
+        with ``"cron: plugin command schedule maxRuns exhausted"`` once
+        ``count >= maxRuns``, and the final launch retires the job in
+        the same transaction, so it "cannot be scheduled or forced
+        again"): the spend itself refuses when the budget is already
+        spent — the guard is part of the UPDATE's WHERE clause, so no
+        interleaving fire can slip a (max+1)-th run past it. This
+        closes the two windows Run 105/106 left open: a manual run
+        fired while a spent job's final retry was still pending (the
+        retry had re-enabled it), and a scheduled fire whose stale
+        poll claim landed after a manual run spent the last run.
         """
         now = now_ms if now_ms is not None else int(time.time() * 1000)
         with self._lock, self._connect() as conn:
@@ -1374,8 +1393,63 @@ class MemoryVectorStore:
                                 AND max_runs IS NOT NULL
                                 AND run_count + 1 >= max_runs THEN ?
                            ELSE next_run_at END
-                   WHERE id = ?""",
+                   WHERE id = ?
+                     AND NOT (max_runs IS NOT NULL
+                              AND run_count >= max_runs)""",
                 (now, next_run_at_ms, next_run_at_ms, int(job_id)),
+            )
+            if cur.rowcount > 0:
+                return True
+            # No row was spent: the job is gone, or it exists but its
+            # budget is already spent (the guard above refused it).
+            # The distinction matters to the caller — a missing job is
+            # "not_found", a spent one is "budget-exhausted" — so read
+            # it back; the UPDATE was the atomic decision, this SELECT
+            # only classifies the refusal.
+            row = conn.execute(
+                "SELECT max_runs, run_count FROM cron_jobs WHERE id = ?",
+                (int(job_id),),
+            ).fetchone()
+            if row is None:
+                return False
+            if is_exhausted(row["run_count"], row["max_runs"]):
+                return "exhausted"
+            return False
+
+    def retire_cron_job_if_exhausted(self, job_id: int,
+                                     now_ms: Optional[int] = None) -> bool:
+        """Retire a job whose run budget is spent, right now (Run 107).
+
+        The same shape as the poll's defensive retire in
+        :meth:`poll_due_jobs` — disabled, retry state cleared, last run
+        stamped — but callable on demand instead of waiting for the
+        next poll. The scheduler calls it the moment a retry succeeds:
+        a retry spends nothing (it is the same occurrence's re-attempt),
+        so a job whose final occurrence failed transiently and then
+        succeeded on retry would otherwise sit enabled with
+        ``run_count == max_runs`` until the next poll retired it — and
+        in that window a manual run could spend a (max+1)-th run (Run
+        105 limitation (83)). OpenClaw never has that state: its
+        ``retirePluginCommandJob`` runs in the same transaction as the
+        launch charge, so a spent job is retired before any later fire
+        can see it enabled. Returns True when a row was retired;
+        False when the job is missing, unlimited, or still has budget
+        left. ``next_run_at`` is left exactly as the defensive retire
+        leaves it — the occurrence time is not recoverable here, and
+        the card's "Completed · N/N runs" line is the display for a
+        spent job.
+        """
+        now = now_ms if now_ms is not None else int(time.time() * 1000)
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """UPDATE cron_jobs
+                   SET enabled = 0, last_run_at = ?,
+                       retry_count = 0, retry_at = NULL
+                   WHERE id = ?
+                     AND enabled = 1
+                     AND max_runs IS NOT NULL
+                     AND run_count >= max_runs""",
+                (now, int(job_id)),
             )
             return cur.rowcount > 0
 
@@ -1678,8 +1752,11 @@ class MemoryVectorStore:
             # A retry pending for the final occurrence is the one
             # exception to retiring here: the occurrence was already
             # counted, and the retry is its re-attempt — disabling the
-            # job now would swallow it. The poll retires the job after
-            # the retry fires (or fails for the last time).
+            # job now would swallow it. The retry's success retires
+            # the job at once (Run 107); a final failure leaves it
+            # for the next poll's defensive retire, and the spend
+            # refuses any fire in between, so no (max+1)-th run can
+            # slip through either way.
             retry_pending = cur["retry_at"] is not None
             if (
                 now_exhausted
@@ -2063,15 +2140,17 @@ class MemoryVectorStore:
                 # retire it here (disabled, like a spent one-shot)
                 # instead of handing it to the loop. This is purely
                 # defensive: the spend in _fire_job retires atomically
-                # with the increment, and update_cron_job retires when
+                # with the increment, a successful final retry retires
+                # at once (Run 107), and update_cron_job retires when
                 # the budget is lowered onto the count, so an enabled
                 # job can only reach this state through a hand-edited
-                # row or a retry that re-enabled an exhausted job whose
-                # final occurrence then succeeded (its next poll finds
-                # it spent and retires it). A due retry is the one
-                # exception — it is the same occurrence's re-attempt,
-                # already counted when it first fired, so it still
-                # fires.
+                # row or a final retry that failed for the last time
+                # (its retry state is already clear — the spend
+                # refuses any fire in between, so the job is dead
+                # either way; this just makes the card say so). A due
+                # retry is the one exception — it is the same
+                # occurrence's re-attempt, already counted when it
+                # first fired, so it still fires.
                 if (
                     not is_retry_poll
                     and is_exhausted(run_count, max_runs)

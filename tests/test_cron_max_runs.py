@@ -466,11 +466,273 @@ class TestManualMaxRuns(unittest.TestCase):
             self.assertTrue(second["ok"])
             self.assertEqual(len(attempts), 2)
             self.assertEqual(_row(store, jid)["run_count"], 1)
-            # ...and once the retry is spent, the next poll retires it.
+            # ...and the retry's success retires the job AT ONCE (Run
+            # 107 — deliberate semantic change; Run 105 pinned the
+            # next poll doing it). No window is left for a manual run
+            # to spend a (max+1)-th run: the very next call is
+            # refused as disabled, and a later poll finds nothing.
+            job = _row(store, jid)
+            self.assertEqual(job["enabled"], 0)
+            self.assertIsNone(job["retry_at"])
+            self.assertEqual(job["retry_count"], 0)
+            refused = sched.run_job_now(jid)
+            self.assertFalse(refused["ran"])
+            self.assertEqual(refused["reason"], "disabled")
+            self.assertEqual(len(attempts), 2)
             job = store.get_cron_job(jid)
             due = store.poll_due_jobs(now_ms=job["next_run_at"] + 1000)
             self.assertEqual(due, [])
             self.assertEqual(_row(store, jid)["enabled"], 0)
+
+
+class TestSpentJobNeverFiresAgain(unittest.TestCase):
+    """Run 107 — a spent job can never fire a (max+1)-th time.
+
+    OpenClaw's contract (local clone ``~/workspace/agent-refs/openclaw``,
+    MIT-licensed, ``src/cron/plugin-command-schedule.ts`` +
+    ``src/cron/store/run-queue.worker.ts``): the launch gate refuses with
+    ``"cron: plugin command schedule maxRuns exhausted"`` once the count
+    reaches the budget, and the final launch retires the job in the same
+    transaction — "the job cannot be scheduled or forced again". Elora
+    had two windows that broke that promise: a manual run fired while a
+    spent job's final retry was still pending (the retry had re-enabled
+    it), and a scheduled fire whose stale poll claim landed after a
+    manual run spent the last run. Both are closed here — the spend
+    itself refuses an exhausted job, and a successful final retry
+    retires the job at once instead of waiting for the next poll (Run
+    105 limitation (83)).
+    """
+
+    def setUp(self):
+        self._schedulers = []
+
+    def tearDown(self):
+        for sched in self._schedulers:
+            try:
+                sched.stop(timeout=2.0)
+            except Exception:
+                pass
+
+    def _sched(self, store, on_trigger):
+        sched = PcCronScheduler(
+            store,
+            on_trigger,
+            poll_interval_sec=60.0,
+            now_fn=lambda: datetime.now(),
+        )
+        self._schedulers.append(sched)
+        return sched
+
+    def _spent_job_with_pending_retry(self, store, sched):
+        """Budget-1 job whose only run failed transiently: its retry is
+        pending, the job is re-enabled, and the budget is spent."""
+        res = store.create_cron_job("Ping", "ping", "interval", "1m", max_runs=1)
+        jid, nxt = res["id"], res["nextRunAt"]
+        attempts = []
+
+        def flaky_trigger(job):
+            attempts.append(job["id"])
+            if len(attempts) == 1:
+                raise TimeoutError("connection timed out")
+
+        sched.on_trigger = flaky_trigger
+        due = store.poll_due_jobs(now_ms=nxt + 1000)
+        self.assertEqual(len(due), 1)
+        first = sched._fire_job(due[0])
+        self.assertTrue(first["ran"])
+        self.assertFalse(first["ok"])
+        job = _row(store, jid)
+        self.assertEqual(job["enabled"], 1)
+        self.assertEqual(job["run_count"], 1)
+        self.assertIsNotNone(job["retry_at"])
+        return jid, attempts
+
+    def test_manual_run_while_final_retry_pending_is_refused(self):
+        # The (83) window's first half: the retry re-enabled a spent
+        # job, and a manual "run now" in that window used to spend a
+        # (max+1)-th run and fire. Now the spend refuses, the trigger
+        # never runs, the count stays at 1 — and the pending retry can
+        # still fire afterwards, because it spends nothing.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            fired = []
+            sched = self._sched(store, lambda j: fired.append(j["id"]))
+            jid, attempts = self._spent_job_with_pending_retry(store, sched)
+            refused = sched.run_job_now(jid)
+            self.assertFalse(refused["ran"])
+            self.assertEqual(refused["reason"], "budget-exhausted")
+            self.assertEqual(attempts, [jid])
+            self.assertEqual(fired, [])
+            job = _row(store, jid)
+            self.assertEqual(job["run_count"], 1)
+            self.assertEqual(job["enabled"], 1)
+            self.assertIsNotNone(job["retry_at"])
+            # The retry still fires (same occurrence) and then the job
+            # retires at once — the manual refusal did not consume it.
+            due = store.poll_due_jobs(now_ms=job["retry_at"] + 1)
+            self.assertEqual(len(due), 1)
+            self.assertTrue(due[0]["is_retry"])
+            self.assertTrue(sched._fire_job(due[0])["ran"])
+            self.assertEqual(len(attempts), 2)
+            self.assertEqual(_row(store, jid)["run_count"], 1)
+            self.assertEqual(_row(store, jid)["enabled"], 0)
+
+    def test_queued_manual_run_while_final_retry_pending_is_refused(self):
+        # Same refusal through the queued path (Run 91): the enqueue is
+        # admitted (the job is enabled), but the worker's fire is
+        # refused by the spend — the run record carries the reason
+        # instead of a second trigger.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            fired = []
+            sched = self._sched(store, lambda j: fired.append(j["id"]))
+            jid, attempts = self._spent_job_with_pending_retry(store, sched)
+            admitted = sched.enqueue_job_run(jid)
+            self.assertTrue(admitted.get("enqueued"))
+            result = sched.wait_for_manual_run(
+                admitted["runId"], timeout_sec=10.0
+            )
+            self.assertIsNotNone(result)
+            self.assertFalse(result["ran"])
+            self.assertEqual(result["reason"], "budget-exhausted")
+            self.assertEqual(attempts, [jid])
+            self.assertEqual(fired, [])
+            self.assertEqual(_row(store, jid)["run_count"], 1)
+            self.assertEqual(_row(store, jid)["enabled"], 1)
+
+    def test_stale_poll_claim_after_manual_spent_the_last_run(self):
+        # The second window: the poll claimed an occurrence, then a
+        # manual run spent the job's last run and retired it. The
+        # stale claim's fire is refused by the spend — the trigger
+        # never runs, the count stays at the budget, and hooks see a
+        # skip (Run 85: every skip is visible).
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            res = store.create_cron_job("Ping", "ping", "interval", "1m", max_runs=1)
+            jid, nxt = res["id"], res["nextRunAt"]
+            fired = []
+            events = []
+            sched = self._sched(
+                store, lambda j: fired.append(j["id"])
+            )
+            sched.on_event = lambda event, payload: events.append(
+                (event, payload)
+            )
+            due = store.poll_due_jobs(now_ms=nxt + 1000)
+            self.assertEqual(len(due), 1)
+            self.assertTrue(sched.run_job_now(jid)["ran"])
+            self.assertEqual(_row(store, jid)["run_count"], 1)
+            self.assertEqual(_row(store, jid)["enabled"], 0)
+            result = sched._fire_job(due[0])
+            self.assertFalse(result["ran"])
+            self.assertEqual(result["reason"], "budget-exhausted")
+            self.assertEqual(fired, [jid])
+            self.assertEqual(_row(store, jid)["run_count"], 1)
+            skips = [
+                payload
+                for event, payload in events
+                if event == CRON_JOB_SKIPPED
+            ]
+            self.assertEqual(len(skips), 1)
+            self.assertEqual(skips[0].get("reason"), "budget_exhausted")
+
+    def test_final_retry_success_with_raised_budget_does_not_retire(self):
+        # The retire is conditional, not blind: if the owner raised the
+        # budget while the retry was pending, the retry's success leaves
+        # the job enabled — it still has runs left.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            fired = []
+            sched = self._sched(store, lambda j: fired.append(j["id"]))
+            jid, attempts = self._spent_job_with_pending_retry(store, sched)
+            updated = store.update_cron_job(jid, max_runs=2)
+            self.assertIsNotNone(updated)
+            self.assertEqual(updated["maxRuns"], 2)
+            self.assertEqual(_row(store, jid)["enabled"], 1)
+            job = _row(store, jid)
+            due = store.poll_due_jobs(now_ms=job["retry_at"] + 1)
+            self.assertEqual(len(due), 1)
+            self.assertTrue(due[0]["is_retry"])
+            self.assertTrue(sched._fire_job(due[0])["ran"])
+            self.assertEqual(len(attempts), 2)
+            job = _row(store, jid)
+            self.assertEqual(job["run_count"], 1)
+            self.assertEqual(job["enabled"], 1)
+            self.assertIsNone(job["retry_at"])
+            # And the resumed job can still fire its next occurrence.
+            due = store.poll_due_jobs(now_ms=job["next_run_at"] + 1000)
+            self.assertEqual(len(due), 1)
+            self.assertTrue(sched._fire_job(due[0])["ran"])
+            self.assertEqual(_row(store, jid)["run_count"], 2)
+            self.assertEqual(_row(store, jid)["enabled"], 0)
+
+    def test_mark_cron_job_fired_refuses_an_exhausted_job(self):
+        # Store level: the spend is the commit point — a hand-edited
+        # exhausted row returns "exhausted" and the count never moves,
+        # a missing job still returns False, and a normal spend still
+        # returns True.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            res = store.create_cron_job("Ping", "ping", "interval", "1m", max_runs=1)
+            jid = res["id"]
+            with store._connect() as conn:
+                conn.execute(
+                    "UPDATE cron_jobs SET run_count = 1 WHERE id = ?", (jid,)
+                )
+            self.assertEqual(store.mark_cron_job_fired(jid), "exhausted")
+            self.assertEqual(_row(store, jid)["run_count"], 1)
+            self.assertFalse(store.mark_cron_job_fired(99999))
+            res2 = store.create_cron_job(
+                "Pong", "pong", "interval", "1m", max_runs=2
+            )
+            self.assertTrue(store.mark_cron_job_fired(res2["id"]))
+            self.assertEqual(_row(store, res2["id"])["run_count"], 1)
+
+    def test_retire_cron_job_if_exhausted(self):
+        # Only a spent budgeted job retires; unlimited jobs and jobs
+        # with budget left are untouched, and a missing job is False.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            spent = store.create_cron_job(
+                "Spent", "x", "interval", "1m", max_runs=1
+            )
+            store.schedule_retry(spent["id"], 1000)
+            with store._connect() as conn:
+                conn.execute(
+                    "UPDATE cron_jobs SET run_count = 1 WHERE id = ?",
+                    (spent["id"],),
+                )
+            self.assertTrue(
+                store.retire_cron_job_if_exhausted(spent["id"])
+            )
+            job = _row(store, spent["id"])
+            self.assertEqual(job["enabled"], 0)
+            self.assertIsNone(job["retry_at"])
+            self.assertEqual(job["retry_count"], 0)
+            # Retiring twice is a no-op the second time.
+            self.assertFalse(
+                store.retire_cron_job_if_exhausted(spent["id"])
+            )
+            fresh = store.create_cron_job(
+                "Fresh", "x", "interval", "1m", max_runs=5
+            )
+            self.assertFalse(
+                store.retire_cron_job_if_exhausted(fresh["id"])
+            )
+            self.assertEqual(_row(store, fresh["id"])["enabled"], 1)
+            unlimited = store.create_cron_job(
+                "Free", "x", "interval", "1m"
+            )
+            with store._connect() as conn:
+                conn.execute(
+                    "UPDATE cron_jobs SET run_count = 99 WHERE id = ?",
+                    (unlimited["id"],),
+                )
+            self.assertFalse(
+                store.retire_cron_job_if_exhausted(unlimited["id"])
+            )
+            self.assertEqual(_row(store, unlimited["id"])["enabled"], 1)
+            self.assertFalse(store.retire_cron_job_if_exhausted(99999))
 
 
 class _StoreWithoutSpend:

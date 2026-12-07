@@ -53,6 +53,11 @@ SKIP_REASON_OUTSIDE_ACTIVE_HOURS = "outside_active_hours"
 #: Skip reason when a poll occurrence loses the race to a run of the
 #: same job that is already in flight (Run 89, manual run vs poll).
 SKIP_REASON_ALREADY_RUNNING = "already_running"
+#: Skip reason when a fire is refused because the job's run budget is
+#: already spent (Run 107): a manual run spent the last run after the
+#: poll claimed this occurrence, so the spend refused atomically and
+#: the occurrence never runs as a (max+1)-th.
+SKIP_REASON_BUDGET_EXHAUSTED = "budget_exhausted"
 #: Outcome recorded in cron_runs when a one-shot job's only occurrence
 #: is skipped because the same job is already running (Run 89). The
 #: poll already consumed the one-shot, so without this row it would
@@ -240,6 +245,27 @@ class PcCronScheduler:
                 "cron scheduler could not clear retry state (job id=%s)", job_id
             )
 
+    def _retire_if_exhausted(self, job_id: Any) -> None:
+        # Run 107 — best-effort like _clear_retry: the store's
+        # retire_cron_job_if_exhausted disables the job only when its
+        # run budget is spent. An old store double without the method
+        # simply keeps the previous behaviour (the next poll's
+        # defensive retire still catches it); a store error is logged
+        # and the retry's success stands — a failed retire must never
+        # turn a successful trigger into a failed run.
+        try:
+            retire = getattr(self.store, "retire_cron_job_if_exhausted", None)
+            if retire is not None and retire(job_id):
+                logger.info(
+                    "cron job retired: run budget spent on final retry "
+                    "success (job id=%s)",
+                    job_id,
+                )
+        except Exception:
+            logger.exception(
+                "cron scheduler could not retire spent job (job id=%s)", job_id
+            )
+
     def _disable_job(self, job_id: Any) -> None:
         # Run 86: the store's public toggle_cron_job emits
         # cron:job:updated — a user-facing mutation event. A disable
@@ -398,7 +424,31 @@ class PcCronScheduler:
                 consume = getattr(self.store, "mark_cron_job_fired", None)
                 if consume is None:
                     raise AttributeError("store has no mark_cron_job_fired")
-                consume(job_id)
+                spent = consume(job_id)
+                if spent == "exhausted":
+                    # Run 107 (OpenClaw launch gate): the job's budget
+                    # is already spent — a final retry is still pending
+                    # for it (schedule_retry re-enabled it), or a
+                    # scheduled fire just spent the last run. A forced
+                    # run on a spent job is refused, never a (max+1)-th
+                    # run; the pending retry can still fire (it spends
+                    # nothing — same occurrence). The spend is the
+                    # commit point, so nothing was incremented. A
+                    # False spend (job gone between re-read and fire)
+                    # is still ignored here, as before — the pre-
+                    # existing delete race (Run 89 limitation (59)).
+                    logger.info(
+                        "cron manual run refused: run budget spent "
+                        "(job id=%s title=%r)",
+                        job_id,
+                        job.get("title"),
+                    )
+                    return {
+                        "ok": True,
+                        "ran": False,
+                        "reason": "budget-exhausted",
+                        "jobId": job_id,
+                    }
                 job = dict(job)
                 job["manual_run"] = True
             elif not job.get("is_retry"):
@@ -464,6 +514,33 @@ class PcCronScheduler:
                             "reason": "not_found",
                             "jobId": job_id,
                         }
+                    if spent == "exhausted":
+                        # Run 107 (OpenClaw launch gate): a manual run
+                        # spent the last run of the budget after the
+                        # poll claimed this occurrence, so the spend
+                        # refused atomically — this occurrence never
+                        # runs as a (max+1)-th. The skip is visible to
+                        # hooks, like the already-running race above;
+                        # the manual run that spent the budget is the
+                        # one recorded, not this occurrence.
+                        logger.info(
+                            "cron job skipped: run budget spent "
+                            "(job id=%s title=%r)",
+                            job_id,
+                            job.get("title"),
+                        )
+                        self._emit_event(
+                            CRON_JOB_SKIPPED,
+                            self._job_payload(
+                                job, reason=SKIP_REASON_BUDGET_EXHAUSTED
+                            ),
+                        )
+                        return {
+                            "ok": True,
+                            "ran": False,
+                            "reason": "budget-exhausted",
+                            "jobId": job_id,
+                        }
                 else:
                     # An old store double (pre-Run-105) cannot count
                     # runs at all — fire uncounted rather than refuse
@@ -508,6 +585,20 @@ class PcCronScheduler:
                     # that retry moot (the action just ran); the poll path
                     # clears only its own retries, as before.
                     self._clear_retry(job_id)
+                if job.get("is_retry"):
+                    # Run 107 — retire a spent job the moment its final
+                    # retry succeeds (Run 105 limitation (83)): the
+                    # retry spent nothing, so without this the job
+                    # would sit enabled with run_count == max_runs
+                    # until the next poll retired it — and a manual run
+                    # in that window could spend a (max+1)-th run.
+                    # OpenClaw retires in the launch transaction
+                    # itself; Elora retires here, at the settle point,
+                    # which is the earliest moment the outcome is
+                    # known. A job whose budget was raised while the
+                    # retry was pending is not exhausted and stays
+                    # enabled, as it should.
+                    self._retire_if_exhausted(job_id)
                 return {"ok": True, "ran": True, "jobId": job_id}
         finally:
             self._unmark_running(job_id)
