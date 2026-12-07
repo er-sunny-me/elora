@@ -173,7 +173,7 @@ PC_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "click_coordinates",
-        "description": "Click the mouse at exact screen pixel coordinates (x, y).",
+        "description": "Click the mouse at screen coordinates (x, y). ALWAYS prefer click_screen_text / read_screen_text / browser_click before guessing coordinates. If estimating coordinates from a screenshot/video frame, pass coordSpace='screenshot' or 'normalized_1000'.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
@@ -181,7 +181,7 @@ PC_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
                 "y": {"type": "NUMBER"},
                 "button": {"type": "STRING", "description": "left, right, or middle"},
                 "clicks": {"type": "INTEGER", "description": "1 or 2"},
-                "coordSpace": {"type": "STRING", "description": "screen (default) or normalized_1000 (0-1000 scaled to screenWidth x screenHeight)"},
+                "coordSpace": {"type": "STRING", "description": "screen (default full monitor pixels), screenshot (resized screenshot pixel space), or normalized_1000 (0-1000)"},
             },
             "required": ["x", "y"],
         },
@@ -1100,6 +1100,9 @@ class PcController:
         self._start_apps_ts = 0.0
         self._ocr_lock = threading.Lock()
         self._ocr_proc: Optional[subprocess.Popen] = None
+        w0, h0 = pyautogui.size()
+        self._last_screenshot_size: Tuple[int, int] = (min(1280, max(1, int(w0))), max(1, int(h0 * min(1.0, 1280.0 / max(1, w0)))))
+        self._last_monitor_rect: Tuple[int, int, int, int] = (0, 0, max(1, int(w0)), max(1, int(h0)))
         # Flaky-UI retry tuning (roadmap #5): attempts/delay per pyautogui
         # action; ui_sleep_fn is injectable so tests can observe backoff
         # without waiting (same pattern as the orchestrator's sleep_fn).
@@ -1113,10 +1116,17 @@ class PcController:
             with mss.mss() as sct:
                 monitor = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
                 shot = sct.grab(monitor)
+                self._last_monitor_rect = (
+                    int(monitor.get("left", 0)),
+                    int(monitor.get("top", 0)),
+                    max(1, int(shot.size[0])),
+                    max(1, int(shot.size[1])),
+                )
                 img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
                 if img.width > max_width:
                     ratio = max_width / float(img.width)
                     img = img.resize((max_width, max(1, int(img.height * ratio))), Image.Resampling.LANCZOS)
+                self._last_screenshot_size = (max(1, int(img.width)), max(1, int(img.height)))
                 buf = io.BytesIO()
                 img.save(buf, format="JPEG", quality=quality)
                 return base64.b64encode(buf.getvalue()).decode("ascii")
@@ -1260,11 +1270,15 @@ class PcController:
             "    $res = Await ($eng.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])\n"
             "    $stream.Dispose()\n"
             "    $lines = @($res.Lines | ForEach-Object {\n"
+            "      $words = @($_.Words | ForEach-Object {\n"
+            "        $br = $_.BoundingRect\n"
+            "        [PSCustomObject]@{ t=$_.Text; x1=[int]$br.X; y1=[int]$br.Y; x2=[int]($br.X + $br.Width); y2=[int]($br.Y + $br.Height); cx=[int]($br.X + $br.Width/2); cy=[int]($br.Y + $br.Height/2) }\n"
+            "      })\n"
             "      $xs = @($_.Words | ForEach-Object { $_.BoundingRect.X })\n"
             "      $ys = @($_.Words | ForEach-Object { $_.BoundingRect.Y })\n"
             "      $x2s = @($_.Words | ForEach-Object { $_.BoundingRect.X + $_.BoundingRect.Width })\n"
             "      $y2s = @($_.Words | ForEach-Object { $_.BoundingRect.Y + $_.BoundingRect.Height })\n"
-            "      [PSCustomObject]@{ text=$_.Text; cx=[int]((($xs | Measure-Object -Minimum).Minimum + ($x2s | Measure-Object -Maximum).Maximum)/2); cy=[int]((($ys | Measure-Object -Minimum).Minimum + ($y2s | Measure-Object -Maximum).Maximum)/2) }\n"
+            "      [PSCustomObject]@{ text=$_.Text; cx=[int]((($xs | Measure-Object -Minimum).Minimum + ($x2s | Measure-Object -Maximum).Maximum)/2); cy=[int]((($ys | Measure-Object -Minimum).Minimum + ($y2s | Measure-Object -Maximum).Maximum)/2); words=$words }\n"
             "    })\n"
             "    [Console]::Out.WriteLine((ConvertTo-Json -InputObject $lines -Compress))\n"
             "  } catch {\n"
@@ -1304,11 +1318,26 @@ class PcController:
         lines = []
         for item in items:
             if isinstance(item, dict) and item.get("text"):
-                lines.append({
+                words_out = []
+                for w in (item.get("words") or []):
+                    if isinstance(w, dict) and w.get("t"):
+                        words_out.append({
+                            "t": str(w["t"]).strip(),
+                            "x1": int(w.get("x1", 0)) + left_off,
+                            "y1": int(w.get("y1", 0)) + top_off,
+                            "x2": int(w.get("x2", 0)) + left_off,
+                            "y2": int(w.get("y2", 0)) + top_off,
+                            "cx": int(w.get("cx", 0)) + left_off,
+                            "cy": int(w.get("cy", 0)) + top_off,
+                        })
+                rec = {
                     "text": str(item["text"]).strip(),
                     "cx": int(item.get("cx", 0)) + left_off,
                     "cy": int(item.get("cy", 0)) + top_off,
-                })
+                }
+                if words_out:
+                    rec["words"] = words_out
+                lines.append(rec)
         return {"ok": True, "lines": lines}
 
     def _ocr_screen_lines(self) -> Dict[str, Any]:
@@ -1346,14 +1375,62 @@ class PcController:
         except Exception:
             return set()
 
-    def _click_verify_fields(self, before_title: str, before_titles) -> Dict[str, Any]:
+    @staticmethod
+    def _normalize_title_for_diff(title: str) -> str:
+        """Strip fluctuating unread badge prefixes like '(1) ' before comparing window titles."""
+        return re.sub(r"^(?:\(\d+\)\s*)+", "", str(title or "").strip()).strip()
+
+    def _capture_screen_thumb(
+        self,
+        exclude_xy: Optional[Tuple[int, int]] = None,
+        thumb_size: Tuple[int, int] = (96, 54),
+    ) -> Optional[bytes]:
+        """Fast downscaled grayscale screen snapshot masking any click-highlight overlay box."""
+        try:
+            with mss.mss() as sct:
+                mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+                shot = sct.grab(mon)
+                mw = max(1, int(shot.size[0]))
+                mh = max(1, int(shot.size[1]))
+                img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX").convert("L")
+                small = img.resize(thumb_size, Image.Resampling.BILINEAR)
+                if exclude_xy is not None:
+                    left_off = int(mon.get("left", 0))
+                    top_off = int(mon.get("top", 0))
+                    rx = exclude_xy[0] - left_off
+                    ry = exclude_xy[1] - top_off
+                    tw, th = thumb_size
+                    # Mask ~280x140 overlay box around click center
+                    x0 = max(0, int((rx - 150) * tw / mw))
+                    x1 = min(tw, int((rx + 150) * tw / mw) + 1)
+                    y0 = max(0, int((ry - 80) * th / mh))
+                    y1 = min(th, int((ry + 80) * th / mh) + 1)
+                    px = small.load()
+                    for yy in range(y0, y1):
+                        for xx in range(x0, x1):
+                            px[xx, yy] = 0
+                return small.tobytes()
+        except Exception:
+            return None
+
+    @staticmethod
+    def _screen_thumb_diff(before: Optional[bytes], after: Optional[bytes]) -> Optional[float]:
+        if not before or not after or len(before) != len(after):
+            return None
+        changed = sum(1 for a, b in zip(before, after) if abs(a - b) > 12)
+        return changed / float(len(before))
+
+    def _click_verify_fields(
+        self,
+        before_title: str,
+        before_titles,
+        before_thumb: Optional[bytes] = None,
+        exclude_xy: Optional[Tuple[int, int]] = None,
+    ) -> Dict[str, Any]:
         """Post-click honesty check: did anything observable change?
 
-        A dispatched pyautogui click that missed its target still returns
-        ok from the OS — without this, the agent told the user "click kar
-        diya" when nothing happened. verified=True only when the
-        foreground window title changed or the window set changed.
-        Never raises: any probe failure simply means unverified.
+        Verifies meaningful title change (ignoring badge flicker like '(1) '),
+        window set change, or visual screen pixel change outside the flash ring.
         """
         try:
             after_title = self.get_active_window_title() or ""
@@ -1363,44 +1440,122 @@ class PcController:
             after_titles = self._safe_window_titles()
         except Exception:
             after_titles = set()
-        verified = bool(
-            (after_title and after_title != before_title)
-            or (after_titles and before_titles and after_titles != before_titles)
-        )
-        return {"verified": verified, "foregroundWindow": after_title}
+        norm_before = self._normalize_title_for_diff(before_title)
+        norm_after = self._normalize_title_for_diff(after_title)
+        title_changed = bool(norm_after and norm_after != norm_before)
+        windows_changed = bool(after_titles and before_titles and after_titles != before_titles)
+
+        diff_ratio: Optional[float] = None
+        if before_thumb is not None:
+            after_thumb = self._capture_screen_thumb(exclude_xy=exclude_xy)
+            diff_ratio = self._screen_thumb_diff(before_thumb, after_thumb)
+        visual_changed = bool(diff_ratio is not None and diff_ratio >= 0.008)
+
+        verified = bool(title_changed or windows_changed or visual_changed)
+        out: Dict[str, Any] = {"verified": verified, "foregroundWindow": after_title}
+        if diff_ratio is not None:
+            out["screenDiff"] = round(diff_ratio, 4)
+        if not verified:
+            out["nothingChangedOnScreen"] = True
+            out["verificationNote"] = (
+                "Nothing visibly changed on screen after this click — the coordinates may have missed or hit an inactive area. "
+                "Do NOT tell the user it opened/succeeded! Call read_screen_text or browser_snapshot to locate exact target and retry."
+            )
+        return out
+
+    @staticmethod
+    def _norm_ocr_token(s: str) -> str:
+        return re.sub(r"[^a-z0-9]+", "", (s or "").lower())
+
+    @classmethod
+    def _match_ocr_phrase(cls, query: str, lines: List[Dict[str, Any]]) -> Tuple[Optional[Dict[str, Any]], float]:
+        """Match query against exact word spans inside OCR lines first, falling back to full lines."""
+        ql = query.lower().strip()
+        q_words = [cls._norm_ocr_token(w) for w in re.split(r"\s+", ql) if cls._norm_ocr_token(w)]
+        best_score = 0.0
+        best_target: Optional[Dict[str, Any]] = None
+
+        for line in lines:
+            words = line.get("words") or []
+            if words and q_words:
+                n = len(q_words)
+                for i in range(0, max(0, len(words) - n + 1)):
+                    span = words[i : i + n]
+                    span_toks = [cls._norm_ocr_token(w.get("t", "")) for w in span]
+                    joined_span = " ".join(w.get("t", "").strip().lower() for w in span)
+                    if span_toks == q_words:
+                        # Prefer exact short isolated lines over matches buried inside long sentences
+                        sc = 1.0 if len(words) == n else (0.97 if len(words) <= n + 2 else 0.93)
+                    elif ql == joined_span:
+                        sc = 0.98
+                    elif ql in joined_span or (len(joined_span) >= 3 and joined_span in ql):
+                        sc = 0.90
+                    else:
+                        sc = SequenceMatcher(None, ql, joined_span).ratio()
+                    if sc > best_score:
+                        x1 = min(int(w.get("x1", w.get("cx", 0))) for w in span)
+                        y1 = min(int(w.get("y1", w.get("cy", 0))) for w in span)
+                        x2 = max(int(w.get("x2", w.get("cx", 0))) for w in span)
+                        y2 = max(int(w.get("y2", w.get("cy", 0))) for w in span)
+                        best_score = sc
+                        best_target = {
+                            "text": " ".join(w.get("t", "") for w in span).strip() or line["text"],
+                            "lineText": line["text"],
+                            "cx": (x1 + x2) // 2,
+                            "cy": (y1 + y2) // 2,
+                        }
+                # Also test single-word substring match (e.g. query='ALPHA' inside 'ALPHA·2d')
+                if n == 1:
+                    qtok = q_words[0]
+                    for w in words:
+                        wtok = cls._norm_ocr_token(w.get("t", ""))
+                        if not wtok:
+                            continue
+                        if qtok == wtok:
+                            sc = 0.99 if len(words) == 1 else 0.95
+                        elif qtok in wtok:
+                            sc = 0.91
+                        elif wtok in qtok and len(wtok) >= 3:
+                            sc = 0.84
+                        else:
+                            sc = SequenceMatcher(None, qtok, wtok).ratio()
+                        if sc > best_score:
+                            best_score = sc
+                            best_target = {
+                                "text": w.get("t", line["text"]),
+                                "lineText": line["text"],
+                                "cx": int(w.get("cx", line["cx"])),
+                                "cy": int(w.get("cy", line["cy"])),
+                            }
+
+            # Fallback / line-level match (also handles mocked OCR lines without words[])
+            txt = str(line.get("text") or "").lower()
+            if ql == txt:
+                sc = 1.0
+            elif ql in txt and not words:
+                sc = 0.92
+            elif txt in ql and len(txt) >= 3 and not words:
+                sc = 0.85
+            elif not words:
+                sc = SequenceMatcher(None, ql, txt).ratio()
+            else:
+                sc = 0.0
+            if sc > best_score:
+                best_score = sc
+                best_target = dict(line)
+
+        return best_target, best_score
 
     def _click_screen_text(self, query: str, double_click: bool = False, right_click: bool = False) -> Dict[str, Any]:
         q = (query or "").strip()
         if not q:
             return {"ok": False, "error": "Query text is required."}
-        ql = q.lower()
 
-        def _best_match(lines):
-            best_score = 0.0
-            best_line = None
-            for line in lines:
-                txt = line["text"].lower()
-                if ql == txt:
-                    sc = 1.0
-                elif ql in txt:
-                    sc = 0.92
-                elif txt in ql and len(txt) >= 3:
-                    sc = 0.85
-                else:
-                    sc = SequenceMatcher(None, ql, txt).ratio()
-                if sc > best_score:
-                    best_score = sc
-                    best_line = line
-            return best_line, best_score
-
-        # The UI may still be rendering when the first scan runs — one
-        # re-scan before declaring the text absent. A failed scan (OCR
-        # worker down) is not retried: re-scanning cannot fix it.
         ocr = self._ocr_screen_lines()
         if not ocr.get("ok"):
             return ocr
         lines = ocr.get("lines") or []
-        best_line, best_score = _best_match(lines)
+        best_line, best_score = self._match_ocr_phrase(q, lines)
         scans = 1
         while (best_line is None or best_score < 0.58) and scans < OCR_RESCAN_ATTEMPTS:
             self.ui_sleep_fn(OCR_RESCAN_DELAY)
@@ -1408,7 +1563,7 @@ class PcController:
             if not ocr.get("ok"):
                 return ocr
             lines = ocr.get("lines") or []
-            best_line, best_score = _best_match(lines)
+            best_line, best_score = self._match_ocr_phrase(q, lines)
             scans += 1
         if best_line is None or best_score < 0.58:
             return {
@@ -1416,8 +1571,14 @@ class PcController:
                 "error": f"Text '{q}' not found on screen via OCR.",
                 "visibleSample": [l["text"] for l in lines[:25]],
             }
-        cx, cy = best_line["cx"], best_line["cy"]
+        cx, cy = int(best_line["cx"]), int(best_line["cy"])
         btn = "right" if right_click else "left"
+        try:
+            before_title = self.get_active_window_title() or ""
+        except Exception:
+            before_title = ""
+        before_titles = self._safe_window_titles()
+        before_thumb = self._capture_screen_thumb(exclude_xy=(cx, cy))
         self._flash_click(cx, cy, label=f"Click: {q}", button=btn)
         ok, err, attempts = self._retry_ui(
             lambda: pyautogui.click(x=cx, y=cy, clicks=2 if double_click else 1, button=btn),
@@ -1425,22 +1586,34 @@ class PcController:
         )
         if not ok:
             return {"ok": False, "error": err, "attempts": attempts, "retried": True}
-        time.sleep(0.4)
+        self.ui_sleep_fn(0.42)
         self._push_screen_frame()
-        # Verify the click actually changed the screen (OCR text set before
-        # vs after). A missed click leaves the text unchanged -> verified
-        # False, and the annotation layer then forbids claiming success.
         before_texts = {str(l.get("text") or "") for l in lines}
-        screen_changed = False
+        ocr_changed = False
         try:
             ocr_after = self._ocr_screen_lines()
             if ocr_after.get("ok"):
                 after_texts = {str(l.get("text") or "") for l in (ocr_after.get("lines") or [])}
-                screen_changed = bool(after_texts and after_texts != before_texts)
+                ocr_changed = bool(after_texts and after_texts != before_texts)
         except Exception:
-            screen_changed = False
-        res = {"ok": True, "provider": "windows-ocr", "matched": best_line["text"], "x": cx, "y": cy, "score": round(best_score, 2),
-               "verified": screen_changed, "screenChanged": screen_changed}
+            ocr_changed = False
+        verify = self._click_verify_fields(before_title, before_titles, before_thumb=before_thumb, exclude_xy=(cx, cy))
+        screen_changed = bool(ocr_changed or verify.get("verified"))
+        res = {
+            "ok": True,
+            "provider": "windows-ocr",
+            "matched": best_line["text"],
+            "x": cx,
+            "y": cy,
+            "score": round(best_score, 2),
+            "verified": screen_changed,
+            "screenChanged": screen_changed,
+        }
+        if "screenDiff" in verify:
+            res["screenDiff"] = verify["screenDiff"]
+        if not screen_changed:
+            res["nothingChangedOnScreen"] = True
+            res["verificationNote"] = verify.get("verificationNote")
         if attempts > 1:
             res.update(attempts=attempts, retried=True)
         return res
@@ -1521,10 +1694,14 @@ class PcController:
                 elements = self._collect_ui_elements()
         if include_screenshot:
             self._push_screen_frame()
+        shot_w, shot_h = self._last_screenshot_size
         return {
             "ok": True,
             "screenWidth": w,
             "screenHeight": h,
+            "screenshotWidth": shot_w,
+            "screenshotHeight": shot_h,
+            "coordSpaceHint": f"Screenshot is {shot_w}x{shot_h}; monitor is {w}x{h}. Prefer click_screen_text/read_screen_text, or pass coordSpace='screenshot'/'normalized_1000'.",
             "activeWindow": active_title,
             "openWindows": [win["title"] for win in windows[:15]],
             "elementCount": len(elements),
@@ -1636,31 +1813,44 @@ class PcController:
             if name == "click_coordinates":
                 raw_x = float(args["x"])
                 raw_y = float(args["y"])
-                space = str(args.get("coordSpace", "screen")).lower()
+                space = str(args.get("coordSpace", "screen")).lower().strip()
                 if space == "normalized_1000":
                     sw, sh = pyautogui.size()
                     x = int((raw_x / 1000.0) * sw)
                     y = int((raw_y / 1000.0) * sh)
+                elif space == "screenshot":
+                    img_w, img_h = self._last_screenshot_size
+                    mon_l, mon_t, mon_w, mon_h = self._last_monitor_rect
+                    x = int(mon_l + (raw_x / max(1, img_w)) * mon_w)
+                    y = int(mon_t + (raw_y / max(1, img_h)) * mon_h)
                 else:
                     x = int(raw_x)
                     y = int(raw_y)
                 button = str(args.get("button", "left")).lower()
                 clicks = int(args.get("clicks", 1))
-                self._flash_click(x, y, label="Double Click" if clicks > 1 else ("Right Click" if button == "right" else "Click"), button=button)
                 try:
                     _before_title = self.get_active_window_title() or ""
                 except Exception:
                     _before_title = ""
                 _before_titles = self._safe_window_titles()
+                _before_thumb = self._capture_screen_thumb(exclude_xy=(x, y))
+                self._flash_click(x, y, label="Double Click" if clicks > 1 else ("Right Click" if button == "right" else "Click"), button=button)
                 ok, err, attempts = self._retry_ui(
                     lambda: pyautogui.click(x=x, y=y, clicks=clicks, button=button),
                     "click_coordinates",
                 )
                 if not ok:
                     return {"ok": False, "error": err, "attempts": attempts, "retried": True}
-                time.sleep(0.35)
+                self.ui_sleep_fn(0.42)
                 self._push_screen_frame()
-                res = {"ok": True, "x": x, "y": y, "button": button, **self._click_verify_fields(_before_title, _before_titles)}
+                res = {
+                    "ok": True,
+                    "x": x,
+                    "y": y,
+                    "coordSpace": space,
+                    "button": button,
+                    **self._click_verify_fields(_before_title, _before_titles, before_thumb=_before_thumb, exclude_xy=(x, y)),
+                }
                 if attempts > 1:
                     res.update(attempts=attempts, retried=True)
                 return res
@@ -1855,6 +2045,15 @@ class PcController:
                     path = os.path.join(ws_files, raw_path)
                 else:
                     path = expanded
+                if os.name == "nt":
+                    m_u = re.match(r"^[A-Za-z]:[\\/]Users[\\/]([^\\/]+)(?:[\\/]|$)", path, re.IGNORECASE)
+                    if m_u:
+                        user_root = os.path.join(os.path.splitdrive(path)[0] + "\\", "Users", m_u.group(1))
+                        if not os.path.isdir(user_root):
+                            return {
+                                "ok": False,
+                                "error": f"User directory '{user_root}' does not exist on this PC. Pass a relative filename (e.g. 'notes.txt') to save in Rose_AI_Workspace.",
+                            }
                 parent = os.path.dirname(os.path.abspath(path))
                 if parent:
                     os.makedirs(parent, exist_ok=True)
