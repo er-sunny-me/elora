@@ -78,6 +78,24 @@ MAX_MANUAL_RUN_RECORDS = 50
 #: reason ``"queue-full"`` and no record is created.
 MAX_QUEUED_MANUAL_RUNS_PER_JOB = 3
 
+#: How long a queued manual run waits for a run of the same job that
+#: is already in flight (a poll fire, or a synchronous ``run_job_now``)
+#: before giving up with reason ``"already-running"`` (Run 97).
+#: OpenClaw only waits and retries on its on-exit path (``runOnExit``
+#: waits for the active run with ``waitForCronJobRun``, then tries
+#: once more); Elora's queued worker does the same for every queued
+#: run — a "run now" the owner explicitly asked for should not die
+#: just because the scheduled occurrence fired a second earlier.
+#: 120s matches the agent tool's ``wait_for_manual_run`` timeout and
+#: the dashboard's 120s poll, so a waiter never outlives the caller
+#: that is watching it. A fire longer than that still ends honestly
+#: as already-running — the wait only removes the race, it never
+#: runs two fires of one job at once (``_fire_job`` still claims
+#: the slot first). The synchronous ``run_job_now`` path does NOT
+#: wait (Run 91 limitation (69), unchanged): its caller wants an
+#: immediate answer, not a queue.
+MANUAL_RUN_WAIT_FOR_IN_FLIGHT_SEC = 120.0
+
 
 class PcCronScheduler:
     def __init__(
@@ -120,8 +138,10 @@ class PcCronScheduler:
         # is executing right now — poll fire or manual run. One job
         # must never run twice at once (a macro or reminder action
         # replayed twice), so the poll loop and run_job_now both claim
-        # the slot before firing.
-        self._in_flight_jobs: set = set()
+        # the slot before firing. Run 97: each entry carries an event
+        # that is set when the fire finishes, so a queued manual run
+        # can wait for the slot instead of failing at once.
+        self._in_flight_jobs: Dict[Any, threading.Event] = {}
         self._in_flight_lock = threading.Lock()
         # Queued manual runs (Run 91, OpenClaw enqueueRun / run-queue):
         # enqueue_job_run only admits the run and returns its run id —
@@ -241,12 +261,42 @@ class PcCronScheduler:
         with self._in_flight_lock:
             if job_id in self._in_flight_jobs:
                 return False
-            self._in_flight_jobs.add(job_id)
+            self._in_flight_jobs[job_id] = threading.Event()
             return True
 
     def _unmark_running(self, job_id: Any) -> None:
         with self._in_flight_lock:
-            self._in_flight_jobs.discard(job_id)
+            done = self._in_flight_jobs.pop(job_id, None)
+        if done is not None:
+            # Set outside the lock: a waiter that already holds the
+            # event object wakes on this same event, then re-checks
+            # the dict (a new fire may have claimed the slot since).
+            done.set()
+
+    def _wait_for_job_free(self, job_id: Any, timeout_sec: float) -> bool:
+        """Wait until no fire of ``job_id`` is in flight (Run 97).
+
+        Returns True as soon as the slot is free, False when the
+        timeout runs out with a fire still in flight. Never raises;
+        a garbage timeout means "do not wait at all". The caller
+        re-validates the job after this returns — the world may have
+        changed while it waited (the owner may have paused or
+        deleted the job).
+        """
+        try:
+            timeout = float(timeout_sec)
+        except (TypeError, ValueError):
+            timeout = 0.0
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            with self._in_flight_lock:
+                done = self._in_flight_jobs.get(job_id)
+                if done is None:
+                    return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            done.wait(remaining)
 
     def _get_job(self, job_id: int) -> Optional[Dict[str, Any]]:
         """Fetch one job row; None when it does not exist (Run 89).
@@ -287,12 +337,15 @@ class PcCronScheduler:
             # The same job is already firing — a manual run racing a
             # poll fire, or the reverse. Never run one job twice at
             # once (a macro or reminder action replayed twice). The
-            # manual caller gets the refusal directly; a poll
-            # occurrence that loses the race is a skip, visible to
-            # hooks (Run 85 rule: every skip is visible) — and a
-            # one-shot occurrence is recorded, because the poll
-            # already consumed it and it would otherwise vanish
-            # without a trace.
+            # queued worker waits for the slot first (Run 97), so a
+            # manual run only lands here when the in-flight fire
+            # outlasted that wait; the synchronous run_job_now path
+            # never waits (Run 91 limitation (69)). The manual caller
+            # gets the refusal directly; a poll occurrence that loses
+            # the race is a skip, visible to hooks (Run 85 rule: every
+            # skip is visible) — and a one-shot occurrence is
+            # recorded, because the poll already consumed it and it
+            # would otherwise vanish without a trace.
             logger.info(
                 "cron job skipped: already running (job id=%s title=%r)",
                 job_id,
@@ -719,30 +772,27 @@ class PcCronScheduler:
                     "cron manual-run-finished callback failed (run id=%s)", run_id
                 )
 
-    def _process_manual_run(self, run_id: str, job_id: Any) -> None:
-        """Fire one queued manual run; the job is re-read at fire time.
+    def _validate_manual_run_job(
+        self, run_id: str, job_id: Any
+    ) -> Optional[Dict[str, Any]]:
+        """Re-read the job for a queued manual run (Run 97 helper).
 
-        The run was admitted minutes ago — the owner may have paused
-        or deleted the job since. OpenClaw re-validates at activation
-        too (its run-queue commit), so Elora does the same: a job that
-        is gone reports ``not_found``, a paused one ``disabled``, and
-        neither ever reaches on_trigger. A job deleted between this
-        re-read and the fire is the pre-existing delete race (Run 89
-        limitation (59)) — the fire still runs once, exactly like a
-        poll fire in the same window.
+        Returns the job dict when it can fire, else finishes the run
+        (``not_found`` for a deleted job, ``disabled`` for a paused
+        one) and returns None. Both call sites share it: the first
+        validation catches a pause/delete that happened while the run
+        waited in the queue, the second catches one that happened
+        while the run waited for an in-flight fire to finish — a
+        one-shot the poll just consumed is already disabled by then,
+        so the manual run is honestly refused instead of firing the
+        same occurrence twice.
         """
-        with self._manual_runs_lock:
-            record = self._manual_runs.get(run_id)
-            if record is None:
-                return
-            record["status"] = "running"
-        self._persist_manual_run_update(run_id, "running")
         job = self._get_job(job_id)
         if job is None:
             self._finish_manual_run(
                 run_id, {"ok": False, "ran": False, "reason": "not_found", "jobId": job_id}
             )
-            return
+            return None
         if not job.get("enabled"):
             logger.info(
                 "cron queued manual run refused: job was disabled after enqueue "
@@ -754,6 +804,46 @@ class PcCronScheduler:
             self._finish_manual_run(
                 run_id, {"ok": True, "ran": False, "reason": "disabled", "jobId": job_id}
             )
+            return None
+        return job
+
+    def _process_manual_run(self, run_id: str, job_id: Any) -> None:
+        """Fire one queued manual run; the job is re-read at fire time.
+
+        The run was admitted minutes ago — the owner may have paused
+        or deleted the job since. OpenClaw re-validates at activation
+        too (its run-queue commit), so Elora does the same: a job that
+        is gone reports ``not_found``, a paused one ``disabled``, and
+        neither ever reaches on_trigger. A job deleted between this
+        re-read and the fire is the pre-existing delete race (Run 89
+        limitation (59)) — the fire still runs once, exactly like a
+        poll fire in the same window.
+
+        Run 97: a poll fire may have claimed this job a moment ago —
+        the scheduled occurrence firing while the owner (or the
+        agent) asked for a manual run. OpenClaw only waits and
+        retries on its on-exit path (``runOnExit`` waits for the
+        active run, then tries once more); Elora's worker waits for
+        every queued run (bounded by
+        ``MANUAL_RUN_WAIT_FOR_IN_FLIGHT_SEC``), then re-validates
+        and fires. A fire that outlasts the wait still ends as
+        already-running, honestly — the wait only removes the race.
+        """
+        with self._manual_runs_lock:
+            record = self._manual_runs.get(run_id)
+            if record is None:
+                return
+            record["status"] = "running"
+        self._persist_manual_run_update(run_id, "running")
+        job = self._validate_manual_run_job(run_id, job_id)
+        if job is None:
+            return
+        # The poll may be firing this job right now — wait for the
+        # slot, then re-validate: the owner may have paused or
+        # deleted the job while waiting.
+        self._wait_for_job_free(job_id, MANUAL_RUN_WAIT_FOR_IN_FLIGHT_SEC)
+        job = self._validate_manual_run_job(run_id, job_id)
+        if job is None:
             return
         try:
             result = self._fire_job(job, manual=True)
