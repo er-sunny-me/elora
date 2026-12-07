@@ -199,6 +199,20 @@ class TestMemoryConsolidator(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_workflow_memory_extraction_and_empty_query_voice_recall(self):
+        agent = MemoryConsolidatorAgent(self.store, workspace_root=self.ws_root)
+        agent.record_turn(
+            "User",
+            "Maine Google Keep note mein n8n video ka title aur description rakha hai, YouTube Studio mein draft kar do taaki main check karke post karun.",
+            source="voice",
+        )
+        self.store.set_profile("name", "Alone")
+        ctx = agent.build_compact_prompt_context(query="")
+        self.assertIn("Alone", ctx)
+        self.assertIn("Google Keep", ctx)
+        self.assertIn("YouTube Studio", ctx)
+        self.assertIn("n8n", ctx)
+
 
 if __name__ == "__main__":
     unittest.main()

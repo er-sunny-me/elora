@@ -74,6 +74,7 @@ def extract_preferences_and_reasons(text: str) -> Dict[str, Any]:
         "name": "",
         "grammar": "",
         "work": [],
+        "workflows": [],
         "likes": [],
         "dislikes": [],
         "active_focus": [],
@@ -150,6 +151,23 @@ def extract_preferences_and_reasons(text: str) -> Dict[str, Any]:
             val = m.group(1).strip(" .,:;")
             if val:
                 out["active_focus"].append(val[:100])
+
+    # Workflows & Personal Habits ("what I do & how I work")
+    low_raw = raw.lower()
+    if any(k in low_raw for k in ("google keep", "keep.google")) and any(k in low_raw for k in ("youtube", "studio", "video", "title", "description", "note")):
+        out["workflows"].append("Stores YouTube video paths/titles/descriptions in Google Keep notes and uploads/drafts in YouTube Studio")
+    if any(k in low_raw for k in ("youtube studio", "yt studio")) and any(k in low_raw for k in ("draft", "check", "schedule mat", "post karunga")):
+        out["workflows"].append("Prefers YouTube videos saved as drafts first so user can review before scheduling/publishing")
+    if "n8n" in low_raw:
+        out["workflows"].append("Builds/creates automation content around n8n workflows and PC remote control")
+    for pat in (
+        r"(?:i\s+usually|i\s+always|my\s+workflow\s+is|mera\s+workflow|mera\s+kaam\s+karne\s+ka\s+tarika|main\s+hamesha|mai\s+hamesha)\s+([^.;\n]{6,120})",
+        r"(?:note\s+mein|not\s+mein|notes\s+mein)\s+([^.;\n]{5,100}?)\s+(?:rakha|likha|save)",
+    ):
+        for m in re.finditer(pat, raw, re.IGNORECASE):
+            wf = m.group(1).strip(" .,:;")
+            if wf and len(wf) >= 5:
+                out["workflows"].append(wf[:130])
 
     return out
 
@@ -317,10 +335,18 @@ class MemoryConsolidatorAgent:
             )
             self._turns = self._turns[-40:]
 
-        # Instant 0-token real-time capture if user states explicit personal preference+reason or grammar
+        # Instant 0-token real-time capture if user states explicit personal preference+reason, grammar, or workflow
         if str(speaker).lower() in ("you", "user", "telegram"):
             ext = extract_preferences_and_reasons(clean)
-            if ext["name"] or ext["grammar"] or ext["likes"] or ext["dislikes"] or ext["work"]:
+            if (
+                ext["name"]
+                or ext["grammar"]
+                or ext["likes"]
+                or ext["dislikes"]
+                or ext["work"]
+                or ext.get("workflows")
+                or ext["active_focus"]
+            ):
                 self._apply_extracted_to_identity_and_db(ext, source=source)
 
     def pending_turn_count(self) -> int:
@@ -343,7 +369,7 @@ class MemoryConsolidatorAgent:
         if len(joined) >= 60 or len(non_trivial) >= 2:
             return True
         ext = extract_preferences_and_reasons(joined)
-        return bool(ext["name"] or ext["grammar"] or ext["work"] or ext["likes"] or ext["dislikes"] or ext["active_focus"])
+        return bool(ext["name"] or ext["grammar"] or ext["work"] or ext.get("workflows") or ext["likes"] or ext["dislikes"] or ext["active_focus"])
 
     def _apply_extracted_to_identity_and_db(self, data: Dict[str, Any], source: str = "consolidator") -> None:
         paths = self._paths()
@@ -380,6 +406,26 @@ class MemoryConsolidatorAgent:
                     self.memory_store.save_memory(f"User work/role: {w}", category="identity", importance=5)
                 except Exception:
                     pass
+            for wf in data.get("workflows") or []:
+                wf_str = str(wf).strip()
+                if wf_str:
+                    work.insert(0, f"Workflow: {wf_str}")
+                    try:
+                        self.memory_store.save_memory(f"User workflow: {wf_str}", category="workflow", importance=5)
+                    except Exception:
+                        pass
+                    if self.intelligence is not None and hasattr(self.intelligence, "user_model"):
+                        try:
+                            self.intelligence.user_model.upsert_entry(
+                                "confirmed_preferences",
+                                f"wf_{re.sub(r'[^a-z0-9]+', '_', wf_str.lower())[:36]}",
+                                wf_str,
+                                epistemic_level="explicit_fact",
+                                confidence=0.9,
+                                evidence={"source": source},
+                            )
+                        except Exception:
+                            pass
             secs["What I Do (Work & Stack)"] = work
 
             likes = list(secs.get("Likes & Reasons (Why)") or [])
@@ -438,11 +484,12 @@ class MemoryConsolidatorAgent:
             return None
         prompt = (
             "Compress this conversation into compact structured JSON so future sessions save tokens AND accurately know "
-            "who the user is, what they do, what they like/dislike WITH reasons ('why'), and a 1-line session digest.\n\n"
+            "who the user is, what they do, HOW they work (daily tools, step-by-step workflows, review habits), "
+            "what they like/dislike WITH reasons ('why'), and a 1-line session digest.\n\n"
             f"Current IDENTITY.md:\n{cur_identity[:600]}\n\n"
             f"Transcript:\n{transcript[:2200]}\n\n"
             "Return ONLY valid JSON matching:\n"
-            '{"name": "", "grammar": "", "work": [], '
+            '{"name": "", "grammar": "", "work": [], "workflows": [], '
             '"likes": [{"what": "...", "why": "..."}], '
             '"dislikes": [{"what": "...", "why": "..."}], '
             '"active_focus": [], "durable_facts": [], "session_digest": ""}'
@@ -492,6 +539,7 @@ class MemoryConsolidatorAgent:
             "name": "",
             "grammar": "",
             "work": [],
+            "workflows": [],
             "likes": [],
             "dislikes": [],
             "active_focus": [],
@@ -504,7 +552,7 @@ class MemoryConsolidatorAgent:
             for k in ("name", "grammar", "session_digest"):
                 if llm_data.get(k):
                     merged_ext[k] = str(llm_data[k]).strip()
-            for k in ("work", "likes", "dislikes", "active_focus", "durable_facts"):
+            for k in ("work", "workflows", "likes", "dislikes", "active_focus", "durable_facts"):
                 if isinstance(llm_data.get(k), list):
                     merged_ext[k].extend(llm_data[k])
 
@@ -517,6 +565,7 @@ class MemoryConsolidatorAgent:
                 if det["grammar"] and not merged_ext["grammar"]:
                     merged_ext["grammar"] = det["grammar"]
                 merged_ext["work"].extend(det["work"])
+                merged_ext["workflows"].extend(det.get("workflows") or [])
                 merged_ext["likes"].extend(det["likes"])
                 merged_ext["dislikes"].extend(det["dislikes"])
                 merged_ext["active_focus"].extend(det["active_focus"])
@@ -564,22 +613,61 @@ class MemoryConsolidatorAgent:
                 pass
         return {"ok": True, "skipped": False, "extracted": merged_ext, "files": self.read_files()}
 
-    def build_compact_prompt_context(self, query: str = "", max_chars: int = 2600) -> str:
-        """Assemble SOUL.md + IDENTITY.md + compressed MEMORY.md + top relevant recall within tight token budget."""
+    def build_compact_prompt_context(self, query: str = "", max_chars: int = 3400) -> str:
+        """Assemble SOUL.md + IDENTITY.md + MEMORY.md + user profile/workflows + relevant recall."""
         files = self.read_files()
         parts: List[str] = []
 
         soul = files["soul"].strip()
         if soul:
-            parts.append(soul[:650])
+            parts.append(soul[:600])
         ident = files["identity"].strip()
         if ident:
-            parts.append(ident[:950])
+            parts.append(ident[:1050])
         mem = files["memory"].strip()
         if mem:
-            parts.append(mem[:750])
+            parts.append(mem[:850])
 
-        # Append only top 3 query-specific SQLite recall hits (not bulk recent dumps!)
+        # Always attach saved profile & high-value personal/workflow memories even on voice-session connect (query="")
+        if self.memory_store is not None:
+            try:
+                prof = self.memory_store.get_profile() or {}
+                prof_items = [f"{k}: {v}" for k, v in prof.items() if str(v or "").strip()]
+                if prof_items:
+                    parts.append("Saved User Profile:\n" + "\n".join(f"- {item[:120]}" for item in prof_items[:6]))
+            except Exception:
+                pass
+            try:
+                recent = self.memory_store.list_recent_memories(limit=15) or []
+                personal = [
+                    m
+                    for m in recent
+                    if str(m.get("category") or "").lower() in ("identity", "workflow", "preference", "fact")
+                    or int(m.get("importance") or 0) >= 4
+                ]
+                personal.sort(key=lambda m: (-int(m.get("importance") or 0), -int(m.get("id") or 0)))
+                if personal:
+                    lines = ["User Work, Habits & Key Memories:"] + [
+                        f"- [{m.get('category', 'fact')}] {str(m.get('content') or '')[:150]}"
+                        for m in personal[:6]
+                    ]
+                    parts.append("\n".join(lines))
+            except Exception:
+                pass
+
+        if self.intelligence is not None and hasattr(self.intelligence, "goals"):
+            try:
+                active_goals = self.intelligence.goals.list_goals(status="active") or []
+                if active_goals:
+                    g_lines = ["Active User Goals:"] + [
+                        f"- {str(g.get('title') or g.get('description') or '')[:120]}"
+                        for g in active_goals[:3]
+                    ]
+                    parts.append("\n".join(g_lines))
+            except Exception:
+                pass
+
+        # Append top 3 query-specific SQLite recall hits when a query is active
         if query.strip() and self.memory_store is not None:
             try:
                 hits = self.memory_store.search_memories(query.strip(), limit=3, use_api_embedding=False)

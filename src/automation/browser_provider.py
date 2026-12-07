@@ -631,8 +631,11 @@ class BrowserProvider:
             import uiautomation as auto
 
             hwnd = int(match["hwnd"])
-            ctypes.windll.user32.ShowWindow(hwnd, 9)
-            ctypes.windll.user32.SetForegroundWindow(hwnd)
+            u32 = ctypes.windll.user32
+            # Only restore if minimized — calling SW_RESTORE on a maximized window shrinks it!
+            if u32.IsIconic(hwnd):
+                u32.ShowWindow(hwnd, 9)
+            u32.SetForegroundWindow(hwnd)
             selected = False
             with auto.UIAutomationInitializerInThread():
                 library = comtypes.client.GetModule("UIAutomationCore.dll")

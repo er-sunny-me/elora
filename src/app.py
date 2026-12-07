@@ -1429,6 +1429,9 @@ class RosePcBackend:
             self._upsert_stream_log("Rose", text, "_active_out_log_id", finished, other_attr="_active_in_log_id")
             if finished and text.strip():
                 self._record_turn("Rose", text.strip(), source="voice")
+                consolidator = getattr(self, "consolidator", None)
+                if consolidator is not None and consolidator.pending_turn_count() >= 4:
+                    self._trigger_consolidation_bg(reason="voice_turn_batch")
 
         def on_interrupted():
             self._reset_stream_logs()

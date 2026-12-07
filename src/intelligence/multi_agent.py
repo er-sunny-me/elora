@@ -12,6 +12,7 @@ import logging
 import os
 import threading
 import time
+import urllib.parse
 import uuid
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set
 
@@ -616,11 +617,14 @@ def classify_task_speed(objective: str, requested_mode: str = "auto") -> str:
     if any(p in low for p in ("multi agent", "multi-agent", "parallel agent", "spawn agent", "swarm")):
         return "heavy"
     wants_research = any(k in low for k in ("research", "compare", "audit", "analyze", "analyse", "review", "write a report", "report likho"))
+    wants_deep_research = any(k in low for k in ("research", "deep research", "investigate", "write a report", "report likho"))
     wants_code = any(k in low for k in ("fix", "bug", "code", "implement", "refactor", "debug", "develop", "build a", "create a", "feature", "script", "repo", "repository"))
     wants_test = any(k in low for k in ("test", "pytest", "unittest", "verify the fix", "tests chalao", "test chalao"))
     wants_write = any(k in low for k in ("likho", "write the", "essay", "article", "document", "documentation"))
     categories = sum([wants_research, wants_code, wants_test, wants_write])
     if categories >= 2:
+        return "heavy"
+    if wants_deep_research:
         return "heavy"
     chained_heavy = (
         any(p in low for p in ("and then", "after that", "then fix", "phir fix", "aur phir"))
@@ -754,8 +758,12 @@ class DecisionEngine:
                 selected_agents.append("research")
             if wants_code or not selected_agents:
                 selected_agents.append("coding")
+            elif wants_research and "review" not in selected_agents:
+                selected_agents.append("review")
             if wants_test:
                 selected_agents.append("testing")
+            if wants_review and "review" not in selected_agents:
+                selected_agents.append("review")
             if wants_review or len(selected_agents) >= 2:
                 selected_agents.append("judge")
             deps = {}
@@ -1178,16 +1186,79 @@ class MultiAgentCoordinator:
                     "summary": str(agent_res.get("output") or agent_res.get("error") or "")[:300],
                     "data": agent_res,
                 }
-            search_res = self.execute_tool_guarded(role, "web_search", {"query": task["objective"][:180]})
-            if search_res.get("ok"):
-                results = search_res.get("results") or []
-                urls = [str(r.get("url", "")) for r in results[:3] if isinstance(r, dict) and r.get("url")]
+            obj_short = str(task.get("objective") or "")[:160].strip()
+            mem_hits = self.execute_tool_guarded(role, "search_memory", {"query": obj_short, "limit": 4})
+            brief_res = self.execute_tool_guarded(
+                role,
+                "research_brief",
+                {"questions": [obj_short, f"{obj_short} documentation official guide", f"{obj_short} comparison benchmark"][:3]},
+            )
+            all_results: List[Dict[str, Any]] = []
+            if brief_res.get("ok") and isinstance(brief_res.get("briefs"), list):
+                for b in brief_res["briefs"]:
+                    if isinstance(b, dict) and isinstance(b.get("results"), list):
+                        all_results.extend(b["results"])
+            search_res = self.execute_tool_guarded(role, "web_search", {"query": obj_short, "maxResults": 10})
+            if search_res.get("ok") and isinstance(search_res.get("results"), list):
+                all_results.extend(search_res["results"])
+
+            # Deduplicate by domain so we inspect at least 5 distinct websites whenever possible
+            candidate_urls: List[str] = []
+            seen_urls: Set[str] = set()
+            seen_hosts: Set[str] = set()
+            fallback_urls: List[str] = []
+            for r in all_results:
+                if not isinstance(r, dict):
+                    continue
+                u = str(r.get("url") or "").strip()
+                if not u.startswith(("http://", "https://")) or u in seen_urls:
+                    continue
+                seen_urls.add(u)
+                host = (urllib.parse.urlparse(u).hostname or "").lower().lstrip("www.")
+                if host and host not in seen_hosts:
+                    seen_hosts.add(host)
+                    candidate_urls.append(u)
+                else:
+                    fallback_urls.append(u)
+            for u in fallback_urls:
+                if len(candidate_urls) >= 7:
+                    break
+                candidate_urls.append(u)
+            target_urls = candidate_urls[:7]
+
+            fetched_pages: List[Dict[str, Any]] = []
+            if target_urls:
+                def _fetch_one(target_url: str) -> Optional[Dict[str, Any]]:
+                    pg = self.execute_tool_guarded(role, "fetch_webpage", {"url": target_url})
+                    if pg.get("ok"):
+                        body = str(pg.get("content") or pg.get("text") or "").strip()
+                        if body:
+                            return {
+                                "url": target_url,
+                                "title": str(pg.get("title") or ""),
+                                "excerpt": body[:900],
+                            }
+                    return None
+
+                with ThreadPoolExecutor(max_workers=min(5, len(target_urls))) as fpool:
+                    for page in fpool.map(_fetch_one, target_urls):
+                        if page is not None:
+                            fetched_pages.append(page)
+
+            if target_urls or fetched_pages:
+                verified_urls = [p["url"] for p in fetched_pages] or target_urls
                 return {
                     "ok": True,
-                    "provider": "web_search",
-                    "sources": urls,
-                    "summary": f"Found {len(results)} web sources" + (f" ({urls[0]})" if urls else ""),
-                    "data": search_res,
+                    "provider": "multi_source_research",
+                    "sources": verified_urls,
+                    "distinctWebsitesCount": len(seen_hosts),
+                    "fetchedPages": fetched_pages,
+                    "userMemories": (mem_hits.get("memories") or []) if isinstance(mem_hits, dict) else [],
+                    "summary": (
+                        f"Researched {len(fetched_pages)} full pages across {len(seen_hosts)} distinct domains "
+                        f"({len(target_urls)} candidate sources)."
+                    ),
+                    "data": search_res if search_res.get("ok") else brief_res,
                 }
 
         if role == "coding" and self.controller is not None:

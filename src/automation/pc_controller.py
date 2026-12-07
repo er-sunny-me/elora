@@ -1830,6 +1830,9 @@ class PcController:
         "list_projects_and_sessions": "pc-agents-orchestration",
         "resume_project_session": "pc-agents-orchestration",
         "run_multi_agent": "pc-agents-orchestration",
+        "web_search": "research-topic",
+        "research_brief": "research-topic",
+        "fetch_webpage": "research-topic",
         "vault_list_sites": "vault-memory-cron",
         "vault_blind_autofill": "vault-memory-cron",
         "save_memory": "vault-memory-cron",
@@ -2164,9 +2167,10 @@ class PcController:
 
             if name == "scroll_screen":
                 direction = str(args.get("direction", "down")).lower()
-                amount = int(args.get("amount", 5))
+                amount = max(1, int(args.get("amount", 5)))
                 if args.get("x") is not None and args.get("y") is not None:
                     pyautogui.moveTo(int(float(args["x"])), int(float(args["y"])))
+                before_thumb = self._capture_screen_thumb()
                 delta = amount * 120 if direction == "up" else -(amount * 120)
                 ok, err, attempts = self._retry_ui(
                     lambda: pyautogui.scroll(delta),
@@ -2175,8 +2179,17 @@ class PcController:
                 if not ok:
                     return {"ok": False, "error": err, "attempts": attempts, "retried": True}
                 time.sleep(0.3)
+                after_thumb = self._capture_screen_thumb()
+                diff = self._screen_thumb_diff(before_thumb, after_thumb)
+                screen_changed = True if diff is None else (diff >= 0.002)
                 self._push_screen_frame()
-                res = {"ok": True, "direction": direction}
+                res: Dict[str, Any] = {
+                    "ok": True,
+                    "direction": direction,
+                    "amount": amount,
+                    "screenChanged": bool(screen_changed),
+                    "verified": bool(screen_changed),
+                }
                 if attempts > 1:
                     res.update(attempts=attempts, retried=True)
                 return res
@@ -2257,7 +2270,9 @@ class PcController:
                 for win in self.list_open_windows():
                     if q in win["title"].lower():
                         hwnd = win["hwnd"]
-                        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                        # Never call SW_RESTORE (9) on an already-visible/maximized window — it shrinks it!
+                        if user32.IsIconic(hwnd):
+                            user32.ShowWindow(hwnd, 9)
                         user32.SetForegroundWindow(hwnd)
                         time.sleep(0.35)
                         if user32.GetForegroundWindow() != hwnd:
@@ -4409,10 +4424,51 @@ class PcController:
             return {"ok": True, "provider": "real-chrome-same-window", "sameWindow": True, "key": key}
         if name == "browser_scroll":
             direction = str(args.get("direction", "down") or "down").lower()
-            px = int(args.get("pixels", 600) or 600)
-            clicks = max(1, min(20, px // 80))
-            pyautogui.scroll(clicks if direction == "up" else -clicks)
-            return {"ok": True, "provider": "real-chrome-same-window", "sameWindow": True, "direction": direction}
+            px = max(120, min(5000, int(args.get("pixels", 700) or 700)))
+            rect = self._get_chrome_window_rect()
+            if rect is not None:
+                vcx = (rect[0] + rect[2]) // 2
+                vcy = min(rect[3] - 60, max(rect[1] + 180, (rect[1] + rect[3]) // 2))
+                try:
+                    cur_x, cur_y = pyautogui.position()
+                    if not (rect[0] + 20 <= cur_x <= rect[2] - 20 and rect[1] + 120 <= cur_y <= rect[3] - 20):
+                        pyautogui.moveTo(vcx, vcy)
+                except Exception:
+                    pyautogui.moveTo(vcx, vcy)
+            before_thumb = self._capture_screen_thumb()
+            # On Windows mouse_event WHEEL_DELTA is 120 units per notch (~100px per notch in Chrome).
+            notches = max(5, min(35, round(px / 95.0)))
+            sign = 1 if direction == "up" else -1
+            step_count = 3
+            per_step = sign * max(240, (notches * 120) // step_count)
+            for _ in range(step_count):
+                pyautogui.scroll(per_step)
+                time.sleep(0.05)
+            time.sleep(0.2)
+            after_thumb = self._capture_screen_thumb()
+            diff = self._screen_thumb_diff(before_thumb, after_thumb)
+            screen_changed = True if diff is None else (diff >= 0.002)
+            self._push_screen_frame()
+            ocr_text = ""
+            try:
+                ocr = self._ocr_chrome_lines(body_only=True)
+                if ocr.get("ok"):
+                    ocr_text = _ocr_to_text(ocr)[:2500]
+            except Exception:
+                pass
+            res: Dict[str, Any] = {
+                "ok": True,
+                "provider": "real-chrome-same-window",
+                "sameWindow": True,
+                "direction": direction,
+                "pixelsRequested": px,
+                "wheelUnits": abs(per_step) * step_count,
+                "screenChanged": bool(screen_changed),
+                "verified": bool(screen_changed),
+            }
+            if ocr_text:
+                res["text"] = ocr_text
+            return res
         if name == "browser_tabs":
             act = str(args.get("action", "list") or "list").lower()
             val = str(args.get("value", "") or "").strip()

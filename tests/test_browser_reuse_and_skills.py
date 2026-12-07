@@ -204,6 +204,102 @@ class TestChromeTabReuseAndAntiSpam(unittest.TestCase):
         prompt = GeminiLivePcClient()._build_system_prompt(PcSettings())
         self.assertIn("ACT DIRECTLY & SILENTLY UNTIL DONE", prompt)
 
+    def test_browser_scroll_uses_wheel_delta_120_and_moves_into_viewport(self):
+        bp = BrowserProvider(profile_getter=lambda: "Profile 1", headed_getter=lambda: True)
+        bp.chrome_exe = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+        ctrl = PcController(lambda: False, lambda _: None, browser_provider=bp)
+
+        scroll_calls = []
+        with patch.object(bp, "should_use_same_chrome_direct", return_value=True), patch.object(
+            ctrl, "_focus_chrome_window", return_value=True
+        ), patch.object(
+            ctrl, "_get_chrome_window_rect", return_value=(100, 50, 1500, 950)
+        ), patch.object(
+            ctrl, "_capture_screen_thumb", side_effect=[b"\x10" * (96 * 54), b"\x80" * (96 * 54)]
+        ), patch.object(
+            ctrl, "_ocr_chrome_lines", return_value={"ok": True, "lines": [{"text": "Scrolled content"}]}
+        ), patch("src.automation.pc_controller.pyautogui") as mock_pag:
+            mock_pag.position.return_value = (10, 10)  # outside Chrome viewport
+            mock_pag.scroll.side_effect = lambda val: scroll_calls.append(val)
+            res = ctrl.execute("browser_scroll", {"direction": "down", "pixels": 700})
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["verified"])
+            mock_pag.moveTo.assert_called_once()
+            self.assertEqual(len(scroll_calls), 3)
+            self.assertGreaterEqual(sum(abs(x) for x in scroll_calls), 720)
+
+    def test_focus_window_never_calls_sw_restore_on_non_minimized_window(self):
+        ctrl = PcController(lambda: False, lambda _: None)
+        with patch.object(ctrl, "list_open_windows", return_value=[{"hwnd": 12345, "title": "Google Chrome"}]), patch(
+            "src.automation.pc_controller.user32"
+        ) as mock_u32:
+            mock_u32.IsIconic.return_value = 0  # already visible / maximized
+            mock_u32.GetForegroundWindow.return_value = 12345
+            res = ctrl.execute("focus_window", {"titleQuery": "chrome"})
+            self.assertTrue(res["ok"])
+            mock_u32.ShowWindow.assert_not_called()
+            mock_u32.SetForegroundWindow.assert_called_once_with(12345)
+
+    def test_deep_research_routes_to_multi_agent_and_inspects_five_plus_sites(self):
+        from src.intelligence.multi_agent import DecisionEngine, MultiAgentCoordinator, classify_task_speed
+
+        self.assertEqual(classify_task_speed("research best local LLM runners"), "heavy")
+        dec = DecisionEngine().decide("research best local LLM runners", requested_mode="auto")
+        self.assertEqual(dec["execution_mode"], "multi_agent")
+        self.assertIn("research", dec["selected_agents"])
+        self.assertIn("judge", dec["selected_agents"])
+
+        # Coordinator research worker fetches >= 5 distinct websites
+        mock_ctrl = type(
+            "_Ctrl",
+            (),
+            {
+                "execute": lambda self_c, name, args: (
+                    {"ok": True, "hermesInstalled": False}
+                    if name == "discover_pc_agents"
+                    else (
+                        {"ok": True, "memories": [{"content": "Builds n8n AI tools"}]}
+                        if name == "search_memory"
+                        else (
+                            {
+                                "ok": True,
+                                "results": [
+                                    {"url": "https://site1.example.com/a", "title": "S1"},
+                                    {"url": "https://site2.example.org/b", "title": "S2"},
+                                    {"url": "https://site3.example.net/c", "title": "S3"},
+                                    {"url": "https://site4.example.io/d", "title": "S4"},
+                                    {"url": "https://site5.example.dev/e", "title": "S5"},
+                                    {"url": "https://site6.example.ai/f", "title": "S6"},
+                                ],
+                            }
+                            if name == "web_search"
+                            else (
+                                {"ok": True, "briefs": []}
+                                if name == "research_brief"
+                                else {"ok": True, "title": "Page", "content": f"Verified detail from {args.get('url')}"}
+                            )
+                        )
+                    )
+                )
+            },
+        )()
+        coord = MultiAgentCoordinator(controller=mock_ctrl)
+        out = coord._default_execute_node(
+            {
+                "objective": "Research local LLM runners",
+                "taskId": "r1",
+                "assignedAgent": "research",
+                "assignedModel": "local_heuristic",
+            },
+            {},
+            [0],
+        )
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(out["provider"], "multi_source_research")
+        self.assertGreaterEqual(out["distinctWebsitesCount"], 5)
+        self.assertGreaterEqual(len(out["sources"]), 5)
+        self.assertGreaterEqual(len(out["fetchedPages"]), 5)
+
     def test_open_url_reuses_already_active_or_open_tab_instead_of_spawning(self):
         bp = BrowserProvider(profile_getter=lambda: "Profile 1", headed_getter=lambda: True)
         bp.chrome_exe = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
