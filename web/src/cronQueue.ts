@@ -1,9 +1,11 @@
 // Run 95 — per-job manual-run queue badges (OpenClaw has no such
 // read at all: its queuedManualRuns map is keyed by run id with no
 // per-job view and no queue position — see Run 94. Elora goes beyond
-// it: the dashboard polls GET /api/cron/<id>/queue per job and shows
-// a waiting-runs badge on every card, so a run enqueued by the agent
-// tool — not just the dashboard's own Run-now — is visible).
+// it: the dashboard polls the queue and shows a waiting-runs badge
+// on every card, so a run enqueued by the agent tool — not just the
+// dashboard's own Run-now — is visible. Run 96 made the poll one
+// batched GET /api/cron/queues for every job instead of one GET per
+// job per sweep.)
 //
 // This module is pure (no React, no DOM) so the badge text and the
 // sweep merge can be unit-tested with plain node; the component only
@@ -13,8 +15,9 @@ import type { CronManualQueue } from "./types";
 // How often the panel re-reads every job's queue. Five seconds is
 // the deliberate trade-off: fast enough that a badge appears while
 // the owner is still looking at the card, slow enough that a dozen
-// jobs cost ~2 tiny local GETs a second. A single batched endpoint
-// would be cheaper still — a later run's job if the list grows long.
+// jobs cost one tiny local GET. Run 96 made that one GET batched
+// (GET /api/cron/queues) — before it, the same sweep cost one GET
+// per job.
 export const QUEUE_BADGE_POLL_MS = 5000;
 
 // One line for a job card, or null when the job has nothing waiting.

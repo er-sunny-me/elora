@@ -178,6 +178,16 @@ export const api = {
   // by run id with no per-job view).
   getCronJobQueue: (id: number) =>
     requestJson<{ ok: boolean; queue: CronManualQueue }>(`/api/cron/${id}/queue`),
+  // Run 96 — batched manual-run queue state for every job with runs
+  // waiting: one GET replaces the badge sweep's one-GET-per-job
+  // (Run 95 limitation (73)). Jobs with nothing waiting are absent
+  // from the map, so the panel drops their badge. OpenClaw has no
+  // such read (its queuedManualRuns map is keyed by run id with no
+  // per-job view at all).
+  getCronJobQueues: () =>
+    requestJson<{ ok: boolean; queues: Record<number, CronManualQueue> }>(
+      `/api/cron/queues`,
+    ),
   // Run 90 — dashboard edit UI for the Run 88 PUT /api/cron/<id>
   // endpoint (OpenClaw cron.update). A partial patch: only the fields
   // present change; explicit null clears activeHours / timezone.

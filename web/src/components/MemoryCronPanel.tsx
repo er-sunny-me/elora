@@ -150,12 +150,13 @@ export function MemoryCronPanel({
   // (Run 94 limitation (72)): the note above only follows the run
   // the dashboard itself started, so a run enqueued by the agent
   // tool was invisible on its card. This map holds the live queue
-  // (GET /api/cron/<id>/queue, Run 94 endpoint) for each job that
-  // currently has runs waiting, polled every 5s; a job with nothing
-  // waiting has no entry. The merge keeps a badge on a failed poll
-  // (no flicker) and drops it when the queue empties or the job
-  // leaves the list. Polling pauses while the tab is hidden and
-  // resumes with an immediate sweep when it comes back.
+  // (GET /api/cron/queues, Run 96 batched endpoint — one GET for
+  // every job, replacing Run 95's one-GET-per-job sweep) for each
+  // job that currently has runs waiting, polled every 5s; a job with
+  // nothing waiting has no entry. The merge keeps a badge on a
+  // failed poll (no flicker) and drops it when the queue empties or
+  // the job leaves the list. Polling pauses while the tab is hidden
+  // and resumes with an immediate sweep when it comes back.
   const [cronQueueBadges, setCronQueueBadges] = useState<Record<number, CronManualQueue>>({});
 
   useEffect(() => {
@@ -173,24 +174,23 @@ export function MemoryCronPanel({
       if (inFlight) return;
       inFlight = true;
       try {
-        const results = await Promise.all(
-          cronJobs.map(async (j) => {
-            try {
-              const res = await api.getCronJobQueue(j.id);
-              return {
-                id: j.id,
-                queue: res.queue.queued.length > 0 ? res.queue : null,
-              };
-            } catch {
-              // One job's failed fetch keeps its previous badge
-              // (mergeQueueBadges); a deleted job's 404 is the same
-              // shape, and its badge drops when the job leaves the
-              // list on the next refresh.
-              return { id: j.id, queue: undefined as CronManualQueue | null | undefined };
-            }
-          }),
-        );
-        if (!cancelled) setCronQueueBadges((prev) => mergeQueueBadges(prev, results));
+        // Run 96 — one batched GET for every job's queue (Run 95
+        // did one GET per job). A job absent from the map has
+        // nothing waiting, so its badge drops; a job that left the
+        // list is not in `results` at all, so the merge drops it
+        // too. A failed sweep never reaches setState, so every
+        // previous badge stays — a transient backend blip must not
+        // flicker real queues off the cards; the next tick retries.
+        const res = await api.getCronJobQueues();
+        if (!cancelled) {
+          const results = cronJobs.map((j) => ({
+            id: j.id,
+            queue: res.queues[j.id] ?? null,
+          }));
+          setCronQueueBadges((prev) => mergeQueueBadges(prev, results));
+        }
+      } catch {
+        // Keep every previous badge; the next tick retries.
       } finally {
         inFlight = false;
       }

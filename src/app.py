@@ -3304,6 +3304,18 @@ def make_http_handler(backend: RosePcBackend):
                     return
                 self._send_json(200, {"ok": True, "run": record})
                 return
+            if path == "/api/cron/queues":
+                # Run 96 — batched manual-run queue state for every
+                # job with runs waiting (OpenClaw has no such read at
+                # all — see Run 94/95). One GET replaces the badge
+                # sweep's one-GET-per-job (Run 95 limitation (73)):
+                # {"ok": true, "queues": {jobId: {jobId,
+                # runningRunId, queued: [...]}}} — only jobs with at
+                # least one waiting run appear, so the dashboard drops
+                # a badge for any job missing from the map.
+                queues = backend.cron_scheduler.get_all_manual_queues()
+                self._send_json(200, {"ok": True, "queues": queues})
+                return
             if path.startswith("/api/cron/") and path.endswith("/queue"):
                 # Run 94 — per-job manual-run queue state (OpenClaw
                 # has no such read: its queuedManualRuns map is

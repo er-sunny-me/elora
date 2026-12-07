@@ -473,6 +473,60 @@ class PcCronScheduler:
                 )
             return {"jobId": jid, "runningRunId": state["runningRunId"], "queued": queued}
 
+    def get_all_manual_queues(self) -> Dict[int, Dict[str, Any]]:
+        """Live queue state for every job with waiting manual runs (Run 96).
+
+        ``{jobId: {"jobId", "runningRunId", "queued": [{runId,
+        queuePosition, runsAhead, createdAtMs}]}}`` — the same shape
+        ``get_job_manual_queue`` returns for one job, for all jobs at
+        once, so the dashboard's queue badges need one GET instead of
+        one per job per sweep (Run 95 limitation (73)). Only jobs with
+        at least one waiting run appear: a firing-only job has no
+        badge to show, and a job that left the list (deleted) never
+        appears. Like the per-job read this is live-only — positions
+        are computed from the in-memory records at read time, never
+        stored. One lock hold snapshots the active records; the store
+        lookups for still-existing jobs happen outside it.
+        """
+        with self._manual_runs_lock:
+            snapshot = [
+                (rid, dict(record))
+                for rid, record in self._manual_runs.items()
+                if record.get("status") in ("running", "queued")
+            ]
+        by_job: Dict[int, list] = {}
+        for rid, record in snapshot:
+            try:
+                jid = int(record.get("jobId"))
+            except (TypeError, ValueError):
+                continue
+            by_job.setdefault(jid, []).append((rid, record))
+        out: Dict[int, Dict[str, Any]] = {}
+        for jid, entries in by_job.items():
+            if self._get_job(jid) is None:
+                continue
+            running_run_id = None
+            for rid, record in entries:
+                if record.get("status") == "running":
+                    running_run_id = rid
+                    break
+            queued = []
+            for index, (rid, record) in enumerate(
+                [(r, rec) for r, rec in entries if rec.get("status") == "queued"]
+            ):
+                queued.append(
+                    {
+                        "runId": rid,
+                        "queuePosition": index + 1,
+                        "runsAhead": (1 if running_run_id is not None else 0) + index,
+                        "createdAtMs": record.get("createdAtMs"),
+                    }
+                )
+            if not queued:
+                continue
+            out[jid] = {"jobId": jid, "runningRunId": running_run_id, "queued": queued}
+        return out
+
     def _prune_manual_runs_locked(self) -> None:
         """Drop the oldest finished records past the cap (lock held).
 
