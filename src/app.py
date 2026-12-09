@@ -10,6 +10,7 @@ import json
 import logging
 import mimetypes
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -32,6 +33,7 @@ import src.automation.agent_caller as agent_caller
 from src.core.approval import needs_approval, sanitize_args
 from src.voice.audio_engine import PcAudioEngine, list_audio_devices
 from src.automation.browser_provider import BrowserProvider
+from src.automation.extension_bridge import ChromeExtensionBridge
 from src.memory.cron_events import (
     CRON_JOB_COMPLETED,
     classify_trigger_outcome,
@@ -612,6 +614,9 @@ class RosePcBackend:
         self.mcp_manager = McpClientManager(
             on_change=lambda: self._broadcast({"type": "mcp_changed", "mcpServers": self.mcp_manager.list_servers()}),
         )
+        self.extension_bridge = ChromeExtensionBridge(
+            on_status_change=lambda st: self._broadcast({"type": "extension_status", "extensionBridge": st}),
+        )
         self.controller = PcController(
             should_send_screenshots=lambda: self.settings.send_screenshots,
             send_video_frame=self._emit_vision_frame,
@@ -627,6 +632,7 @@ class RosePcBackend:
             active_cmd_id_getter=lambda: getattr(self._stream_tls, "cmd_id", None),
             visible_shell=True,
             browser_provider=self.browser_provider,
+            extension_bridge=self.extension_bridge,
             on_profile_change=self.set_chrome_profile,
             intelligence_engine=self.intelligence,
             multi_agent_coordinator=self.multi_agent,
@@ -1889,6 +1895,8 @@ class RosePcBackend:
             self.telegram_bridge.stop()
         if getattr(self, "desktop_hud", None):
             self.desktop_hud.shutdown()
+        if getattr(self, "extension_bridge", None) is not None:
+            self.extension_bridge.detach()
         self.cron_scheduler.stop()
         self.stop_session()
         if getattr(self, "intelligence", None) is not None:
@@ -2365,6 +2373,7 @@ class RosePcBackend:
                 "ragStatus": self.rag_index.status(),
                 "telegramStatus": self.telegram_bridge.status(),
                 "desktopHud": self.desktop_hud.status(),
+                "extensionBridge": self.extension_bridge.status(),
                 "vaultEntries": self.vault.list_entries_blind(),
                 "memoryFiles": self.consolidator.read_files(),
                 "activeInput": self.audio_engine.active_input_label,
@@ -3446,6 +3455,9 @@ def make_http_handler(backend: RosePcBackend):
             if path == "/api/audio/devices":
                 self._send_json(200, list_audio_devices())
                 return
+            if path == "/api/extension/status":
+                self._send_json(200, backend.extension_bridge.status())
+                return
             if path == "/api/agents":
                 qs = urllib.parse.parse_qs(parsed.query)
                 intent = (qs.get("intent") or [""])[0]
@@ -4274,6 +4286,11 @@ def make_http_handler(backend: RosePcBackend):
                 self._send_json(200 if res.get("ok") else 404, res)
                 return
 
+            if path == "/api/extension/release":
+                res = backend.extension_bridge.release_tabs()
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+
             self._send_json(404, {"ok": False, "error": "Not found"})
 
         def do_PUT(self) -> None:
@@ -4512,17 +4529,27 @@ async def _run_ws_server(backend: RosePcBackend) -> None:
     backend._ws_loop = asyncio.get_running_loop()
 
     async def handler(ws):
-        with backend._lock:
-            backend._ws_clients.add(ws)
+        origin_hdr = ""
         try:
-            # get_snapshot() does DB queries, profile/audio-device
-            # enumeration and socket probes — far too heavy to run inline
-            # on the event-loop thread, where it would stall audio and
-            # telemetry for every connected client.
-            snapshot = await asyncio.to_thread(backend.get_snapshot)
-            await ws.send(json.dumps({"type": "snapshot", "clientId": str(ws.id), "snapshot": snapshot}))
+            origin_hdr = str((getattr(getattr(ws, "request", None), "headers", None) or {}).get("Origin") or "")
+        except Exception:
+            origin_hdr = ""
+        is_extension = origin_hdr.startswith("chrome-extension://")
+        if not is_extension:
+            with backend._lock:
+                backend._ws_clients.add(ws)
+        try:
+            if not is_extension:
+                # get_snapshot() does DB queries, profile/audio-device
+                # enumeration and socket probes — far too heavy to run inline
+                # on the event-loop thread, where it would stall audio and
+                # telemetry for every connected client.
+                snapshot = await asyncio.to_thread(backend.get_snapshot)
+                await ws.send(json.dumps({"type": "snapshot", "clientId": str(ws.id), "snapshot": snapshot}))
             async for raw in ws:
                 if isinstance(raw, (bytes, bytearray)):
+                    if is_extension:
+                        continue
                     if backend._browser_audio_allowed(ws):
                         backend.live_client.send_audio_threadsafe(bytes(raw))
                     elif (
@@ -4542,6 +4569,18 @@ async def _run_ws_server(backend: RosePcBackend) -> None:
                     msg = json.loads(raw)
                 except Exception:
                     continue
+                if isinstance(msg, dict) and str(msg.get("type") or "").startswith("extension_"):
+                    if msg.get("type") == "extension_hello":
+                        is_extension = True
+                        with backend._lock:
+                            backend._ws_clients.discard(ws)
+                        backend.extension_bridge.attach(ws, backend._ws_loop, msg)
+                        await ws.send(json.dumps({"type": "extension_ack", "ok": True}))
+                    else:
+                        backend.extension_bridge.handle_message(msg)
+                    continue
+                if is_extension:
+                    continue
                 action = msg.get("action")
                 if action == "start_session":
                     backend.start_session(str(ws.id))
@@ -4554,13 +4593,19 @@ async def _run_ws_server(backend: RosePcBackend) -> None:
         except Exception:
             pass
         finally:
-            with backend._lock:
-                backend._ws_clients.discard(ws)
-                if backend._audio_owner is ws:
-                    backend.stop_session()
+            if is_extension:
+                backend.extension_bridge.detach(ws)
+            else:
+                with backend._lock:
+                    backend._ws_clients.discard(ws)
+                    if backend._audio_owner is ws:
+                        backend.stop_session()
 
-    async with websockets.serve(handler, "127.0.0.1", backend.ws_port,
-                                origins=list(dashboard_origins(backend.http_port))):
+    ws_origins = [
+        *dashboard_origins(backend.http_port),
+        re.compile(r"^chrome-extension://[a-p]{32}$"),
+    ]
+    async with websockets.serve(handler, "127.0.0.1", backend.ws_port, origins=ws_origins):
         while backend._running:
             await asyncio.sleep(0.5)
 

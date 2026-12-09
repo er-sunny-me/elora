@@ -84,6 +84,7 @@ export function App() {
     telegramStatus,
     desktopHud,
     setDesktopHud,
+    extensionBridge,
     memoryFiles,
     setMemoryFiles,
     providerStatus,
@@ -227,6 +228,40 @@ export function App() {
       >
         <Chrome size={13} />
         {realChromeSyncEnabled ? "Live Chrome" : cdpChromeConnected ? "Chrome 9222 ON" : "Chrome 9222"}
+      </button>
+      <button
+        type="button"
+        className={`btn ${extensionBridge?.connected ? "btn-primary" : "btn-ghost"}`}
+        style={{ padding: "5px 9px", fontSize: 12 }}
+        onClick={async () => {
+          if (extensionBridge?.connected) {
+            try {
+              const res = await api.releaseExtensionTabs();
+              if (res.ok) pushToast("info", `Released ${res.released ?? 0} Elora Agent Chrome tab(s).`);
+            } catch (e) {
+              pushToast("error", e instanceof Error ? e.message : String(e));
+            }
+            return;
+          }
+          const extPath = extensionBridge?.extensionPath || "chrome-extension";
+          try {
+            await navigator.clipboard.writeText(extPath);
+            pushToast(
+              "info",
+              `Copied extension folder path: ${extPath}. Open chrome://extensions -> Developer mode -> Load unpacked.`
+            );
+          } catch {
+            pushToast("info", `Load unpacked Chrome extension from: ${extPath}`);
+          }
+        }}
+        title={
+          extensionBridge?.connected
+            ? "Chrome Extension Bridge connected — click to release Elora Agent tab group & badges"
+            : `Chrome Extension Bridge offline — click to copy extension path (${extensionBridge?.extensionPath || "chrome-extension"})`
+        }
+      >
+        <Chrome size={13} />
+        {extensionBridge?.connected ? "Ext Linked" : "Load Ext"}
       </button>
     </>
   );

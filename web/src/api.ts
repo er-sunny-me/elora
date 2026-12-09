@@ -251,6 +251,13 @@ export const api = {
         body: JSON.stringify(profile ? { profile } : {}),
       }
     ),
+  getExtensionStatus: () =>
+    requestJson<import("./types").ExtensionBridgeStatus>("/api/extension/status"),
+  releaseExtensionTabs: () =>
+    requestJson<{ ok: boolean; released?: number; error?: string }>("/api/extension/release", {
+      method: "POST",
+      body: "{}",
+    }),
   discoverAgents: (taskType = "auto", intent = "") =>
     requestJson<{
       ok: boolean;

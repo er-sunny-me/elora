@@ -8,9 +8,11 @@ disable-model-invocation: true
 
 Follow this workflow whenever working in Google Chrome or any web application:
 
-1. **REUSE EXISTING TABS — NEVER SPAM NEW TABS**
+1. **REUSE EXISTING TABS, USE CHROME EXTENSION BRIDGE & TAB GROUPS**
+   - When `provider == "chrome-extension"`, Elora controls Chrome directly through the linked MV3 Extension (`Elora Agent` tab group + `● Controlled by Elora Agent` badge inside every controlled tab).
    - Always check open Chrome tabs FIRST with `browser_tabs(action="list")` or inspect `openTabs` / `activeUrl` returned by `browser_open` and `get_screen_state`.
    - `browser_open(url)` automatically checks open tabs and switches to a matching already-open tab when `newTab` is not set. **NEVER** call `browser_open` repeatedly for the same site/URL if a tab is already open — use `browser_tabs(action="switch", value="<tab title or site>")` instead.
+   - **Background Tab Automation**: Pass `background: true` to `browser_open` or `browser_tabs(action="switch")` when working silently in a background tab, capture its `tabId`, and pass `tabId` to `browser_snapshot` / `browser_get_text` / `browser_click` / `browser_fill` / `browser_scroll` without stealing focus from what the user is watching. When finished, call `browser_tabs(action="release")` only if asked to ungroup agent tabs.
    - Only pass `newTab: true` when you genuinely need a separate second tab for a different site.
 
 2. **READ & TRANSFER DATA ACROSS WEBSITES (e.g. Google Keep / Website -> YouTube Studio)**

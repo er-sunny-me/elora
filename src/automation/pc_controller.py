@@ -625,7 +625,7 @@ PC_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "browser_open",
-        "description": "Open or focus a URL in the user's real Chrome window. Reuses an already-open matching tab by default (anti-tab-spam); set newTab=true only when explicitly opening a separate tab.",
+        "description": "Open or focus a URL in the user's real Chrome window (via Chrome Extension Bridge when connected, else real-Chrome/CDP). Reuses an already-open matching tab by default and groups it into 'Elora Agent' with the 'Controlled by Elora Agent' badge. Pass background=true to work in a background tab without stealing focus.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
@@ -634,46 +634,60 @@ PC_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
                     "type": "BOOLEAN",
                     "description": "Optional. False by default to reuse an already-open matching Chrome tab.",
                 },
+                "background": {
+                    "type": "BOOLEAN",
+                    "description": "Optional. True to open/work in the background tab without interrupting the user's active tab.",
+                },
             },
             "required": ["url"],
         },
     },
     {
         "name": "browser_snapshot",
-        "description": "Get interactive accessibility refs (@e1, @e2, ...) and URL/origin of the active real Chrome page via agent-browser.",
+        "description": "Get interactive refs (@e1, @e2, ...), DOM text, URL, and title of the active or background tab (via Chrome Extension Bridge or real-Chrome).",
         "parameters": {
             "type": "OBJECT",
-            "properties": {"interactive": {"type": "BOOLEAN"}},
+            "properties": {
+                "interactive": {"type": "BOOLEAN"},
+                "tabId": {"type": "INTEGER", "description": "Optional Chrome tab ID for background tab inspection."},
+            },
         },
     },
     {
         "name": "browser_click",
-        "description": "Click an interactive element in real Chrome by ref (e.g. '@e2') or CSS selector via agent-browser.",
+        "description": "Click an interactive element in real Chrome by ref (e.g. '@e2'), CSS selector, or visible label (supports background tabId via Chrome Extension).",
         "parameters": {
             "type": "OBJECT",
-            "properties": {"target": {"type": "STRING"}},
+            "properties": {
+                "target": {"type": "STRING"},
+                "tabId": {"type": "INTEGER", "description": "Optional Chrome tab ID."},
+            },
             "required": ["target"],
         },
     },
     {
         "name": "browser_fill",
-        "description": "Fill text into a browser input element (by ref like '@e3' or CSS selector) and optionally press Enter.",
+        "description": "Fill text into a browser input/textarea/contenteditable box by ref ('@e3') or visible label/placeholder, and optionally press Enter (supports background tabId via Chrome Extension).",
         "parameters": {
             "type": "OBJECT",
             "properties": {
                 "target": {"type": "STRING"},
                 "text": {"type": "STRING"},
                 "submit": {"type": "BOOLEAN"},
+                "tabId": {"type": "INTEGER", "description": "Optional Chrome tab ID."},
             },
             "required": ["target", "text"],
         },
     },
     {
         "name": "browser_get_text",
-        "description": "Read the clean text of the webpage or a specific element ref (e.g. '@e5' or 'body') directly from real Chrome.",
+        "description": "Read the clean text of the webpage or a specific element ref ('@e5' or 'body') from Chrome (supports background tabId).",
         "parameters": {
             "type": "OBJECT",
-            "properties": {"target": {"type": "STRING"}},
+            "properties": {
+                "target": {"type": "STRING"},
+                "tabId": {"type": "INTEGER", "description": "Optional Chrome tab ID."},
+            },
         },
     },
     {
@@ -681,7 +695,10 @@ PC_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
         "description": "Wait in real Chrome for milliseconds (e.g. '3000') or a CSS selector before inspecting updated snapshot.",
         "parameters": {
             "type": "OBJECT",
-            "properties": {"targetOrMs": {"type": "STRING"}},
+            "properties": {
+                "targetOrMs": {"type": "STRING"},
+                "tabId": {"type": "INTEGER", "description": "Optional Chrome tab ID."},
+            },
             "required": ["targetOrMs"],
         },
     },
@@ -690,29 +707,35 @@ PC_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
         "description": "Press a keyboard key in real Chrome (e.g. 'Enter', 'Tab', 'Escape', 'Control+a').",
         "parameters": {
             "type": "OBJECT",
-            "properties": {"key": {"type": "STRING"}},
+            "properties": {
+                "key": {"type": "STRING"},
+                "tabId": {"type": "INTEGER", "description": "Optional Chrome tab ID."},
+            },
             "required": ["key"],
         },
     },
     {
         "name": "browser_scroll",
-        "description": "Scroll the active real Chrome page (up, down, left, right).",
+        "description": "Scroll the real Chrome page (up, down, left, right), foreground or background tab.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
                 "direction": {"type": "STRING"},
                 "pixels": {"type": "INTEGER"},
+                "tabId": {"type": "INTEGER", "description": "Optional Chrome tab ID."},
             },
         },
     },
     {
         "name": "browser_tabs",
-        "description": "Manage real Chrome tabs: action='list', 'new', 'switch', or 'close'.",
+        "description": "Manage real Chrome tabs: action='list', 'new', 'switch', 'close', or 'release' (ungroups Elora Agent tabs & clears badges).",
         "parameters": {
             "type": "OBJECT",
             "properties": {
                 "action": {"type": "STRING"},
                 "value": {"type": "STRING"},
+                "tabId": {"type": "INTEGER", "description": "Optional Chrome tab ID."},
+                "background": {"type": "BOOLEAN", "description": "Optional. Keep target tab in background while selecting it as activeAgentTab."},
             },
             "required": ["action"],
         },
@@ -1088,6 +1111,7 @@ class PcController:
         # after the controller); without it the tool honestly refuses.
         cron_scheduler: Any = None,
         self_config_bridge: Optional[Any] = None,
+        extension_bridge: Optional[Any] = None,
     ):
         self.should_send_screenshots = should_send_screenshots
         self.send_video_frame = send_video_frame
@@ -1113,6 +1137,7 @@ class PcController:
         self._observed_hwnd = None
         self.desktop = DesktopProvider()
         self.browser = browser_provider or BrowserProvider()
+        self.extension_bridge = extension_bridge
         self.on_profile_change = on_profile_change
         self.intelligence = intelligence_engine
         self.multi_agent = multi_agent_coordinator
@@ -1390,6 +1415,64 @@ class PcController:
                     rec["words"] = words_out
                 lines.append(rec)
         return {"ok": True, "lines": lines}
+
+    def _ext_connected(self) -> bool:
+        ext = getattr(self, "extension_bridge", None)
+        return bool(ext is not None and ext.is_connected())
+
+    def _dispatch_extension_browser(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        ext = self.extension_bridge
+        raw_tid = args.get("tabId")
+        tab_id = int(raw_tid) if raw_tid is not None and str(raw_tid).strip().isdigit() else None
+        if name == "browser_open":
+            res = ext.open_url(
+                str(args.get("url", "")),
+                new_tab=bool(args.get("newTab", False)),
+                background=bool(args.get("background", False)),
+            )
+            if res.get("ok") and not res.get("background"):
+                self._push_screen_frame()
+            return res
+        if name == "browser_snapshot":
+            return ext.snapshot(interactive=bool(args.get("interactive", True)), tab_id=tab_id)
+        if name == "browser_click":
+            res = ext.click(str(args.get("target", "")), tab_id=tab_id)
+            if res.get("ok") and not res.get("background"):
+                self._push_screen_frame()
+            return res
+        if name == "browser_fill":
+            res = ext.fill(
+                str(args.get("target", "")),
+                str(args.get("text", "")),
+                submit=bool(args.get("submit", False)),
+                tab_id=tab_id,
+            )
+            if res.get("ok") and not res.get("background"):
+                self._push_screen_frame()
+            return res
+        if name == "browser_get_text":
+            return ext.get_text(str(args.get("target", "body") or "body"), tab_id=tab_id)
+        if name == "browser_wait":
+            return ext.wait(str(args.get("targetOrMs", "2000")), tab_id=tab_id)
+        if name == "browser_press":
+            return ext.press(str(args.get("key", "")), tab_id=tab_id)
+        if name == "browser_scroll":
+            return ext.scroll(
+                direction=str(args.get("direction", "down") or "down"),
+                pixels=int(args.get("pixels", 700) or 700),
+                tab_id=tab_id,
+            )
+        if name == "browser_tabs":
+            return ext.tabs(
+                action=str(args.get("action", "list") or "list"),
+                value=str(args.get("value", "") or ""),
+                tab_id=tab_id,
+                background=bool(args.get("background", False)),
+            )
+        if name == "browser_close":
+            self.hide_agent_banner()
+            return ext.release_tabs()
+        return {"ok": False, "error": f"Unsupported extension browser tool: {name}"}
 
     def _get_chrome_window_rect(self) -> Optional[Tuple[int, int, int, int]]:
         try:
@@ -2609,6 +2692,19 @@ class PcController:
                     url=str(args.get("url", "")),
                     tavily_api_key=self.tavily_key_getter() if self.tavily_key_getter else "",
                 )
+            if name in (
+                "browser_open",
+                "browser_snapshot",
+                "browser_click",
+                "browser_fill",
+                "browser_get_text",
+                "browser_wait",
+                "browser_press",
+                "browser_scroll",
+                "browser_tabs",
+                "browser_close",
+            ) and self._ext_connected():
+                return self._dispatch_extension_browser(name, args)
             if name == "browser_open":
                 res = self.browser.open_url(
                     str(args.get("url", "")),

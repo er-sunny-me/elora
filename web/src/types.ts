@@ -128,7 +128,7 @@ export interface CommandEntry {
   source: string;
   tool: string;
   command: string;
-  status: "running" | "ok" | "failed" | "blocked";
+  status: "running" | "ok" | "failed" | "blocked" | "unverified";
   exitCode: number | null;
   durationMs: number | null;
   stdout: string;
@@ -669,6 +669,7 @@ export interface SnapshotPayload {
   ragStatus?: RagStatus;
   telegramStatus?: TelegramStatus;
   desktopHud?: DesktopHudStatus;
+  extensionBridge?: ExtensionBridgeStatus;
   memoryFiles?: MemoryFilesOverview;
   providerStatus?: ProviderModelsStatus;
   activeInput?: string;
@@ -685,6 +686,15 @@ export interface ToastItem {
   level: "info" | "warn" | "error";
   message: string;
 }
+export interface ExtensionBridgeStatus {
+  connected: boolean;
+  version?: string;
+  controlledCount?: number;
+  activeTabId?: number | null;
+  extensionPath?: string;
+  lastSeenAt?: number | null;
+}
+
 export interface ExecutionSnapshot {
   enabled: boolean;
   error?: string;

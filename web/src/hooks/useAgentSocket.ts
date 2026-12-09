@@ -155,6 +155,7 @@ export function useAgentSocket() {
   const [ragStatus, setRagStatus] = useState<import("../types").RagStatus | null>(null);
   const [telegramStatus, setTelegramStatus] = useState<import("../types").TelegramStatus | null>(null);
   const [desktopHud, setDesktopHud] = useState<import("../types").DesktopHudStatus | null>(null);
+  const [extensionBridge, setExtensionBridge] = useState<import("../types").ExtensionBridgeStatus | null>(null);
   const [memoryFiles, setMemoryFiles] = useState<import("../types").MemoryFilesOverview | null>(null);
   const [goalPlans, setGoalPlans] = useState<import("../types").GoalPlan[]>([]);
   const [vaultEntries, setVaultEntries] = useState<import("../types").VaultEntryMeta[]>([]);
@@ -235,6 +236,7 @@ export function useAgentSocket() {
     if (snap.ragStatus) setRagStatus(snap.ragStatus);
     if (snap.telegramStatus) setTelegramStatus(snap.telegramStatus);
     if (snap.desktopHud) setDesktopHud(snap.desktopHud);
+    if (snap.extensionBridge) setExtensionBridge(snap.extensionBridge);
     if (snap.memoryFiles) setMemoryFiles(snap.memoryFiles);
     if (snap.providerStatus) setProviderStatus(snap.providerStatus);
     if (snap.vaultEntries) setVaultEntries(snap.vaultEntries);
@@ -710,6 +712,11 @@ export function useAgentSocket() {
               }
               break;
             }
+            case "extension_status": {
+              const st = msg.extensionBridge as import("../types").ExtensionBridgeStatus;
+              if (st) setExtensionBridge(st);
+              break;
+            }
             case "provider_status": {
               const ps = msg.providerStatus as import("../types").ProviderModelsStatus;
               if (ps) {
@@ -844,6 +851,8 @@ export function useAgentSocket() {
     setTelegramStatus,
     desktopHud,
     setDesktopHud,
+    extensionBridge,
+    setExtensionBridge,
     memoryFiles,
     setMemoryFiles,
     providerStatus,
