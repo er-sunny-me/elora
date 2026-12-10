@@ -36,7 +36,7 @@ NAME = re.compile(r"[a-zA-Z0-9][\w -]{0,80}\.(?:md|txt|json|csv|py|ts|tsx|css)$"
 MAX_BYTES = 32768
 
 DESCRIPTIONS = {
-    "get_system_status": "Read CPU, memory and battery metrics from Elora's PC controller.",
+    "get_system_status": "Read CPU, memory and battery metrics from Rose's PC controller.",
     "web_search": "Return titles, URLs and snippets from the existing free search provider.",
     "search_memory": "Recall previously saved user memories using local embeddings.",
     "read_document": "Read a named UTF-8 workspace file and its SHA-256 digest.",

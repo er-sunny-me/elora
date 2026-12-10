@@ -1,6 +1,6 @@
 """Cron trigger-failure retry policy (Run 81, OpenClaw cron retry-hint).
 
-When a scheduled job's trigger raises, Elora used to lose that occurrence
+When a scheduled job's trigger raises, Rose used to lose that occurrence
 forever: ``poll_due_jobs()`` had already advanced the job (or disabled a
 one-shot job), and the scheduler only logged the exception. OpenClaw's cron
 layer classifies the failure first (``src/cron/retry-hint.ts`` — a bare 5xx
@@ -44,7 +44,7 @@ RETRY_MAX_SEC = 900  # 15 minutes
 # fraction. 25% keeps every retry recognisably on its ladder rung (attempt
 # 1: 22-37s, attempt 2: 45-75s, attempt 3: 90-150s) while spreading jobs
 # that failed together across a ~15s / ~30s / ~60s window. OpenClaw's
-# stagger is a flat up-to-5-minute window on top-of-hour schedules; Elora
+# stagger is a flat up-to-5-minute window on top-of-hour schedules; Rose
 # staggers retries instead, because that is where simultaneous firing
 # actually hurts here — one rate-limit event failing five jobs at once.
 DEFAULT_JITTER_FRAC = 0.25

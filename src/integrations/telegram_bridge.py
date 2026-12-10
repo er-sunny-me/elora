@@ -1,4 +1,4 @@
-"""Telegram Remote PC Bridge: control Elora/Rose securely from Telegram with chat_id whitelist."""
+"""Telegram Remote PC Bridge: control Rose/Rose securely from Telegram with chat_id whitelist."""
 import base64
 import logging
 import re
@@ -180,7 +180,7 @@ class TelegramRemoteBridge:
         low = text.lower()
         if low.startswith("/start") or low.startswith("/help"):
             reply = (
-                "Elora / Rose Remote Bridge Ready.\n"
+                "Rose / Rose Remote Bridge Ready.\n"
                 "Commands:\n"
                 "• /status — PC & agent status\n"
                 "• /screen — Live desktop screenshot\n"

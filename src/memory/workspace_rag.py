@@ -90,7 +90,7 @@ def get_suggested_roots() -> List[Dict[str, str]]:
     desktop = detect_desktop_dir()
     downloads = os.path.join(os.path.expanduser("~"), "Downloads")
     presets = [
-        {"label": "Elora Repo", "path": repo_root},
+        {"label": "Rose Repo", "path": repo_root},
         {"label": "Rose Workspace", "path": ws_root},
         {"label": "Desktop", "path": desktop},
         {"label": "Downloads", "path": downloads},

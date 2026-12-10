@@ -1,4 +1,4 @@
-"""Durable text-mode session persistence for Elora.
+"""Durable text-mode session persistence for Rose.
 
 Ported idea (Run 73, NEW MANDATE): OpenClaw's session store —
 ``docs/reference/session-management-compaction/store.md`` and
@@ -9,8 +9,8 @@ Run 76 extends it with OpenClaw's sessionId model
 (``docs/reference/session-management-compaction/schema.md``): one
 ``sessionKey`` points at a current ``sessionId``; ``/new`` (``/reset``)
 records a reset boundary — a fresh session window — while older
-sessions stay stored and resumable. Elora's version, adapted to
-Elora's own architecture (from-scratch Python, no OpenClaw code
+sessions stay stored and resumable. Rose's version, adapted to
+Rose's own architecture (from-scratch Python, no OpenClaw code
 copied):
 
 - Sessions live in one directory next to the memory DB
@@ -69,7 +69,7 @@ logger = logging.getLogger(__name__)
 #: changes; ``load`` refuses anything else instead of misreading it.
 SESSION_FILE_VERSION = 1
 
-#: The one shared text-mode session Elora keeps (Mercury + Telegram
+#: The one shared text-mode session Rose keeps (Mercury + Telegram
 #: both read the same ``_text_history``).
 DEFAULT_SESSION_ID = "main"
 
@@ -102,8 +102,8 @@ _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 DEFAULT_RESET_AT_HOUR = 4
 DEFAULT_RESET_IDLE_MINUTES = 0
 
-#: Modes Elora accepts for ``session_reset_mode`` — OpenClaw's
-#: ``"none"`` is Elora's ``"manual"`` (the default: never auto-reset).
+#: Modes Rose accepts for ``session_reset_mode`` — OpenClaw's
+#: ``"none"`` is Rose's ``"manual"`` (the default: never auto-reset).
 RESET_MODES = ("manual", "daily", "idle")
 
 #: Sentinel for "leave the stored label untouched" (distinct from
@@ -168,8 +168,8 @@ def evaluate_session_reset(
     Ported idea (Run 77, NEW MANDATE): OpenClaw's
     ``evaluateSessionFreshness`` in ``src/config/sessions/reset-policy.ts``
     (local clone ``~/workspace/agent-refs/openclaw``, MIT-licensed) —
-    adapted to Elora's stored timestamps (``createdAt`` = session start,
-    ``updatedAt`` = last user interaction; Elora only persists on user
+    adapted to Rose's stored timestamps (``createdAt`` = session start,
+    ``updatedAt`` = last user interaction; Rose only persists on user
     turns, so no system event can extend freshness, which is OpenClaw's
     rule too). Returns ``"daily"``, ``"idle"``, or ``None`` (fresh).
 

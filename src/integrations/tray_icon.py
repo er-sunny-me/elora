@@ -1,4 +1,4 @@
-"""Lightweight Windows System Tray icon & .ico helper for silent Elora Desktop App mode."""
+"""Lightweight Windows System Tray icon & .ico helper for silent Rose Desktop App mode."""
 import ctypes
 from ctypes import wintypes
 import logging
@@ -11,20 +11,20 @@ from src.core.paths import ASSETS_DIR
 
 logger = logging.getLogger("rose.tray")
 
-DEFAULT_ICO_PATH = str(ASSETS_DIR / "elora.ico")
+DEFAULT_ICO_PATH = str(ASSETS_DIR / "rose.ico")
 
 
-def ensure_elora_ico(
+def ensure_rose_ico(
     ico_path: str = DEFAULT_ICO_PATH,
     source_image: Optional[str] = None,
 ) -> Optional[str]:
-    """Generate assets/elora.ico from Elora's 2D avatar image if missing."""
+    """Generate assets/rose.ico from Rose's 2D avatar image if missing."""
     if os.path.isfile(ico_path) and os.path.getsize(ico_path) > 0:
         return ico_path
     candidates = [
         source_image,
-        str(ASSETS_DIR / "elora-avatar.png"),
-        str(ASSETS_DIR / "avatar-2d" / "Elora-preview.webp"),
+        str(ASSETS_DIR / "rose-avatar.png"),
+        str(ASSETS_DIR / "avatar-2d" / "Rose-preview.webp"),
     ]
     src = next((c for c in candidates if c and os.path.isfile(c)), None)
     if not src:
@@ -44,7 +44,7 @@ def ensure_elora_ico(
             os.replace(tmp_path, ico_path)
         return ico_path
     except Exception as exc:
-        logger.debug("Could not generate elora.ico: %s", exc)
+        logger.debug("Could not generate rose.ico: %s", exc)
         return None
 
 
@@ -123,7 +123,7 @@ if os.name == "nt":
     _user32.DefWindowProcW.restype = ctypes.c_ssize_t
 
 
-class EloraTrayIcon:
+class RoseTrayIcon:
     """Pure-Win32 System Tray controller with safe headless/non-Windows no-op."""
 
     def __init__(
@@ -139,7 +139,7 @@ class EloraTrayIcon:
         self.on_toggle_hud = on_toggle_hud
         self.on_toggle_voice = on_toggle_voice
         self.on_quit = on_quit
-        self.ico_path = ico_path or ensure_elora_ico()
+        self.ico_path = ico_path or ensure_rose_ico()
         self._thread: Optional[threading.Thread] = None
         self._hwnd: Optional[int] = None
         self._running = False
@@ -156,7 +156,7 @@ class EloraTrayIcon:
         if self.is_disabled() or self._running:
             return False
         self._running = True
-        self._thread = threading.Thread(target=self._run_loop, daemon=True, name="EloraTrayThread")
+        self._thread = threading.Thread(target=self._run_loop, daemon=True, name="RoseTrayThread")
         self._thread.start()
         return True
 
@@ -171,18 +171,18 @@ class EloraTrayIcon:
 
     def _run_action_async(self, fn: Optional[Callable[[], Any]]) -> None:
         if callable(fn):
-            threading.Thread(target=fn, daemon=True, name="EloraTrayAction").start()
+            threading.Thread(target=fn, daemon=True, name="RoseTrayAction").start()
 
     def _show_menu(self, hwnd: int) -> None:
         menu = _user32.CreatePopupMenu()
         if not menu:
             return
         try:
-            _user32.AppendMenuW(menu, MF_STRING, _ID_OPEN, "Open Elora Dashboard")
-            _user32.AppendMenuW(menu, MF_STRING, _ID_HUD, "Toggle 2D Elora HUD")
+            _user32.AppendMenuW(menu, MF_STRING, _ID_OPEN, "Open Rose Dashboard")
+            _user32.AppendMenuW(menu, MF_STRING, _ID_HUD, "Toggle 2D Rose HUD")
             _user32.AppendMenuW(menu, MF_STRING, _ID_VOICE, "Toggle Voice Live")
             _user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
-            _user32.AppendMenuW(menu, MF_STRING, _ID_QUIT, "Quit Elora")
+            _user32.AppendMenuW(menu, MF_STRING, _ID_QUIT, "Quit Rose")
             pt = _POINT()
             _user32.GetCursorPos(ctypes.byref(pt))
             _user32.SetForegroundWindow(hwnd)
@@ -210,7 +210,7 @@ class EloraTrayIcon:
 
     def _run_loop(self) -> None:
         hinst = _kernel32.GetModuleHandleW(None)
-        class_name = f"EloraTrayMsgWnd_{os.getpid()}"
+        class_name = f"RoseTrayMsgWnd_{os.getpid()}"
 
         def _wnd_proc(hwnd, msg, wparam, lparam):
             if msg == WM_TRAYICON:
@@ -242,7 +242,7 @@ class EloraTrayIcon:
             return
 
         hwnd = _user32.CreateWindowExW(
-            0, class_name, "Elora Tray", 0, 0, 0, 0, 0, None, None, hinst, None
+            0, class_name, "Rose Tray", 0, 0, 0, 0, 0, None, None, hinst, None
         )
         if not hwnd:
             self._running = False
@@ -262,7 +262,7 @@ class EloraTrayIcon:
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
         nid.uCallbackMessage = WM_TRAYICON
         nid.hIcon = hicon
-        nid.szTip = "Elora AI Assistant (Double-click to open)"[:127]
+        nid.szTip = "Rose AI Assistant (Double-click to open)"[:127]
         _shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid))
 
         msg_struct = wintypes.MSG()

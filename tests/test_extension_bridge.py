@@ -40,11 +40,11 @@ class TestChromeExtensionFiles(unittest.TestCase):
             self.assertIn(perm, manifest["permissions"])
 
         bg = (CHROME_EXTENSION_DIR / "background.js").read_text(encoding="utf-8")
-        self.assertIn("Elora Agent", bg)
+        self.assertIn("Rose Agent", bg)
         self.assertIn("chrome.tabGroups.update", bg)
         self.assertIn("chrome.tabs.onActivated.addListener", bg)
         ov = (CHROME_EXTENSION_DIR / "content_overlay.js").read_text(encoding="utf-8")
-        self.assertIn("Controlled by Elora Agent", ov)
+        self.assertIn("Controlled by Rose Agent", ov)
 
 
 class TestChromeExtensionBridgeRpc(unittest.TestCase):
@@ -105,7 +105,7 @@ class TestChromeExtensionBridgeRpc(unittest.TestCase):
                                 "ok": True,
                                 "provider": "chrome-extension",
                                 "tabId": 77,
-                                "grouped": "Elora Agent",
+                                "grouped": "Rose Agent",
                                 "background": args.get("background", False),
                                 "url": args.get("url"),
                             }
@@ -139,7 +139,7 @@ class TestChromeExtensionBridgeRpc(unittest.TestCase):
                 r1 = ctrl.execute("browser_open", {"url": "https://studio.youtube.com", "background": True})
                 self.assertTrue(r1["ok"], r1)
                 self.assertEqual(r1["provider"], "chrome-extension")
-                self.assertEqual(r1["grouped"], "Elora Agent")
+                self.assertEqual(r1["grouped"], "Rose Agent")
                 self.assertTrue(r1["background"])
                 mock_push.assert_not_called()  # background mode does not disturb screen
 

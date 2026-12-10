@@ -1,6 +1,6 @@
-"""Parallel Multi-Agent & Multi-Task DAG Execution Engine for Elora.
+"""Parallel Multi-Agent & Multi-Task DAG Execution Engine for Rose.
 
-Reuses Elora's existing provider orchestrator, memory store, PC controller,
+Reuses Rose's existing provider orchestrator, memory store, PC controller,
 external agent caller, and approval policy without introducing heavy external
 orchestration dependencies.
 """
@@ -376,11 +376,11 @@ class ModelManager:
                 keys = {}
         key_map = {
             "mercury": keys.get("mercury_model"),
-            "openrouter": keys.get("openrouter_model") or os.environ.get("ELORA_OPENROUTER_MODEL", "").strip(),
-            "opencode": keys.get("opencode_model") or os.environ.get("ELORA_OPENCODE_MODEL", "").strip(),
-            "openai": keys.get("openai_model") or os.environ.get("ELORA_OPENAI_MODEL", "").strip(),
-            "opencode_cli": keys.get("opencode_cli_model") or os.environ.get("ELORA_OPENCODE_CLI_MODEL", "").strip(),
-            "codex_cli": keys.get("codex_cli_model") or os.environ.get("ELORA_CODEX_CLI_MODEL", "").strip(),
+            "openrouter": keys.get("openrouter_model") or os.environ.get("ROSE_OPENROUTER_MODEL", "").strip(),
+            "opencode": keys.get("opencode_model") or os.environ.get("ROSE_OPENCODE_MODEL", "").strip(),
+            "openai": keys.get("openai_model") or os.environ.get("ROSE_OPENAI_MODEL", "").strip(),
+            "opencode_cli": keys.get("opencode_cli_model") or os.environ.get("ROSE_OPENCODE_CLI_MODEL", "").strip(),
+            "codex_cli": keys.get("codex_cli_model") or os.environ.get("ROSE_CODEX_CLI_MODEL", "").strip(),
         }
         chosen = str(key_map.get(key) or "").strip()
         return chosen or base_id
@@ -412,16 +412,16 @@ class ModelManager:
         routing matrix, which reads settings + env). That configuration is
         the user's explicit opt-in, so this intentionally bypasses the
         FREE_ONLY pricing filter — the one documented exception. Preference:
-        ELORA_JUDGE_MODEL/settings judge_model, else openrouter > opencode >
+        ROSE_JUDGE_MODEL/settings judge_model, else openrouter > opencode >
         openai. No key anywhere -> None -> normal free pool (Gemini Flash
         -> local_heuristic).
         """
         env_keys = {"openrouter": "OPENROUTER_API_KEY", "opencode": "OPENCODE_API_KEY", "openai": "OPENAI_API_KEY"}
-        env_models = {"openrouter": "ELORA_OPENROUTER_MODEL", "opencode": "ELORA_OPENCODE_MODEL", "openai": "ELORA_OPENAI_MODEL"}
+        env_models = {"openrouter": "ROSE_OPENROUTER_MODEL", "opencode": "ROSE_OPENCODE_MODEL", "openai": "ROSE_OPENAI_MODEL"}
         # API-key providers first, then local CLI logins (no API key):
         # OpenCode CLI, then Muse (ChatGPT auth).
         order = ("openrouter", "opencode", "openai", "opencode_cli", "codex_cli")
-        forced = os.environ.get("ELORA_JUDGE_MODEL", "").strip().lower() or "auto"
+        forced = os.environ.get("ROSE_JUDGE_MODEL", "").strip().lower() or "auto"
         avail: Dict[str, Any] = {}
         if self.orchestrator is not None:
             try:

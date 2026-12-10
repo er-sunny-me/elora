@@ -35,12 +35,12 @@ class TestChromeTabReuseAndAntiSpam(unittest.TestCase):
                 tab_url="studio.youtube.com/channel/UCKSlrum22vKB6kODnkuhEVA",
             )
         )
-        self.assertFalse(_tab_matches_target("https://github.com/er-sunny-me/elora", "YouTube Studio"))
+        self.assertFalse(_tab_matches_target("https://github.com/er-sunny-me/rose-pc", "YouTube Studio"))
 
     def test_match_tab_query_handles_youtube_creator_studio_alias(self):
         tabs = [
             {"index": 1, "title": "(1370) Lyrical: Chammak Challo - YouTube - Audio playing", "active": True, "hwnd": 1},
-            {"index": 2, "title": "er-sunny-me/elora", "active": False, "hwnd": 1},
+            {"index": 2, "title": "er-sunny-me/rose-pc", "active": False, "hwnd": 1},
             {"index": 3, "title": "Google Keep", "active": False, "hwnd": 1},
             {"index": 4, "title": "Channel dashboard - YouTube Studio", "active": False, "hwnd": 1},
         ]

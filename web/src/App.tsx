@@ -196,7 +196,7 @@ export function App() {
                 url: res.url || prev?.url || "",
                 chromiumAvailable: prev?.chromiumAvailable ?? true,
               }));
-              pushToast("info", res.open ? "Floating 2D Elora HUD opened (Always-on-Top)" : "Floating HUD closed");
+              pushToast("info", res.open ? "Floating 2D Rose HUD opened (Always-on-Top)" : "Floating HUD closed");
             } else {
               pushToast("error", res.error || "Failed to toggle Floating HUD");
             }
@@ -204,7 +204,7 @@ export function App() {
             pushToast("error", e instanceof Error ? e.message : String(e));
           }
         }}
-        title="Launch Always-on-Top Mini Floating Desktop HUD Pill (2D Elora Avatar)"
+        title="Launch Always-on-Top Mini Floating Desktop HUD Pill (2D Rose Avatar)"
       >
         <PictureInPicture2 size={13} />
         {desktopHud?.open ? "HUD ON" : "Float HUD"}
@@ -237,7 +237,7 @@ export function App() {
           if (extensionBridge?.connected) {
             try {
               const res = await api.releaseExtensionTabs();
-              if (res.ok) pushToast("info", `Released ${res.released ?? 0} Elora Agent Chrome tab(s).`);
+              if (res.ok) pushToast("info", `Released ${res.released ?? 0} Rose Agent Chrome tab(s).`);
             } catch (e) {
               pushToast("error", e instanceof Error ? e.message : String(e));
             }
@@ -256,7 +256,7 @@ export function App() {
         }}
         title={
           extensionBridge?.connected
-            ? "Chrome Extension Bridge connected — click to release Elora Agent tab group & badges"
+            ? "Chrome Extension Bridge connected — click to release Rose Agent tab group & badges"
             : `Chrome Extension Bridge offline — click to copy extension path (${extensionBridge?.extensionPath || "chrome-extension"})`
         }
       >
@@ -460,7 +460,7 @@ export function App() {
             type="button"
             className="rail-logo-btn"
             onClick={() => setTab("voice")}
-            title={`Elora · ${state}`}
+            title={`Rose · ${state}`}
           >
             <span
               className={`rail-ring ${
@@ -545,7 +545,7 @@ export function App() {
         <div className="simple-stage">
           <header className="simple-topbar">
             <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
-              <span className="simple-brand">Elora</span>
+              <span className="simple-brand">Rose</span>
               <span className={`simple-status-dot ${wsConnected ? "online" : "offline"}`} title={wsConnected ? "Connected" : "Reconnecting"} />
               <button
                 type="button"

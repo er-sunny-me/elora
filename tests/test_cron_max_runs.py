@@ -7,7 +7,7 @@ exhaustion. OpenClaw's contract (local clone
 ``src/cron/plugin-command-schedule.ts``): ``maxRuns`` is an integer
 1–100, the stored job keeps a run counter, and once the count reaches
 the budget the job is exhausted and retired (disabled, no next run).
-Elora generalizes the budget from plugin command schedules to every
+Rose generalizes the budget from plugin command schedules to every
 cron job; the count spends one run per *occurrence fired* (poll or
 manual), never per retry attempt — and never for an occurrence the
 active-hours gate skipped (Run 106).
@@ -506,7 +506,7 @@ class TestSpentJobNeverFiresAgain(unittest.TestCase):
     ``src/cron/store/run-queue.worker.ts``): the launch gate refuses with
     ``"cron: plugin command schedule maxRuns exhausted"`` once the count
     reaches the budget, and the final launch retires the job in the same
-    transaction — "the job cannot be scheduled or forced again". Elora
+    transaction — "the job cannot be scheduled or forced again". Rose
     had two windows that broke that promise: a manual run fired while a
     spent job's final retry was still pending (the retry had re-enabled
     it), and a scheduled fire whose stale poll claim landed after a
@@ -755,7 +755,7 @@ class TestFinalFailureRetiresSpentJob(unittest.TestCase):
     MIT-licensed, ``src/cron/store/run-queue.worker.ts:494-517``): the
     launch transaction charges the budget AND retires the job in the
     same step, so a failed final attempt never leaves the job enabled.
-    Elora retires at the settle point instead: Run 107 did it for a
+    Rose retires at the settle point instead: Run 107 did it for a
     successful final retry; this run does it for a final failure (Run
     105 limitation (85)) — the job no longer sits enabled on its card
     until the next poll retires it. The retire is conditional: a job
@@ -1146,7 +1146,7 @@ class TestAlreadyRunningOneShotRestoresClaim(unittest.TestCase):
     share one transaction (``src/cron/store/run-queue.worker.ts`` —
     "The guard, receipt activation, and monotonic charge share this
     transaction"), so a launch that never starts leaves no claim to
-    put back. Elora's poll claim already disabled the one-shot
+    put back. Rose's poll claim already disabled the one-shot
     before the race was lost, so the occurrence used to vanish: the
     skip was recorded, the budget unspent, but the job never fired.
     Now the scheduler puts the claim back (the Run 109 restore), so
@@ -1388,7 +1388,7 @@ class TestAlreadyRunningSkipDeduped(unittest.TestCase):
     incident: ``src/cron/service/timer-outcomes.ts`` counts
     ``job.state.consecutiveSkipped`` and ``src/cron/service/
     failure-alerts.ts`` alerts on the count, not on N separate
-    rows. Elora's restore (Run 112) re-enables the one-shot, so
+    rows. Rose's restore (Run 112) re-enables the one-shot, so
     every poll re-claimed it and wrote another
     ``skipped_already_running`` row + ``cron:job:skipped`` event
     while the in-flight fire ran — and ``cron_runs`` keeps only 50
@@ -1683,7 +1683,7 @@ class TestSpendFailureRestoresOccurrence(unittest.TestCase):
     OpenClaw never strands an occurrence: its claim, budget check
     and charge share one transaction (``src/cron/store/run-queue.
     worker.ts`` — "The guard, receipt activation, and monotonic
-    charge share this transaction"). Elora splits the claim (the
+    charge share this transaction"). Rose splits the claim (the
     poll advances ``next_run_at`` / disables a one-shot) from the
     spend (the fire), so a store that raises on the spend used to
     leave the occurrence stranded — the next run had already moved

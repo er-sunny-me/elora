@@ -1,13 +1,13 @@
-"""Always-on-Top Native Transparent 2D Elora Avatar HUD using Elora.inp + PIL + Tkinter.
+"""Always-on-Top Native Transparent 2D Rose Avatar HUD using Rose.inp + PIL + Tkinter.
 
 Runs the Tkinter widget on MainThread of a lightweight isolated child process
 (`python desktop_hud.py --widget --http-port 8765 --ws-port 8766`) so Windows
 Tcl/Tk stays 100% thread-safe with zero GIL contention on audio/voice loops.
 
 Interaction model:
-- Transparent background (#010203 Win32 colorkey) so only the 2D Elora puppet floats on screen.
-- Left-click on Elora toggles the floating control dock neatly below her.
-- Right-click hold & drag moves Elora anywhere on the screen.
+- Transparent background (#010203 Win32 colorkey) so only the 2D Rose puppet floats on screen.
+- Left-click on Rose toggles the floating control dock neatly below her.
+- Right-click hold & drag moves Rose anywhere on the screen.
 """
 import argparse
 import io
@@ -58,19 +58,19 @@ def find_chromium_exe() -> Optional[str]:
     return None
 
 
-def load_elora_inp(inp_path: str) -> Tuple[Dict[str, Any], List[Image.Image]]:
+def load_rose_inp(inp_path: str) -> Tuple[Dict[str, Any], List[Image.Image]]:
     """Decode binary TRNSRTS/TEX_SECT Inochi2D puppet file into node graph + PNG textures."""
     with open(inp_path, "rb") as f:
         data = f.read()
     if data[:8] != b"TRNSRTS\x00":
-        raise ValueError("Invalid Elora.inp puppet header")
+        raise ValueError("Invalid Rose.inp puppet header")
     off = 8
     jlen = struct.unpack_from(">I", data, off)[0]
     off += 4
     puppet = json.loads(data[off : off + jlen].decode("utf-8"))
     off += jlen
     if data[off : off + 8] != b"TEX_SECT":
-        raise ValueError("Missing TEX_SECT section in Elora.inp")
+        raise ValueError("Missing TEX_SECT section in Rose.inp")
     off += 8
     total = struct.unpack_from(">I", data, off)[0]
     off += 4
@@ -84,11 +84,11 @@ def load_elora_inp(inp_path: str) -> Tuple[Dict[str, Any], List[Image.Image]]:
     return puppet, atlas
 
 
-class EloraPuppetRenderer:
-    """Composites live animated frames of Elora.inp with transparent alpha."""
+class RosePuppetRenderer:
+    """Composites live animated frames of Rose.inp with transparent alpha."""
 
     def __init__(self, inp_path: str, width: int = 196, height: int = 180):
-        self.puppet, self.atlas = load_elora_inp(inp_path)
+        self.puppet, self.atlas = load_rose_inp(inp_path)
         self.width = width
         self.height = height
         self.tree: List[Dict[str, Any]] = []
@@ -319,7 +319,7 @@ def build_desktop_hud_html(http_port: int, ws_port: int) -> str:
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Elora HUD</title>
+<title>Rose HUD</title>
 <style>
   * {{ box-sizing: border-box; }}
   html, body {{
@@ -358,18 +358,18 @@ def build_desktop_hud_html(http_port: int, ws_port: int) -> str:
 <body>
   <div class="hud-root">
     <div class="model-stage" onclick="document.getElementById('bottomDock').classList.toggle('open')">
-      <iframe id="avatarFrame" src="/avatar-2d/Elora.html?transparent=1" allowtransparency="true" title="Elora 2D"></iframe>
+      <iframe id="avatarFrame" src="/avatar-2d/Rose.html?transparent=1" allowtransparency="true" title="Rose 2D"></iframe>
     </div>
     <div class="bottom-dock" id="bottomDock">
       <div class="dock-row">
-        <span class="status-pill"><span class="dot"></span><span id="stateText">Elora · idle</span></span>
+        <span class="status-pill"><span class="dot"></span><span id="stateText">Rose · idle</span></span>
         <div>
           <button type="button" id="liveBtn" class="pill primary" onclick="toggleLive()">Voice ON</button>
           <button type="button" id="muteBtn" class="pill" onclick="toggleMute()">Mute</button>
         </div>
       </div>
       <form class="ask-form" onsubmit="sendAsk(event)">
-        <input id="askInput" placeholder="Ask Elora..." />
+        <input id="askInput" placeholder="Ask Rose..." />
         <button type="submit" class="pill primary">Ask</button>
       </form>
     </div>
@@ -393,12 +393,12 @@ def build_desktop_hud_html(http_port: int, ws_port: int) -> str:
       try {{
         const m = JSON.parse(e.data);
         const f = document.getElementById("avatarFrame");
-        const api = f && f.contentWindow && f.contentWindow.eloraAvatar;
+        const api = f && f.contentWindow && f.contentWindow.roseAvatar;
         if (m.type === "state" || m.type === "snapshot") {{
           const s = m.snapshot || m;
           agentState = s.state || "idle";
           muted = Boolean(s.muted);
-          document.getElementById("stateText").textContent = "Elora · " + agentState;
+          document.getElementById("stateText").textContent = "Rose · " + agentState;
           api && api.setMode(agentState === "speaking" ? "talk" : agentState === "idle" ? "idle" : "listen");
         }} else if (m.type === "amplitude" && api && agentState === "speaking") {{
           api.setMouth(Math.min(1, Number(m.speaker || 0) * 1.8));
@@ -415,7 +415,7 @@ def build_desktop_hud_html(http_port: int, ws_port: int) -> str:
 
 
 def run_standalone_widget(http_port: int, ws_port: int, inp_path: str) -> None:
-    """Entrypoint for the isolated MainThread native Win32 transparent 2D Elora HUD."""
+    """Entrypoint for the isolated MainThread native Win32 transparent 2D Rose HUD."""
     import requests
     import tkinter as tk
 
@@ -468,7 +468,7 @@ def run_standalone_widget(http_port: int, ws_port: int, inp_path: str) -> None:
             except Exception:
                 time.sleep(1.2)
 
-    threading.Thread(target=ws_reader, daemon=True, name="EloraHudWsSync").start()
+    threading.Thread(target=ws_reader, daemon=True, name="RoseHudWsSync").start()
 
     def post_api(path: str, payload: Optional[Dict[str, Any]] = None) -> None:
         def _job() -> None:
@@ -495,9 +495,9 @@ def run_standalone_widget(http_port: int, ws_port: int, inp_path: str) -> None:
 
         threading.Thread(target=_job, daemon=True).start()
 
-    renderer = EloraPuppetRenderer(inp_path, width=196, height=180)
+    renderer = RosePuppetRenderer(inp_path, width=196, height=180)
     root = tk.Tk()
-    root.title("Elora 2D HUD")
+    root.title("Rose 2D HUD")
     root.overrideredirect(True)
     root.wm_attributes("-topmost", True)
     root.configure(bg=_TRANSPARENT_KEY)
@@ -719,7 +719,7 @@ def run_standalone_widget(http_port: int, ws_port: int, inp_path: str) -> None:
 
 
 class DesktopHudController:
-    """Manages launching and stopping the standalone native transparent 2D Elora HUD process."""
+    """Manages launching and stopping the standalone native transparent 2D Rose HUD process."""
 
     def __init__(
         self,
@@ -734,7 +734,7 @@ class DesktopHudController:
 
         self.http_port = http_port
         self.ws_port = ws_port
-        self.inp_path = inp_path or os.path.join(AVATAR_2D_DIR, "Elora.inp")
+        self.inp_path = inp_path or os.path.join(AVATAR_2D_DIR, "Rose.inp")
         self._on_toggle_live = on_toggle_live
         self._on_toggle_mute = on_toggle_mute
         self._on_ask = on_ask
@@ -866,7 +866,7 @@ if __name__ == "__main__":
     parser.add_argument("--ws-port", type=int, default=8766)
     parser.add_argument(
         "--inp-path",
-        default=os.path.join(AVATAR_2D_DIR, "Elora.inp"),
+        default=os.path.join(AVATAR_2D_DIR, "Rose.inp"),
     )
     args = parser.parse_args()
     if args.widget:

@@ -4,7 +4,7 @@ limitation (66)).
 
 OpenClaw only waits and retries on its on-exit path (``runOnExit``
 waits for the active run with ``waitForCronJobRun``, then tries once
-more); Elora's queued worker does the same for every queued run —
+more); Rose's queued worker does the same for every queued run —
 a "run now" the owner explicitly asked for should not die just
 because the scheduled occurrence fired a second earlier. The wait is
 bounded (``MANUAL_RUN_WAIT_FOR_IN_FLIGHT_SEC``); a fire that

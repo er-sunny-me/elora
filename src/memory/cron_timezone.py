@@ -5,12 +5,12 @@ OpenClaw lets each cron job carry its own IANA timezone (``src/cron/expression.t
 ``~/workspace/agent-refs/openclaw``, MIT-licensed): the schedule's wall clock
 and the active-hours window are both read in that zone, so a "09:00" job
 means 09:00 in the job's zone, not in whatever zone the PC happens to sit
-in. Elora's own implementation — same idea, Elora's shape:
+in. Rose's own implementation — same idea, Rose's shape:
 
 - One ``timezone`` per job, stored as an IANA name (``"Asia/Kolkata"``,
   ``"America/New_York"``, ``"UTC"``). It governs BOTH the schedule's wall
   clock and the active-hours window — OpenClaw allows a separate
-  ``activeHours.timezone``; Elora keeps one zone per job so the two can
+  ``activeHours.timezone``; Rose keeps one zone per job so the two can
   never disagree about what "now" means.
 - ``None`` / blank means "PC local time", exactly as before — old jobs
   (``timezone`` NULL) behave identically.

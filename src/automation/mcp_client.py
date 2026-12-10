@@ -166,7 +166,7 @@ class _StdioMcpSession:
             {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {},
-                "clientInfo": {"name": "elora-pc-agent", "version": "1.0.0"},
+                "clientInfo": {"name": "rose-pc-agent", "version": "1.0.0"},
             },
             timeout=timeout,
         )
@@ -300,7 +300,7 @@ class _HttpMcpSession:
             {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {},
-                "clientInfo": {"name": "elora-pc-agent", "version": "1.0.0"},
+                "clientInfo": {"name": "rose-pc-agent", "version": "1.0.0"},
             },
             timeout=timeout,
         )

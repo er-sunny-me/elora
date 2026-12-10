@@ -80,7 +80,7 @@ class TestParseActiveHours(unittest.TestCase):
                     parse_active_hours(bad)
 
     def test_zero_length_window_is_refused(self):
-        # OpenClaw treats start == end as "never active"; Elora refuses it
+        # OpenClaw treats start == end as "never active"; Rose refuses it
         # at creation so a job can never be created that silently never fires.
         for bad in ("08:00-08:00", "00:00-00:00", "24:00-24:00"):
             with self.subTest(bad=bad):
@@ -667,7 +667,7 @@ class TestSchedulerSkipDefersOneShot(unittest.TestCase):
 # --- Run 114: last_run_at means the last real fire --------------------
 # OpenClaw stamps lastRunAtMs in recordTimerOutcome, when a run actually
 # started (src/cron/service/timer-outcomes.ts:133) — a skipped or
-# admission-deferred run never reaches it. Elora's poll claim used to
+# admission-deferred run never reaches it. Rose's poll claim used to
 # stamp last_run_at for every claimed job, so a one-shot the
 # active-hours gate skipped (and then deferred) looked "run" on its
 # card (Run 105 limitation (91)). The claim stamps nothing any more;

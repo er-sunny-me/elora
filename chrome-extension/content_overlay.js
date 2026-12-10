@@ -1,9 +1,9 @@
 (() => {
-  if (window.__ELORA_BADGE_INSTALLED__) return;
-  window.__ELORA_BADGE_INSTALLED__ = true;
+  if (window.__ROSE_BADGE_INSTALLED__) return;
+  window.__ROSE_BADGE_INSTALLED__ = true;
 
-  const HOST_ID = "elora-agent-control-host";
-  let currentState = { active: false, statusText: "", working: false, groupTitle: "Elora Agent" };
+  const HOST_ID = "rose-agent-control-host";
+  let currentState = { active: false, statusText: "", working: false, groupTitle: "Rose Agent" };
 
   function ensureHost() {
     let host = document.getElementById(HOST_ID);
@@ -63,7 +63,7 @@
           .dot.working {
             background: #22d3ee;
             box-shadow: 0 0 10px #22d3ee;
-            animation: eloraPulse 1s infinite ease-in-out;
+            animation: rosePulse 1s infinite ease-in-out;
           }
           .group-tag {
             padding: 2px 7px;
@@ -81,7 +81,7 @@
             overflow: hidden;
             text-overflow: ellipsis;
           }
-          @keyframes eloraPulse {
+          @keyframes rosePulse {
             0%, 100% { transform: scale(1); opacity: 1; }
             50% { transform: scale(1.35); opacity: 0.65; }
           }
@@ -89,7 +89,7 @@
         <div class="frame" part="frame"></div>
         <div class="pill" part="pill">
           <span class="dot"></span>
-          <span class="title">Controlled by Elora Agent</span>
+          <span class="title">Controlled by Rose Agent</span>
           <span class="group-tag"></span>
           <span class="status"></span>
         </div>
@@ -116,7 +116,7 @@
       dot.classList.toggle("working", Boolean(currentState.working));
     }
     if (groupEl) {
-      const g = String(currentState.groupTitle || "Elora Agent").trim();
+      const g = String(currentState.groupTitle || "Rose Agent").trim();
       groupEl.textContent = g;
       groupEl.style.display = g ? "inline-block" : "none";
     }
@@ -128,7 +128,7 @@
   }
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-    if (msg && msg.type === "elora_badge") {
+    if (msg && msg.type === "rose_badge") {
       render(msg.state || {});
       sendResponse({ ok: true });
       return true;
@@ -138,7 +138,7 @@
 
   // Query background on load/switch so newly opened or switched-to controlled tabs show badge immediately
   try {
-    chrome.runtime.sendMessage({ type: "elora_query_tab_badge" }, (resp) => {
+    chrome.runtime.sendMessage({ type: "rose_query_tab_badge" }, (resp) => {
       if (chrome.runtime.lastError) return;
       if (resp && resp.active) {
         render(resp);

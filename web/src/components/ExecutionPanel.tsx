@@ -34,13 +34,13 @@ export function ExecutionPanel() {
     const schedule = () => {
       if (timer === undefined) timer = window.setTimeout(() => { timer = undefined; void refresh(); }, 100);
     };
-    window.addEventListener("elora-execution-refresh", schedule);
+    window.addEventListener("rose-execution-refresh", schedule);
     const fallback = window.setInterval(schedule, 8000);
     return () => {
       version.current++;
       window.clearTimeout(timer);
       window.clearInterval(fallback);
-      window.removeEventListener("elora-execution-refresh", schedule);
+      window.removeEventListener("rose-execution-refresh", schedule);
     };
   }, [refresh]);
 

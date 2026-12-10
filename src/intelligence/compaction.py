@@ -1,4 +1,4 @@
-"""Context compaction for Elora's text-mode conversation history.
+"""Context compaction for Rose's text-mode conversation history.
 
 Ported idea (Run 72, NEW MANDATE): OpenClaw's session compaction —
 ``docs/reference/session-management-compaction/compaction.md`` and
@@ -13,7 +13,7 @@ compaction never breaks the turn — if the request still fits, the turn
 continues; the checkpoint carries a ``qualityDegraded`` marker when the
 summary lost detail.
 
-Elora's version, adapted to Elora's own architecture (from-scratch Python,
+Rose's version, adapted to Rose's own architecture (from-scratch Python,
 no OpenClaw code copied):
 
 - The compacted thing is ``RosePcBackend._text_history`` — the rolling
@@ -21,7 +21,7 @@ no OpenClaw code copied):
   ``prior_history``. Before this run it was silently truncated to the last
   8 messages: old turns just vanished, facts and decisions in them lost
   unless the consolidator happened to capture them into MEMORY.md.
-- Token pressure is estimated with Elora's existing convention — 1 token
+- Token pressure is estimated with Rose's existing convention — 1 token
   per 4 chars (``memory_consolidator.py`` and ``multi_agent.py`` use the
   same ``len // 4`` estimate). Like OpenClaw's docs say, this is a
   reporting/trigger estimate, not a guarantee.
@@ -50,7 +50,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
-#: Elora's codebase-wide token estimate: 1 token per 4 chars
+#: Rose's codebase-wide token estimate: 1 token per 4 chars
 #: (``memory_consolidator.py`` / ``multi_agent.py`` use the same rule).
 EST_CHARS_PER_TOKEN = 4
 
@@ -72,7 +72,7 @@ _EXTRACTIVE_LINE_CHARS = 200
 
 
 def estimate_tokens(text: str) -> int:
-    """Estimated tokens for ``text`` — Elora's ``len // 4`` convention."""
+    """Estimated tokens for ``text`` — Rose's ``len // 4`` convention."""
     if not text:
         return 0
     return max(1, len(text) // EST_CHARS_PER_TOKEN)

@@ -3,8 +3,8 @@
 OpenClaw lets each cron job declare an ``activeHours`` window
 (``src/cron/active-hours.ts`` in the local clone
 ``~/workspace/agent-refs/openclaw``, MIT-licensed): the job may only fire
-inside that local-time window. Elora's own implementation — same idea,
-Elora's shape:
+inside that local-time window. Rose's own implementation — same idea,
+Rose's shape:
 
 - A window is stored on the job as one string, ``"HH:MM-HH:MM"``
   (``"22:00-06:00"`` for an overnight window, ``"24:00"`` allowed as the
@@ -17,7 +17,7 @@ Elora's shape:
 - Start is inclusive, end is exclusive — a job due at exactly the end
   minute waits for the next occurrence.
 - A zero-length window (start == end) is refused at creation time.
-  OpenClaw treats it as "never active"; Elora refuses it instead, so a
+  OpenClaw treats it as "never active"; Rose refuses it instead, so a
   job can never be created that silently never fires.
 - This module is pure (stdlib only) and knows nothing about schedules or
   the store; the schedule-reachability check lives in

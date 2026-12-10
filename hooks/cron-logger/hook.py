@@ -1,6 +1,6 @@
 """Bundled hook: cron-logger (Run 85, extended Run 86, Run 87, Run 88, Run 89, Run 110).
 
-Elora's own cron lifecycle events — ``cron:job:triggered`` /
+Rose's own cron lifecycle events — ``cron:job:triggered`` /
 ``cron:job:skipped`` / ``cron:job:retry`` / ``cron:job:failed`` (Run 85)
 plus the CRUD events ``cron:job:created`` / ``cron:job:updated`` /
 ``cron:job:deleted`` (Run 86) plus the outcome event

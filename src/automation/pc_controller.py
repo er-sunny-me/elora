@@ -625,7 +625,7 @@ PC_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "browser_open",
-        "description": "Open or focus a URL in the user's real Chrome window (via Chrome Extension Bridge when connected, else real-Chrome/CDP). Reuses an already-open matching tab by default and groups it into 'Elora Agent' with the 'Controlled by Elora Agent' badge. Pass background=true to work in a background tab without stealing focus.",
+        "description": "Open or focus a URL in the user's real Chrome window (via Chrome Extension Bridge when connected, else real-Chrome/CDP). Reuses an already-open matching tab by default and groups it into 'Rose Agent' with the 'Controlled by Rose Agent' badge. Pass background=true to work in a background tab without stealing focus.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
@@ -728,7 +728,7 @@ PC_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "browser_tabs",
-        "description": "Manage real Chrome tabs: action='list', 'new', 'switch', 'close', or 'release' (ungroups Elora Agent tabs & clears badges).",
+        "description": "Manage real Chrome tabs: action='list', 'new', 'switch', 'close', or 'release' (ungroups Rose Agent tabs & clears badges).",
         "parameters": {
             "type": "OBJECT",
             "properties": {
@@ -3430,8 +3430,8 @@ class PcController:
             f"$__sessName = '{sess_label}'\n"
             "$ProgressPreference = 'SilentlyContinue'\n"
             "$env:GIT_TERMINAL_PROMPT = '0'\n"
-            "try { $Host.UI.RawUI.WindowTitle = \"Elora Terminal [$__sessName] (Ready)\" } catch {}\n"
-            "Write-Host \"=== Elora Persistent Terminal [$__sessName] (reused across commands) ===\" -ForegroundColor DarkCyan\n"
+            "try { $Host.UI.RawUI.WindowTitle = \"Rose Terminal [$__sessName] (Ready)\" } catch {}\n"
+            "Write-Host \"=== Rose Persistent Terminal [$__sessName] (reused across commands) ===\" -ForegroundColor DarkCyan\n"
             "while ($true) {\n"
             "  if (Test-Path (Join-Path $__sessDir 'stop.flag')) { break }\n"
             "  $reqs = @(Get-ChildItem -Path $__sessDir -Filter 'req_*.json' -ErrorAction SilentlyContinue | Sort-Object Name)\n"
@@ -3439,7 +3439,7 @@ class PcController:
             "    $reqFile = $reqs[0]\n"
             "    try {\n"
             "      $req = Get-Content -Path $reqFile.FullName -Raw -Encoding UTF8 | ConvertFrom-Json\n"
-            "      try { $Host.UI.RawUI.WindowTitle = \"Elora Terminal [$__sessName] > $($req.preview)\" } catch {}\n"
+            "      try { $Host.UI.RawUI.WindowTitle = \"Rose Terminal [$__sessName] > $($req.preview)\" } catch {}\n"
             "      try {\n"
             "        $mPath = [Environment]::GetEnvironmentVariable('Path', 'Machine')\n"
             "        $uPath = [Environment]::GetEnvironmentVariable('Path', 'User')\n"
@@ -3467,7 +3467,7 @@ class PcController:
             "      Write-Host \"Host error: $_\" -ForegroundColor Red\n"
             "    } finally {\n"
             "      Remove-Item -Path $reqFile.FullName -Force -ErrorAction SilentlyContinue\n"
-            "      try { $Host.UI.RawUI.WindowTitle = \"Elora Terminal [$__sessName] (Ready)\" } catch {}\n"
+            "      try { $Host.UI.RawUI.WindowTitle = \"Rose Terminal [$__sessName] (Ready)\" } catch {}\n"
             "    }\n"
             "  }\n"
             "  Start-Sleep -Milliseconds 100\n"
@@ -3624,7 +3624,7 @@ class PcController:
                 pass
 
     def _handle_run_sandboxed_command(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        """Run a command sandboxed (OpenHands-style isolation, Elora-sized).
+        """Run a command sandboxed (OpenHands-style isolation, Rose-sized).
 
         Fresh empty cwd under ``05_Tasks_And_Files/Sandbox``, scrubbed env,
         hard timeout, capped output. The PowerShell guard refuses known bad
@@ -4231,7 +4231,7 @@ class PcController:
             cmd_banner = cmd.replace("'", "''")
             banner_line = f"Write-Host 'PS> {cmd_banner}' -ForegroundColor Cyan\n" if visible else ""
             ps_script = (
-                f"try {{ $host.UI.RawUI.WindowTitle = \"Elora PS> {title_preview}\" }} catch {{}}\n"
+                f"try {{ $host.UI.RawUI.WindowTitle = \"Rose PS> {title_preview}\" }} catch {{}}\n"
                 "$ProgressPreference = 'SilentlyContinue'\n"
                 "$env:GIT_TERMINAL_PROMPT = '0'\n"
                 "try {\n"

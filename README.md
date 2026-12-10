@@ -1,6 +1,6 @@
-# Elora — Personal PC AI Agent
+# Rose — Personal PC AI Agent
 
-Elora is a local-first AI agent that lives on your Windows PC. You talk to it naturally by voice (**Gemini Live**) or text (**Simple Chat / JARVIS HUD**), wake it hands-free with **"Hey Rose"** or **"Hey Jarvis"**, and let it control your desktop, browser, terminal, files, and specialized coding/research agents — with live visibility, safety approvals, and verified results.
+Rose is a local-first AI agent that lives on your Windows PC. You talk to it naturally by voice (**Gemini Live**) or text (**Simple Chat / JARVIS HUD**), wake it hands-free with **"Hey Rose"** or **"Hey Jarvis"**, and let it control your desktop, browser, terminal, files, and specialized coding/research agents — with live visibility, safety approvals, and verified results.
 
 ## Big Picture (How Everything Works in 10 Seconds)
 
@@ -41,7 +41,7 @@ flowchart LR
 
 ## Fast vs Heavy Routing (auto rules)
 
-Elora decides where work goes before acting (`intelligence/multi_agent.py: classify_task_speed`):
+Rose decides where work goes before acting (`intelligence/multi_agent.py: classify_task_speed`):
 
 - **FAST — Gemini Live / supervisor handles it directly, no swarm:** normal chat & questions, status checks ("browser status", "system status batao"), quick browser-automation chains in the same real Chrome (open → fill → wait → read), opening apps/URLs, volume/media, screenshots, single reads/clicks. One tool chain, verify once, answer briefly.
 - **HEAVY/LONG — prompt-enhanced multi-agent DAG:** coding/bug-fix/refactor/features, research+writing, compare/audit reports, test-and-fix loops, installs spanning files, and long multi-clause (incl. Hinglish) instructions. The supervisor first enhances your raw words into a structured prompt (objective, gathered context, working dir, acceptance criteria) and specialized Research/Coding/Testing/Judge agents execute and verify in parallel.
@@ -50,15 +50,15 @@ Elora decides where work goes before acting (`intelligence/multi_agent.py: class
 **Judge & external agent providers:** the Judge verifies the final result with a real LLM verdict (a FAIL blocks the run; failed steps can never be overridden by a PASS). By default it uses **Gemini 2.5 Flash**, falling back to the local heuristic. Add keys in `.env` to upgrade the Judge (and agent pool) to stronger GPT-class models — preference order **OpenRouter → OpenCode Zen → OpenAI (GPT auth) → Gemini Flash → local**:
 
 ```ini
-OPENROUTER_API_KEY=...        # ELORA_OPENROUTER_MODEL=openai/gpt-5-mini
-OPENCODE_API_KEY=...          # ELORA_OPENCODE_MODEL=gpt-5-codex
-OPENAI_API_KEY=...            # ELORA_OPENAI_MODEL=gpt-5-mini
-ELORA_JUDGE_MODEL=auto        # force one: openrouter | opencode | openai
+OPENROUTER_API_KEY=...        # ROSE_OPENROUTER_MODEL=openai/gpt-5-mini
+OPENCODE_API_KEY=...          # ROSE_OPENCODE_MODEL=gpt-5-codex
+OPENAI_API_KEY=...            # ROSE_OPENAI_MODEL=gpt-5-mini
+ROSE_JUDGE_MODEL=auto        # force one: openrouter | opencode | openai
 ```
 
 A configured key is the explicit opt-in, so the Judge may use these providers even under `FREE_ONLY` (all other roles still respect FREE_ONLY). No keys = previous behaviour, unchanged.
 
-**No-API-key CLI agents:** if you have local logins instead of API keys, Elora also uses the **OpenCode CLI** (`opencode run`) and **Muse** (`codex exec`, ChatGPT subscription auth) as agent providers for Judge, review, research and coding — discovered automatically when the CLIs are installed (`opencode_cli` / `codex_cli` in the provider list, set `ELORA_JUDGE_MODEL=codex_cli` to force one). They run locally under your login, so they are treated as `local` pricing.
+**No-API-key CLI agents:** if you have local logins instead of API keys, Rose also uses the **OpenCode CLI** (`opencode run`) and **Muse** (`codex exec`, ChatGPT subscription auth) as agent providers for Judge, review, research and coding — discovered automatically when the CLIs are installed (`opencode_cli` / `codex_cli` in the provider list, set `ROSE_JUDGE_MODEL=codex_cli` to force one). They run locally under your login, so they are treated as `local` pricing.
 
 ---
 
@@ -215,21 +215,21 @@ Execution modes supported in `src/intelligence/multi_agent.py`: `auto` (smart ro
 
 ### Option A: One-Click Install (Recommended)
 
-Run **one command** in Windows PowerShell (no Node.js required; auto-installs Python 3.11 via `winget` if missing, sets up `.venv`, creates Desktop & Start Menu **`Elora AI`** shortcuts with system tray support, and launches Elora):
+Run **one command** in Windows PowerShell (no Node.js required; auto-installs Python 3.11 via `winget` if missing, sets up `.venv`, creates Desktop & Start Menu **`Rose AI`** shortcuts with system tray support, and launches Rose):
 
 ```powershell
-irm https://raw.githubusercontent.com/er-sunny-me/elora/main/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/er-sunny-me/rose-pc/main/scripts/install.ps1 | iex
 ```
 
-Or if you already cloned/downloaded this folder, simply double-click **`Install_Elora.bat`**.
+Or if you already cloned/downloaded this folder, simply double-click **`Install_Rose.bat`**.
 
 ### Option B: Manual Developer Setup
 
 1. **Clone the repository**
 
    ```bat
-   git clone https://github.com/er-sunny-me/elora.git
-   cd elora
+   git clone https://github.com/er-sunny-me/rose-pc.git
+   cd rose-pc
    ```
 
 2. **Configure `.env`** (copy `.env.example` to `.env`):
@@ -240,11 +240,11 @@ Or if you already cloned/downloaded this folder, simply double-click **`Install_
    TAVILY_API_KEY=your_tavily_key        # web research (optional)
    ```
 
-   Optional settings: `GEMINI_MODEL`, `INCEPTION_MODEL`, `ROSE_VOICE`, `ROSE_LANGUAGE`, `ELORA_EXECUTION_ENABLED`, `ELORA_LOCAL_MODEL`.
+   Optional settings: `GEMINI_MODEL`, `INCEPTION_MODEL`, `ROSE_VOICE`, `ROSE_LANGUAGE`, `ROSE_EXECUTION_ENABLED`, `ROSE_LOCAL_MODEL`.
 
    > Keep `.env` private — it is gitignored and never committed.
 
-3. **Run Elora** — double-click **`run_gema_pc.bat`**, or run in PowerShell:
+3. **Run Rose** — double-click **`run_gema_pc.bat`**, or run in PowerShell:
 
    ```bat
    python -m venv .venv
@@ -310,7 +310,7 @@ npm run build
 
 ## Workspace Persistence Layout
 
-On startup, Elora creates `Rose_AI_Workspace` on your Windows Desktop:
+On startup, Rose creates `Rose_AI_Workspace` on your Windows Desktop:
 
 - `01_Config/settings.json` — non-secret saved dashboard preferences
 - `02_Database/rose_memory.db` — SQLite memories, knowledge graph, tasks, cron jobs, multi-agent checkpoints, and DPAPI vault
@@ -323,6 +323,6 @@ On startup, Elora creates `Rose_AI_Workspace` on your Windows Desktop:
 
 ## Notes
 
-- Elora runs **locally on your Windows PC** — `.env` keys, DPAPI vault credentials, and SQLite memory stay on your machine.
-- If `app.py` says Elora is already running, it opens your existing dashboard instead of starting a duplicate instance.
+- Rose runs **locally on your Windows PC** — `.env` keys, DPAPI vault credentials, and SQLite memory stay on your machine.
+- If `app.py` says Rose is already running, it opens your existing dashboard instead of starting a duplicate instance.
 - See [docs/upgrade.md](docs/upgrade.md) for the historical development log and [docs/EXECUTION.md](docs/EXECUTION.md) for detailed LangGraph execution configuration.

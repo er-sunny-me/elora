@@ -2593,7 +2593,7 @@ class RosePcBackend:
     def new_text_session(
         self, label: Optional[str] = None, reason: Optional[str] = None
     ) -> Dict[str, Any]:
-        """OpenClaw's ``/new`` reset boundary, Elora-shaped: the
+        """OpenClaw's ``/new`` reset boundary, Rose-shaped: the
         current session is saved as-is, then a fresh session id
         becomes active with empty history and a fresh checkpoint.
         Nothing is deleted — the old session stays resumable via
@@ -2919,7 +2919,7 @@ class RosePcBackend:
         return {"ok": True}
 
     def toggle_voice_from_hud(self) -> Dict[str, Any]:
-        """Toggle Voice Mode ON/OFF directly from the floating 2D Elora HUD.
+        """Toggle Voice Mode ON/OFF directly from the floating 2D Rose HUD.
 
         Always enables PC mic + local speakers so clicking Voice ON on the
         desktop HUD works immediately without needing browser mic permission.
@@ -3270,7 +3270,7 @@ class RosePcBackend:
         ov = self.multi_agent.get_overview()
         active_runs = sum(1 for r in (ov.get("runs") or []) if r.get("status") in ("RUNNING", "QUEUED"))
         return (
-            f"Elora PC Status ({self.state}):\n"
+            f"Rose PC Status ({self.state}):\n"
             f"• CPU: {t.get('cpuPercent', 0)}% | RAM: {t.get('ramUsedGB', 0)}/{t.get('ramTotalGB', 0)} GB ({t.get('ramPercent', 0)}%)\n"
             f"• Window: {t.get('activeWindow', 'Desktop')}\n"
             f"• Active Agent Swarms: {active_runs}\n"
@@ -3654,7 +3654,7 @@ def make_http_handler(backend: RosePcBackend):
                 self.wfile.write(html)
                 return
             if path.startswith("/avatar-2d/"):
-                rel = urllib.parse.unquote(path[len("/avatar-2d/"):].lstrip("/")) or "Elora.html"
+                rel = urllib.parse.unquote(path[len("/avatar-2d/"):].lstrip("/")) or "Rose.html"
                 cand = os.path.abspath(os.path.join(AVATAR_2D_DIR, rel))
                 root_abs = os.path.abspath(AVATAR_2D_DIR)
                 try:
@@ -4658,7 +4658,7 @@ def _ensure_stdio_streams() -> None:
     try:
         logs_dir = get_workspace_paths()["agent_logs_dir"]
         os.makedirs(logs_dir, exist_ok=True)
-        log_file = open(os.path.join(logs_dir, "elora_runtime.log"), "a", encoding="utf-8", errors="replace")
+        log_file = open(os.path.join(logs_dir, "rose_runtime.log"), "a", encoding="utf-8", errors="replace")
         if sys.stdout is None:
             sys.stdout = log_file
         if sys.stderr is None:
@@ -4678,7 +4678,7 @@ def main() -> None:
     parser.add_argument("--ws-port", type=int, default=DEFAULT_WS_PORT)
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--tray", action="store_true", help="Show Windows system tray icon for silent desktop app mode")
-    parser.add_argument("--replace", action="store_true", help="Stop an older running Elora instance on this port before starting")
+    parser.add_argument("--replace", action="store_true", help="Stop an older running Rose instance on this port before starting")
     args = parser.parse_args()
 
     url = f"http://127.0.0.1:{args.port}"
@@ -4715,9 +4715,9 @@ def main() -> None:
     tray = None
     if args.tray:
         try:
-            from src.integrations.tray_icon import EloraTrayIcon
+            from src.integrations.tray_icon import RoseTrayIcon
 
-            tray = EloraTrayIcon(
+            tray = RoseTrayIcon(
                 dashboard_url=url,
                 on_toggle_hud=lambda: backend.desktop_hud.toggle(),
                 on_toggle_voice=lambda: backend.toggle_voice_from_hud(),

@@ -126,17 +126,17 @@ OPENAI_COMPATIBLE_PROVIDERS: Dict[str, Any] = {
     "openrouter": (
         "https://openrouter.ai/api/v1/chat/completions",
         "openrouter_api_key", "OPENROUTER_API_KEY",
-        "ELORA_OPENROUTER_MODEL", "openrouter_model", "openai/gpt-5-mini",
+        "ROSE_OPENROUTER_MODEL", "openrouter_model", "openai/gpt-5-mini",
     ),
     "opencode": (
         "https://opencode.ai/zen/v1/chat/completions",
         "opencode_api_key", "OPENCODE_API_KEY",
-        "ELORA_OPENCODE_MODEL", "opencode_model", "gpt-5-codex",
+        "ROSE_OPENCODE_MODEL", "opencode_model", "gpt-5-codex",
     ),
     "openai": (
         "https://api.openai.com/v1/chat/completions",
         "openai_api_key", "OPENAI_API_KEY",
-        "ELORA_OPENAI_MODEL", "openai_model", "gpt-5-mini",
+        "ROSE_OPENAI_MODEL", "openai_model", "gpt-5-mini",
     ),
 }
 # Judge preference order among authed external providers (API-key first,
@@ -176,11 +176,11 @@ class IntelligenceModelOrchestrator:
         base["judge_model"] = (
             str(getattr(s, "judge_model", "") or "").strip().lower()
             if s is not None else ""
-        ) or os.environ.get("ELORA_JUDGE_MODEL", "").strip().lower() or "auto"
+        ) or os.environ.get("ROSE_JUDGE_MODEL", "").strip().lower() or "auto"
         for role_field, env_name in (
-            ("coding_model", "ELORA_CODING_MODEL"),
-            ("research_model", "ELORA_RESEARCH_MODEL"),
-            ("review_model", "ELORA_REVIEW_MODEL"),
+            ("coding_model", "ROSE_CODING_MODEL"),
+            ("research_model", "ROSE_RESEARCH_MODEL"),
+            ("review_model", "ROSE_REVIEW_MODEL"),
         ):
             base[role_field] = (
                 str(getattr(s, role_field, "") or "").strip().lower()
@@ -189,7 +189,7 @@ class IntelligenceModelOrchestrator:
         base["non_voice_provider"] = (
             str(getattr(s, "non_voice_provider", "") or "").strip().lower()
             if s is not None else ""
-        ) or os.environ.get("ELORA_NON_VOICE_PROVIDER", "").strip().lower() or "mercury"
+        ) or os.environ.get("ROSE_NON_VOICE_PROVIDER", "").strip().lower() or "mercury"
         for provider, (_ep, attr, env_key, env_model, model_attr, default_model) in OPENAI_COMPATIBLE_PROVIDERS.items():
             key = str(getattr(s, attr, "") or "").strip() if s is not None else ""
             if not key:
@@ -200,9 +200,9 @@ class IntelligenceModelOrchestrator:
             base[provider] = key
             base[f"{provider}_model"] = model or default_model
         oc_cli_m = str(getattr(s, "opencode_cli_model", "") or "").strip() if s is not None else ""
-        base["opencode_cli_model"] = oc_cli_m or os.environ.get("ELORA_OPENCODE_CLI_MODEL", "").strip()
+        base["opencode_cli_model"] = oc_cli_m or os.environ.get("ROSE_OPENCODE_CLI_MODEL", "").strip()
         cx_cli_m = str(getattr(s, "codex_cli_model", "") or "").strip() if s is not None else ""
-        base["codex_cli_model"] = cx_cli_m or os.environ.get("ELORA_CODEX_CLI_MODEL", "").strip()
+        base["codex_cli_model"] = cx_cli_m or os.environ.get("ROSE_CODEX_CLI_MODEL", "").strip()
         return base
 
     def get_routing_matrix(self) -> Dict[str, Any]:
@@ -364,7 +364,7 @@ class IntelligenceModelOrchestrator:
             "Authorization": f"Bearer {api_key}",
         }
         if provider == "openrouter":
-            headers["X-Title"] = "Elora"
+            headers["X-Title"] = "Rose"
         req = urllib.request.Request(endpoint, data=payload, headers=headers, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:

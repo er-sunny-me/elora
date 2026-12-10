@@ -3,7 +3,7 @@ gateway inventory).
 
 OpenClaw exposes its skills/hooks inventory through the Gateway
 (``openclaw hooks list`` asks the Gateway for its inventory; skills
-are listed the same way). Elora's backend already had ``list_skills()``
+are listed the same way). Rose's backend already had ``list_skills()``
 (Run 70) and ``list_hooks()`` (Run 71) for Python callers, but no HTTP
 route — the dashboard could not see them. This run adds
 ``GET /api/skills`` and ``GET /api/hooks``; this file tests them over a

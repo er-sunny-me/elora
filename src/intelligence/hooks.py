@@ -1,4 +1,4 @@
-"""Lifecycle hooks for Elora — OpenClaw's internal hooks system, in Elora's
+"""Lifecycle hooks for Rose — OpenClaw's internal hooks system, in Rose's
 own Python architecture (Run 71, NEW MANDATE #2).
 
 **Source + credit.** The design comes from OpenClaw's internal hooks
@@ -11,7 +11,7 @@ run, workspace hooks require explicit opt-in, bundled hooks do not, and
 the three checks — requirements satisfied / enabled by config / loaded —
 are kept separate). OpenClaw is MIT-licensed; this is a from-scratch
 Python implementation of the documented behaviour, not a copy of its
-TypeScript — the adaptation decisions are Elora's own and are marked
+TypeScript — the adaptation decisions are Rose's own and are marked
 below.
 
 **What a hook is here.** A folder with a ``HOOK.md``: YAML frontmatter
@@ -22,7 +22,7 @@ built for skills) plus a ``hook.py`` defining ``handle(event, payload)``
 or ``handle(event, payload, context)``. A hook can also be registered
 in-process with :meth:`HookRegistry.register` (no files involved).
 
-**Events Elora fires (this run wires these four + wake):**
+**Events Rose fires (this run wires these four + wake):**
 
 * ``session:start`` / ``session:end`` — a voice session starts / ends.
   Payload: ``{"mode": "voice", "owner": "dashboard" | "pc-audio"}``.
@@ -45,7 +45,7 @@ message body, a whole config object, or a credential** — the bundled
 ``session-logger`` records only event names, modes, and text *lengths*.
 Keep only the minimum the side effect needs.
 
-**Elora's own adaptations (where this differs from OpenClaw on purpose):**
+**Rose's own adaptations (where this differs from OpenClaw on purpose):**
 
 * Handlers are plain Python callables, not JS/TS modules run in a
   Gateway process — same trust model (a hook is trusted code, review it
@@ -117,7 +117,7 @@ _NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _EVENT_RE = re.compile(r"^[a-z][a-z0-9]*(?::[a-z0-9]+)*$")
 _PATTERN_RE = re.compile(r"^(\*|[a-z][a-z0-9]*(?::(?:[a-z0-9]+|\*))*)$")
 
-#: Events Elora itself fires. A hook may subscribe to any of these, to a
+#: Events Rose itself fires. A hook may subscribe to any of these, to a
 #: family pattern (``session:*``), or to ``*``. Unknown event names in a
 #: subscription are rejected at load time so a typo never silently
 #: subscribes to nothing.
@@ -133,7 +133,7 @@ KNOWN_EVENTS = frozenset(
         "wake:detected",
         # Cron job lifecycle (Run 85, OpenClaw has no cron hook events —
         # its cron failures go to failure alerts and webhooks instead;
-        # Elora's scheduler fires these so hooks can observe them):
+        # Rose's scheduler fires these so hooks can observe them):
         # a due job fired, was skipped outside its active-hours window,
         # was queued for a retry, or failed for good.
         "cron:job:triggered",
@@ -142,7 +142,7 @@ KNOWN_EVENTS = frozenset(
         "cron:job:failed",
         # Cron job CRUD (Run 86, same story — OpenClaw's mutations go
         # through its cron service with a mutation-completion guard and
-        # config revisions, never to a hook; Elora's store fires these
+        # config revisions, never to a hook; Rose's store fires these
         # so hooks can observe a job being created, enabled/disabled,
         # or deleted):
         "cron:job:created",
@@ -150,7 +150,7 @@ KNOWN_EVENTS = frozenset(
         "cron:job:deleted",
         # Cron job outcome (Run 87, same story — OpenClaw routes run
         # outcomes to failure alerts and finished notifications, never
-        # to a hook; Elora's app record point fires this so hooks can
+        # to a hook; Rose's app record point fires this so hooks can
         # observe what a fired job REALLY did — ``triggered`` only
         # says it fired, ``completed`` says whether the handoff
         # succeeded, with the outcome label):
@@ -304,7 +304,7 @@ def _default_hook_dirs() -> List[str]:
 
 class HookRegistry:
     """Discovers HOOK.md + hook.py folders under ordered roots and
-    dispatches Elora lifecycle events to them.
+    dispatches Rose lifecycle events to them.
 
     Roots are precedence-ordered, first = highest (bundled ``hooks/``
     first when it is passed first — the same table as skills, with
@@ -496,7 +496,7 @@ class HookRegistry:
         bytecode cache, which can serve a stale ``.pyc`` when a hook is
         rewritten within the same second at the same byte size)."""
         self._load_seq += 1
-        module_name = f"elora_hook_{name.replace('-', '_')}_{self._load_seq}"
+        module_name = f"rose_hook_{name.replace('-', '_')}_{self._load_seq}"
         try:
             source = hook_py.read_bytes()
         except OSError as e:
@@ -552,7 +552,7 @@ class HookRegistry:
         source: str = "code",
     ) -> Hook:
         """Register an in-process handler (tests, or a hook built into
-        Elora itself). Raises ValueError on a bad name, bad events, or a
+        Rose itself). Raises ValueError on a bad name, bad events, or a
         non-callable handler; replaces a same-name hook from the same
         source, records a collision otherwise."""
         if not isinstance(name, str) or not _NAME_RE.match(name) or len(name) > _MAX_NAME_LEN:
@@ -716,7 +716,7 @@ class HookRegistry:
     ) -> Dict[str, Any]:
         """Fire ``event`` at every matching hook **without waiting** —
         OpenClaw's ``fireAndForgetBoundedHook`` (``src/hooks/
-        fire-and-forget.ts``), in Elora's own Python shape.
+        fire-and-forget.ts``), in Rose's own Python shape.
 
         Each matching hook becomes one job on a bounded queue, run by a
         small pool of daemon worker threads (``max_async_concurrency``,
@@ -800,7 +800,7 @@ class HookRegistry:
             self._ff_workers_started = True
             for i in range(self.max_async_concurrency):
                 thread = threading.Thread(
-                    target=self._ff_worker, daemon=True, name=f"EloraHookWorker-{i}"
+                    target=self._ff_worker, daemon=True, name=f"RoseHookWorker-{i}"
                 )
                 thread.start()
 

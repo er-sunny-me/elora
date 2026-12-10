@@ -141,19 +141,19 @@ def get_env_overrides(env_path: str = ENV_PATH) -> Dict[str, str]:
     opencode_key = pick("OPENCODE_API_KEY")
     if opencode_key:
         out["opencode_api_key"] = opencode_key
-    judge_model = pick("ELORA_JUDGE_MODEL")
+    judge_model = pick("ROSE_JUDGE_MODEL")
     if judge_model:
         out["judge_model"] = judge_model
     for env_name, field in (
-        ("ELORA_OPENROUTER_MODEL", "openrouter_model"),
-        ("ELORA_OPENAI_MODEL", "openai_model"),
-        ("ELORA_OPENCODE_MODEL", "opencode_model"),
-        ("ELORA_OPENCODE_CLI_MODEL", "opencode_cli_model"),
-        ("ELORA_CODEX_CLI_MODEL", "codex_cli_model"),
-        ("ELORA_CODING_MODEL", "coding_model"),
-        ("ELORA_RESEARCH_MODEL", "research_model"),
-        ("ELORA_REVIEW_MODEL", "review_model"),
-        ("ELORA_NON_VOICE_PROVIDER", "non_voice_provider"),
+        ("ROSE_OPENROUTER_MODEL", "openrouter_model"),
+        ("ROSE_OPENAI_MODEL", "openai_model"),
+        ("ROSE_OPENCODE_MODEL", "opencode_model"),
+        ("ROSE_OPENCODE_CLI_MODEL", "opencode_cli_model"),
+        ("ROSE_CODEX_CLI_MODEL", "codex_cli_model"),
+        ("ROSE_CODING_MODEL", "coding_model"),
+        ("ROSE_RESEARCH_MODEL", "research_model"),
+        ("ROSE_REVIEW_MODEL", "review_model"),
+        ("ROSE_NON_VOICE_PROVIDER", "non_voice_provider"),
     ):
         val = pick(env_name)
         if val:

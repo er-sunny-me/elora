@@ -1,11 +1,11 @@
 """Multi-session text sessions (Run 76, NEW MANDATE — OpenClaw
 sessionId model).
 
-OpenClaw's idea, in Elora's own Python: one ``sessionKey`` points at
+OpenClaw's idea, in Rose's own Python: one ``sessionKey`` points at
 a current ``sessionId``; ``/new`` records a reset boundary (a fresh
 session window) while older sessions stay stored and resumable; the
 inventory (id, label, timestamps, message/compaction counts) is what
-the dashboard and Telegram read. Elora keeps one JSON file per
+the dashboard and Telegram read. Rose keeps one JSON file per
 session id under ``02_Database/text-sessions/``; the Run 73 single
 file migrates on first save.
 

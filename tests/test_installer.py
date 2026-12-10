@@ -15,7 +15,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 class TestOneClickInstallerAndTray(unittest.TestCase):
     def test_installer_files_present_and_ps1_parses_cleanly(self):
         ps1 = REPO_ROOT / "scripts" / "install.ps1"
-        bat = REPO_ROOT / "Install_Elora.bat"
+        bat = REPO_ROOT / "Install_Rose.bat"
         self.assertTrue(ps1.is_file())
         self.assertTrue(bat.is_file())
         cmd = (
@@ -31,22 +31,22 @@ class TestOneClickInstallerAndTray(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
-    def test_ensure_elora_ico_generates_valid_icon(self):
-        from src.integrations.tray_icon import ensure_elora_ico
+    def test_ensure_rose_ico_generates_valid_icon(self):
+        from src.integrations.tray_icon import ensure_rose_ico
 
         with tempfile.TemporaryDirectory() as tmp:
-            out_ico = os.path.join(tmp, "elora.ico")
-            res = ensure_elora_ico(ico_path=out_ico)
+            out_ico = os.path.join(tmp, "rose.ico")
+            res = ensure_rose_ico(ico_path=out_ico)
             self.assertEqual(res, out_ico)
             self.assertTrue(os.path.isfile(out_ico))
             with Image.open(out_ico) as im:
                 self.assertEqual(im.format, "ICO")
 
     def test_tray_icon_respects_disable_env(self):
-        from src.integrations.tray_icon import EloraTrayIcon
+        from src.integrations.tray_icon import RoseTrayIcon
 
         with patch.dict(os.environ, {"ROSE_DISABLE_TRAY": "1"}):
-            tray = EloraTrayIcon("http://127.0.0.1:8765")
+            tray = RoseTrayIcon("http://127.0.0.1:8765")
             self.assertTrue(tray.is_disabled())
             self.assertFalse(tray.start())
             tray.stop()
@@ -71,14 +71,14 @@ class TestOneClickInstallerAndTray(unittest.TestCase):
     def test_shortcut_creation_targets_pythonw_tray(self):
         ps1 = REPO_ROOT / "scripts" / "install.ps1"
         with tempfile.TemporaryDirectory() as tmp:
-            lnk = Path(tmp) / "Elora AI.lnk"
-            ico = REPO_ROOT / "assets" / "elora-avatar.png"
-            # Source only helper functions (strip trailing Install-EloraMain call)
+            lnk = Path(tmp) / "Rose AI.lnk"
+            ico = REPO_ROOT / "assets" / "rose-avatar.png"
+            # Source only helper functions (strip trailing Install-RoseMain call)
             script = (
                 f"$src = Get-Content '{ps1}' -Raw; "
-                "$src = $src -replace '(?m)^Install-EloraMain\\s*$', ''; "
+                "$src = $src -replace '(?m)^Install-RoseMain\\s*$', ''; "
                 "Invoke-Expression $src; "
-                f"New-EloraShortcut '{lnk}' 'C:\\Python\\pythonw.exe' 'app.py --tray' '{REPO_ROOT}' '{ico}'; "
+                f"New-RoseShortcut '{lnk}' 'C:\\Python\\pythonw.exe' 'app.py --tray' '{REPO_ROOT}' '{ico}'; "
                 "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut('" + str(lnk) + "'); "
                 "Write-Output \"$($s.TargetPath)|$($s.Arguments)|$($s.WorkingDirectory)\""
             )

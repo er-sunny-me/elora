@@ -16,10 +16,10 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 function executionRequest<T>(path: string, body?: unknown) {
-  let token = sessionStorage.getItem("elora.execution.session");
+  let token = sessionStorage.getItem("rose.execution.session");
   if (!token) {
     token = crypto.randomUUID().replaceAll("-", "");
-    sessionStorage.setItem("elora.execution.session", token);
+    sessionStorage.setItem("rose.execution.session", token);
   }
   return requestJson<T>(path, {
     method: body === undefined ? "GET" : "POST",

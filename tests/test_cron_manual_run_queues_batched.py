@@ -4,7 +4,7 @@
 Run 95's badge sweep did one GET per job per 5s — chatty on a long
 job list. OpenClaw has no batched read at all (it has no per-job
 queue view in the first place — see Run 94), so this endpoint is
-Elora-only: ``get_all_manual_queues`` returns one map
+Rose-only: ``get_all_manual_queues`` returns one map
 ``{jobId: {jobId, runningRunId, queued: [...]}}`` with the same entry
 shape ``get_job_manual_queue`` returns for one job. Jobs with a
 firing or waiting run appear — a firing-only job shows with

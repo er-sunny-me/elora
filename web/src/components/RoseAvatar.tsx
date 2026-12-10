@@ -1,13 +1,13 @@
 import { useEffect, useRef } from "react";
 import type { AgentState } from "../types";
 
-interface EloraAvatarApi {
+interface RoseAvatarApi {
   setMode?: (mode: "idle" | "listen" | "talk" | "nap") => void;
   setMouth?: (value: number | null) => void;
   summon?: (show?: boolean) => void;
 }
 
-interface EloraAvatarProps {
+interface RoseAvatarProps {
   state: AgentState;
   speakerAmp: number;
   activeWorkers?: number;
@@ -17,21 +17,21 @@ interface EloraAvatarProps {
 
 const AVATAR_SRC =
   (window.location.port === "5173" ? "http://127.0.0.1:8765" : "") +
-  "/avatar-2d/Elora.html?transparent=1";
+  "/avatar-2d/Rose.html?transparent=1";
 
-export function EloraAvatar({
+export function RoseAvatar({
   state,
   speakerAmp,
   activeWorkers = 0,
   size = 188,
   interactive = true,
-}: EloraAvatarProps) {
+}: RoseAvatarProps) {
   const frameRef = useRef<HTMLIFrameElement | null>(null);
 
-  const getApi = (): EloraAvatarApi | null => {
+  const getApi = (): RoseAvatarApi | null => {
     try {
-      const w = frameRef.current?.contentWindow as (Window & { eloraAvatar?: EloraAvatarApi }) | null;
-      return w?.eloraAvatar || null;
+      const w = frameRef.current?.contentWindow as (Window & { roseAvatar?: RoseAvatarApi }) | null;
+      return w?.roseAvatar || null;
     } catch {
       return null;
     }
@@ -76,15 +76,15 @@ export function EloraAvatar({
 
   return (
     <div
-      className={`elora-avatar-shell ${ringClass}`}
+      className={`rose-avatar-shell ${ringClass}`}
       style={{ width: size, height: size }}
-      title="Elora 2D Interactive Avatar (tap to summon helpers)"
+      title="Rose 2D Interactive Avatar (tap to summon helpers)"
     >
       <iframe
         ref={frameRef}
         src={AVATAR_SRC}
         allowTransparency
-        title="Elora 2D Companion"
+        title="Rose 2D Companion"
         onLoad={() => {
           const api = getApi();
           if (!api) return;

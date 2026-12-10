@@ -91,7 +91,7 @@ class TestIsTopOfHourSchedule(unittest.TestCase):
         self.assertTrue(is_top_of_hour_schedule("cron", "00 9 * * *"))
 
     def test_cron_fixed_hour_counts_too(self):
-        # Elora deviation from OpenClaw (documented in cron_stagger.py):
+        # Rose deviation from OpenClaw (documented in cron_stagger.py):
         # "0 9 * * *" piles up at 09:00 exactly like "0 * * * *" does
         # every hour, so it gets the default window as well.
         self.assertTrue(is_top_of_hour_schedule("cron", "0 9 * * *"))

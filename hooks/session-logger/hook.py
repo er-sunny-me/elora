@@ -1,6 +1,6 @@
 """Bundled hook: session-logger (Run 71).
 
-OpenClaw's bundled ``command-logger`` hook, adapted for Elora: every
+OpenClaw's bundled ``command-logger`` hook, adapted for Rose: every
 session/message lifecycle event becomes one JSON line in
 ``<log_dir>/hooks.jsonl``. Only the event name, the mode, and text
 *lengths* are recorded — message bodies are never written to the log

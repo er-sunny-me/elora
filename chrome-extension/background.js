@@ -1,5 +1,5 @@
 const DEFAULT_WS_PORT = 8766;
-const GROUP_TITLE = "Elora Agent";
+const GROUP_TITLE = "Rose Agent";
 const GROUP_COLOR = "cyan";
 
 let ws = null;
@@ -22,7 +22,7 @@ function getWsUrl(callback) {
 function broadcastPopupState() {
   chrome.runtime.sendMessage(
     {
-      type: "elora_popup_state",
+      type: "rose_popup_state",
       connectionState,
       controlledCount: controlledTabs.size,
       activeAgentTabId,
@@ -140,9 +140,9 @@ function sendResult(requestId, result) {
   } catch (_e) {}
 }
 
-chrome.alarms.create("eloraKeepAlive", { periodInMinutes: 0.4 });
+chrome.alarms.create("roseKeepAlive", { periodInMinutes: 0.4 });
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === "eloraKeepAlive") {
+  if (alarm.name === "roseKeepAlive") {
     connectWs();
   }
 });
@@ -155,7 +155,7 @@ chrome.runtime.onStartup.addListener(() => {
   connectWs();
 });
 
-// Show "Controlled by Elora Agent" badge immediately whenever user switches onto an agent-controlled tab
+// Show "Controlled by Rose Agent" badge immediately whenever user switches onto an agent-controlled tab
 chrome.tabs.onActivated.addListener(({ tabId }) => {
   if (controlledTabs.has(tabId)) {
     const st = controlledTabs.get(tabId);
@@ -178,7 +178,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || typeof msg !== "object") return false;
-  if (msg.type === "elora_query_tab_badge") {
+  if (msg.type === "rose_query_tab_badge") {
     const tabId = sender && sender.tab ? sender.tab.id : null;
     if (tabId && controlledTabs.has(tabId)) {
       sendResponse(controlledTabs.get(tabId));
@@ -187,7 +187,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
     return true;
   }
-  if (msg.type === "elora_popup_get_state") {
+  if (msg.type === "rose_popup_get_state") {
     sendResponse({
       connectionState,
       controlledCount: controlledTabs.size,
@@ -195,7 +195,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     });
     return true;
   }
-  if (msg.type === "elora_popup_reconnect") {
+  if (msg.type === "rose_popup_reconnect") {
     backoffMs = 1000;
     if (ws) {
       try {
@@ -206,7 +206,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     sendResponse({ ok: true });
     return true;
   }
-  if (msg.type === "elora_popup_release") {
+  if (msg.type === "rose_popup_release") {
     releaseAllTabs().then((res) => sendResponse(res));
     return true;
   }
@@ -224,14 +224,14 @@ async function pushBadgeToTab(tabId, statusText = "Active", working = false) {
   controlledTabs.set(tabId, state);
   broadcastPopupState();
   try {
-    await chrome.tabs.sendMessage(tabId, { type: "elora_badge", state });
+    await chrome.tabs.sendMessage(tabId, { type: "rose_badge", state });
   } catch (_err) {
     try {
       await chrome.scripting.executeScript({
         target: { tabId },
         files: ["content_overlay.js"],
       });
-      await chrome.tabs.sendMessage(tabId, { type: "elora_badge", state });
+      await chrome.tabs.sendMessage(tabId, { type: "rose_badge", state });
     } catch (_e2) {}
   }
 }
@@ -280,7 +280,7 @@ async function releaseAllTabs() {
   const ids = Array.from(controlledTabs.keys());
   for (const tid of ids) {
     try {
-      await chrome.tabs.sendMessage(tid, { type: "elora_badge", state: { active: false } });
+      await chrome.tabs.sendMessage(tid, { type: "rose_badge", state: { active: false } });
     } catch (_e) {}
     try {
       await chrome.tabs.ungroup(tid);
@@ -444,11 +444,11 @@ async function runDomSnapshot(tabId, interactive = true) {
         let idx = 0;
         for (const el of nodes) {
           if (!isVisible(el)) continue;
-          if (el.closest("#elora-agent-control-host")) continue;
+          if (el.closest("#rose-agent-control-host")) continue;
           idx += 1;
           if (idx > 140) break;
           const refKey = `e${idx}`;
-          el.setAttribute("data-elora-ref", refKey);
+          el.setAttribute("data-rose-ref", refKey);
           const tag = el.tagName.toLowerCase();
           const role = el.getAttribute("role") || tag;
           const aria = (el.getAttribute("aria-label") || "").trim();
@@ -643,7 +643,7 @@ async function handleCommand(command, args) {
           if (sel && sel.toLowerCase() !== "body") {
             const ref = sel.startsWith("@") ? sel.slice(1) : sel;
             if (/^e\d+$/i.test(ref)) {
-              el = document.querySelector(`[data-elora-ref='${ref.toLowerCase()}']`) || el;
+              el = document.querySelector(`[data-rose-ref='${ref.toLowerCase()}']`) || el;
             } else {
               try {
                 el = document.querySelector(sel) || el;
@@ -690,7 +690,7 @@ async function handleCommand(command, args) {
           let el = null;
           const ref = rawTarget.startsWith("@") ? rawTarget.slice(1) : rawTarget;
           if (/^e\d+$/i.test(ref)) {
-            el = document.querySelector(`[data-elora-ref='${ref.toLowerCase()}']`);
+            el = document.querySelector(`[data-rose-ref='${ref.toLowerCase()}']`);
           }
           if (!el) {
             try {
@@ -701,7 +701,7 @@ async function handleCommand(command, args) {
             const ql = rawTarget.toLowerCase();
             const cands = Array.from(
               document.querySelectorAll("button, a, [role='button'], [role='link'], [role='tab'], input[type='submit'], input[type='button'], [contenteditable='true']")
-            ).filter((n) => isVisible(n) && !n.closest("#elora-agent-control-host"));
+            ).filter((n) => isVisible(n) && !n.closest("#rose-agent-control-host"));
             el =
               cands.find((n) => {
                 const label = `${n.getAttribute("aria-label") || ""} ${n.getAttribute("title") || ""} ${n.innerText || n.value || ""}`
@@ -775,7 +775,7 @@ async function handleCommand(command, args) {
           let el = null;
           const ref = rawTarget.startsWith("@") ? rawTarget.slice(1) : rawTarget;
           if (/^e\d+$/i.test(ref)) {
-            el = document.querySelector(`[data-elora-ref='${ref.toLowerCase()}']`);
+            el = document.querySelector(`[data-rose-ref='${ref.toLowerCase()}']`);
           }
           if (!el) {
             try {
@@ -786,7 +786,7 @@ async function handleCommand(command, args) {
             const ql = rawTarget.toLowerCase();
             const inputs = Array.from(
               document.querySelectorAll("input, textarea, [contenteditable='true'], [contenteditable=''], [role='textbox']")
-            ).filter((n) => isVisible(n) && !n.closest("#elora-agent-control-host"));
+            ).filter((n) => isVisible(n) && !n.closest("#rose-agent-control-host"));
             el =
               inputs.find((n) => {
                 const hay = [

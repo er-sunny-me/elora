@@ -6,7 +6,7 @@ events: [session:*, message:received, message:replied]
 
 # session-logger
 
-OpenClaw's bundled `command-logger` hook, adapted for Elora: every
+OpenClaw's bundled `command-logger` hook, adapted for Rose: every
 session/message lifecycle event becomes one JSON line in
 `<log_dir>/hooks.jsonl` (the registry's `log_dir`, passed via the hook
 context).

@@ -2512,7 +2512,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
   color: #34d399;
 }
 
-.elora-avatar-shell {
+.rose-avatar-shell {
   position: relative;
   border-radius: 16px;
   overflow: visible;
@@ -2523,14 +2523,14 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
   transition: filter 0.2s ease;
 }
 
-.elora-avatar-shell.is-live {
+.rose-avatar-shell.is-live {
   filter: drop-shadow(0 0 16px rgba(56, 189, 248, 0.45));
 }
 
-.elora-avatar-shell.is-speaking {
+.rose-avatar-shell.is-speaking {
   filter: drop-shadow(0 0 18px rgba(52, 211, 153, 0.55));
 }
 
-.elora-avatar-shell.is-acting {
+.rose-avatar-shell.is-acting {
   filter: drop-shadow(0 0 18px rgba(244, 63, 94, 0.55));
 }

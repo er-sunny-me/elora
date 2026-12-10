@@ -5,7 +5,7 @@ OpenClaw exposes no queue position at all — its ``enqueueRun``
 returns only ``{ok, enqueued, runId}`` and its ``queuedManualRuns``
 is an unordered ``Map<runId, Promise>`` — so a dashboard could never
 say where a queued run stands ("3 runs waiting" was the only thing
-the queue-full toast could say, hardcoded). Elora now answers it
+the queue-full toast could say, hardcoded). Rose now answers it
 three ways: the enqueue response carries ``queuePosition`` /
 ``runsAhead`` / ``queuedCount`` at admission, the run record carries
 the same three live (recomputed on every read while the run is

@@ -39,7 +39,7 @@ import {
   SpawnedWorkerStrip,
   countActiveWorkers,
 } from "./AgentSwarmView";
-import { EloraAvatar } from "./EloraAvatar";
+import { RoseAvatar } from "./RoseAvatar";
 import { JarvisOrb } from "./JarvisOrb";
 
 interface VoiceConsoleProps {
@@ -513,7 +513,7 @@ export function VoiceConsole({
       <div className="simple-chat-shell">
         <div className="simple-status-strip">
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <EloraAvatar
+            <RoseAvatar
               state={state}
               speakerAmp={speakerAmp}
               activeWorkers={activeWorkerCount}
@@ -605,7 +605,7 @@ export function VoiceConsole({
           {timelineItems.length === 0 ? (
             <div className="simple-empty-state">
               <div className="simple-empty-orb" />
-              <h3>Ask Elora anything</h3>
+              <h3>Ask Rose anything</h3>
               <p>
                 Talk via <strong>Live Voice</strong>, send a chat prompt, or spawn a{" "}
                 <strong>Multi-Agent Team</strong> &amp; watch every worker live.
@@ -854,7 +854,7 @@ export function VoiceConsole({
                   ? "Describe goal -> spawns Research, Coding, Testing & Judge agents..."
                   : composerMode === "multi_task"
                   ? "Describe parallel work -> spawns independent workers side-by-side..."
-                  : "Message Elora... quick task turant, bada task auto-delegate hoga"
+                  : "Message Rose... quick task turant, bada task auto-delegate hoga"
               }
             />
           <div className="composer-actions">
@@ -1014,9 +1014,9 @@ export function VoiceConsole({
               className="btn btn-ghost"
               style={{ padding: "2px 8px", fontSize: 10 }}
               onClick={() => setUse2dAvatar((v) => !v)}
-              title="Switch between interactive 2D Elora Puppet and Arc Orb"
+              title="Switch between interactive 2D Rose Puppet and Arc Orb"
             >
-              {use2dAvatar ? "2D Elora" : "HUD Orb"}
+              {use2dAvatar ? "2D Rose" : "HUD Orb"}
             </button>
             <span style={{ fontFamily: "var(--font-mono)", fontSize: 11, color: "#67e8f9" }}>
               CTRL+ALT+G
@@ -1026,7 +1026,7 @@ export function VoiceConsole({
 
         <div className="orb-stage">
           {use2dAvatar ? (
-            <EloraAvatar
+            <RoseAvatar
               state={state}
               speakerAmp={speakerAmp}
               activeWorkers={activeWorkerCount}

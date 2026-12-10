@@ -1,6 +1,6 @@
 """Context compaction (Run 72, NEW MANDATE — OpenClaw session compaction).
 
-OpenClaw's idea, in Elora's own Python: when the text-mode history
+OpenClaw's idea, in Rose's own Python: when the text-mode history
 (``RosePcBackend._text_history``) grows past an estimated-token budget,
 the older turns are replaced by one checkpoint summary, the recent
 messages stay verbatim, and ``session:compact:before`` /

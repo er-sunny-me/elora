@@ -39,10 +39,10 @@ class TestSecretEnvNames(unittest.TestCase):
 
 class TestBuildSandboxEnv(unittest.TestCase):
     def test_allowlist_passthrough_but_no_secrets(self):
-        with mock.patch.dict(os.environ, {"ELORA_TEST_FAKE_KEY": "leak-me"}, clear=False):
+        with mock.patch.dict(os.environ, {"ROSE_TEST_FAKE_KEY": "leak-me"}, clear=False):
             env, dropped = build_sandbox_env()
         self.assertIn("PATH", env)
-        self.assertNotIn("ELORA_TEST_FAKE_KEY", env)
+        self.assertNotIn("ROSE_TEST_FAKE_KEY", env)
         self.assertNotIn("GEMINI_API_KEY", env)
         self.assertNotIn("INCEPTION_API_KEY", env)
         self.assertEqual(dropped, [])
@@ -118,14 +118,14 @@ class TestSandboxRunner(unittest.TestCase):
     def test_secrets_never_reach_child(self):
         with mock.patch.dict(
             os.environ,
-            {"ELORA_TEST_FAKE_API_KEY": "leak-me-123", "ELORA_TEST_TOKEN": "tok-456"},
+            {"ROSE_TEST_FAKE_API_KEY": "leak-me-123", "ROSE_TEST_TOKEN": "tok-456"},
             clear=False,
         ):
             res = self.runner.run("env")
         self.assertTrue(res["ok"], res)
         self.assertNotIn("leak-me-123", res["stdout"])
         self.assertNotIn("tok-456", res["stdout"])
-        self.assertNotIn("ELORA_TEST_FAKE_API_KEY", res["stdout"])
+        self.assertNotIn("ROSE_TEST_FAKE_API_KEY", res["stdout"])
         self.assertIn("PATH=", res["stdout"])
 
     def test_extra_env_safe_passes_secret_dropped(self):

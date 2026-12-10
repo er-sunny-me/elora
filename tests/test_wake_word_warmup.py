@@ -8,7 +8,7 @@ was ALWAYS missed. Measured on the verified test set with immediate feed
 
 The fix mirrors reference openWakeWord, whose preprocessor fills its
 feature buffer with blank-data embeddings at construction and scores from
-the first frame: Elora now primes mel/feature buffers with silence
+the first frame: Rose now primes mel/feature buffers with silence
 embeddings at load and at reset(), and a trigger no longer wipes the
 buffers (the 3s cooldown already blocks a re-trigger from the phrase
 tail; the buffers flush themselves within 16 chunks < cooldown).
