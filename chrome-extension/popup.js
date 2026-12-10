@@ -12,19 +12,19 @@ function updateUI(st) {
   tabsCount.textContent = String(st.controlledCount || 0);
 }
 
-chrome.runtime.sendMessage({ type: "elora_popup_get_state" }, updateUI);
+chrome.runtime.sendMessage({ type: "rose_popup_get_state" }, updateUI);
 chrome.runtime.onMessage.addListener((msg) => {
-  if (msg && msg.type === "elora_popup_state") updateUI(msg);
+  if (msg && msg.type === "rose_popup_state") updateUI(msg);
 });
 
 reconnectBtn.addEventListener("click", () => {
-  chrome.runtime.sendMessage({ type: "elora_popup_reconnect" }, () => {
-    setTimeout(() => chrome.runtime.sendMessage({ type: "elora_popup_get_state" }, updateUI), 400);
+  chrome.runtime.sendMessage({ type: "rose_popup_reconnect" }, () => {
+    setTimeout(() => chrome.runtime.sendMessage({ type: "rose_popup_get_state" }, updateUI), 400);
   });
 });
 
 releaseBtn.addEventListener("click", () => {
-  chrome.runtime.sendMessage({ type: "elora_popup_release" }, () => {
-    chrome.runtime.sendMessage({ type: "elora_popup_get_state" }, updateUI);
+  chrome.runtime.sendMessage({ type: "rose_popup_release" }, () => {
+    chrome.runtime.sendMessage({ type: "rose_popup_get_state" }, updateUI);
   });
 });

@@ -1,4 +1,4 @@
-"""Bridge Elora's threaded HTTP handler to one long-lived async execution loop."""
+"""Bridge Rose's threaded HTTP handler to one long-lived async execution loop."""
 import asyncio
 import hashlib
 import json
@@ -13,7 +13,7 @@ from .workspace import WorkspaceTools
 
 
 def configuration(root, env):
-    path = Path(env.get("ELORA_EXECUTION_CONFIG") or Path(root) / "execution.json")
+    path = Path(env.get("ROSE_EXECUTION_CONFIG") or Path(root) / "execution.json")
     cfg = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
     if not isinstance(cfg, dict) or set(cfg) - {"limits", "profile", "models", "free_only", "decision_model", "checkpoints"}:
         raise ExecutionError("Invalid execution configuration")
@@ -26,7 +26,7 @@ def configuration(root, env):
     if type(free) is not bool:
         raise ExecutionError("free_only must be a JSON boolean")
     entries = [Model(**m) for m in cfg.get("models", [])]
-    local = env.get("ELORA_LOCAL_MODEL", "")
+    local = env.get("ROSE_LOCAL_MODEL", "")
     if local:
         entries.append(Model("ollama-local", "ollama", local, "http://127.0.0.1:11434/v1/chat/completions",
                              pricing="local", parallel=1))
@@ -56,7 +56,7 @@ class Service:
     def __init__(self, backend):
         from src.voice.gemini_live import ENV_PATH, parse_env_file
         self.env = {**os.environ, **parse_env_file(ENV_PATH)}
-        self.enabled = self.env.get("ELORA_EXECUTION_ENABLED", "1") != "0"
+        self.enabled = self.env.get("ROSE_EXECUTION_ENABLED", "1") != "0"
         self.error = ""
         self.loop = self.thread = self.engine = None
         self.owner = self.temporary = None
@@ -87,14 +87,14 @@ class Service:
 
             models = Models(entries, free, limits, key)
             self.engine = Engine(db_path, models,
-                                 WorkspaceTools(self.env.get("ELORA_EXECUTION_FILES") or root / "Execution Files", backend.controller),
+                                 WorkspaceTools(self.env.get("ROSE_EXECUTION_FILES") or root / "Execution Files", backend.controller),
                                  backend._broadcast, decision)
             self.loop = asyncio.new_event_loop()
-            self.thread = threading.Thread(target=self._run, daemon=True, name="EloraExecution")
+            self.thread = threading.Thread(target=self._run, daemon=True, name="RoseExecution")
             self.thread.start()
         except ImportError:
             self.enabled = False
-            self.error = "Install requirements.txt in the Elora virtual environment to enable graph execution."
+            self.error = "Install requirements.txt in the Rose virtual environment to enable graph execution."
             self.close()
         except (OSError, ValueError, TypeError, KeyError) as exc:
             self.enabled = False

@@ -10,7 +10,7 @@ events at all — its cron failures go to failure alerts
 service with a mutation-completion guard
 (``src/cron/mutation-completion.ts``: ``cron.add`` / ``cron.update`` /
 ``cron.remove``) plus config revisions — no hook is ever told a job
-was created, changed or removed. So all eight names are Elora's own,
+was created, changed or removed. So all eight names are Rose's own,
 in the ``family:thing:verb`` shape of the rest of KNOWN_EVENTS.
 
 One canonical home for the names and the payload discipline, shared

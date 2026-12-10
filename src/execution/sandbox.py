@@ -1,4 +1,4 @@
-"""Sandboxed command execution — OpenHands-style workspace isolation, Elora-sized.
+"""Sandboxed command execution — OpenHands-style workspace isolation, Rose-sized.
 
 Research (OpenHands local clone ``~/workspace/agent-refs/openhands``, MIT):
 ``docs/architecture.md`` is explicit that the Agent Canvas frontend does NOT
@@ -9,12 +9,12 @@ side models a sandbox as a created resource with a status lifecycle
 (``src/api/cloud/sandbox-service.types.ts``: ``V1SandboxInfo`` /
 ``V1SandboxStatus`` — STARTING / RUNNING / PAUSED / ERROR / MISSING).
 
-The gap in Elora: ``run_powershell`` runs agent-chosen commands directly on
+The gap in Rose: ``run_powershell`` runs agent-chosen commands directly on
 X's PC — full user privileges, the real workspace as cwd, the full process
 environment (API keys included), persistent terminal sessions, 90s+ timeouts.
 One generated command can read ``.env``, exfiltrate a key, or wipe files.
 
-Elora has no Docker runtime on X's PC, so this is the honest local
+Rose has no Docker runtime on X's PC, so this is the honest local
 equivalent: a guardrail layer, NOT a security boundary. Each run gets:
 
 * a fresh, empty working directory under a sandbox root (never the real
@@ -52,7 +52,7 @@ except ImportError:  # pragma: no cover - Windows
 
 # ---------------------------------------------------------------------------
 # Defaults (OpenHands' sandbox is a created resource with a lifecycle; ours
-# is one throwaway directory per run — same idea, Elora's scale).
+# is one throwaway directory per run — same idea, Rose's scale).
 # ---------------------------------------------------------------------------
 
 DEFAULT_TIMEOUT_SEC = 30

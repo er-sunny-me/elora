@@ -51,8 +51,8 @@ class _FakeOrchestrator:
 def _clean_env():
     return {
         "OPENROUTER_API_KEY": "", "OPENAI_API_KEY": "", "OPENCODE_API_KEY": "",
-        "ELORA_JUDGE_MODEL": "", "ELORA_OPENROUTER_MODEL": "",
-        "ELORA_OPENAI_MODEL": "", "ELORA_OPENCODE_MODEL": "",
+        "ROSE_JUDGE_MODEL": "", "ROSE_OPENROUTER_MODEL": "",
+        "ROSE_OPENAI_MODEL": "", "ROSE_OPENCODE_MODEL": "",
     }
 
 
@@ -83,7 +83,7 @@ class TestJudgeModelSelection(unittest.TestCase):
 
     def test_judge_env_model_override(self):
         fake = _FakeOrchestrator(avail={"openrouter": True})
-        env = _clean_env(); env["ELORA_OPENROUTER_MODEL"] = "openai/gpt-5"
+        env = _clean_env(); env["ROSE_OPENROUTER_MODEL"] = "openai/gpt-5"
         with patch.dict(os.environ, env):
             chosen = ModelManager(fake).select_model("judge", free_only=True)
         self.assertEqual(chosen["modelId"], "openai/gpt-5")

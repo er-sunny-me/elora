@@ -6,22 +6,22 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src.integrations.desktop_hud import DesktopHudController, EloraPuppetRenderer, build_desktop_hud_html
+from src.integrations.desktop_hud import DesktopHudController, RosePuppetRenderer, build_desktop_hud_html
 
 
 class TestDesktopHud(unittest.TestCase):
     def test_hud_html_embeds_2d_avatar_and_ports(self):
         html = build_desktop_hud_html(http_port=8765, ws_port=8766)
-        self.assertIn("/avatar-2d/Elora.html?transparent=1", html)
+        self.assertIn("/avatar-2d/Rose.html?transparent=1", html)
         self.assertIn("ws://127.0.0.1:8766", html)
-        self.assertIn("eloraAvatar", html)
+        self.assertIn("roseAvatar", html)
         self.assertIn("bottom-dock", html)
         self.assertIn("model-stage", html)
         self.assertIn("/api/chat", html)
 
     def test_native_puppet_renderer_produces_transparent_colorkey_frame(self):
-        inp = Path(__file__).resolve().parents[1] / "assets" / "avatar-2d" / "Elora.inp"
-        renderer = EloraPuppetRenderer(str(inp), width=160, height=150)
+        inp = Path(__file__).resolve().parents[1] / "assets" / "avatar-2d" / "Rose.inp"
+        renderer = RosePuppetRenderer(str(inp), width=160, height=150)
         rgb = renderer.render_colorkey_rgb()
         self.assertEqual(rgb.size, (160, 150))
         # Outer corner pixel is exact colorkey #010203 -> (1, 2, 3) for Win32 transparency
@@ -147,9 +147,9 @@ class TestDesktopHud(unittest.TestCase):
 
     def test_avatar_2d_files_present(self):
         root = Path(__file__).resolve().parents[1] / "assets" / "avatar-2d"
-        self.assertTrue((root / "Elora.html").is_file())
-        self.assertTrue((root / "Elora-preview.webp").is_file())
-        self.assertTrue((root / "Elora.inp").is_file())
+        self.assertTrue((root / "Rose.html").is_file())
+        self.assertTrue((root / "Rose-preview.webp").is_file())
+        self.assertTrue((root / "Rose.inp").is_file())
 
 
 if __name__ == "__main__":

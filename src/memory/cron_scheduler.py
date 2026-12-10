@@ -42,7 +42,7 @@ SKIPPED_OUTSIDE_ACTIVE_HOURS = "skipped_outside_active_hours"
 #: so existing imports keep working. OpenClaw has no cron hook events
 #: — its cron failures go to failure alerts (``src/cron/
 #: failure-notification-text.ts``) and webhooks (``cron:run-outcome-
-#: notice``) instead — so these names are Elora's own, in the same
+#: notice``) instead — so these names are Rose's own, in the same
 #: ``family:thing:verb`` shape as the rest of KNOWN_EVENTS. A hook may
 #: subscribe to any one of them, or to the ``cron:*`` family.
 #:
@@ -96,7 +96,7 @@ MAX_QUEUED_MANUAL_RUNS_PER_JOB = 3
 #: before giving up with reason ``"already-running"`` (Run 97).
 #: OpenClaw only waits and retries on its on-exit path (``runOnExit``
 #: waits for the active run with ``waitForCronJobRun``, then tries
-#: once more); Elora's queued worker does the same for every queued
+#: once more); Rose's queued worker does the same for every queued
 #: run — a "run now" the owner explicitly asked for should not die
 #: just because the scheduled occurrence fired a second earlier.
 #: 120s matches the agent tool's ``wait_for_manual_run`` timeout and
@@ -388,7 +388,7 @@ class PcCronScheduler:
         # Run 110 — the deferred time for a skipped one-shot, in
         # epoch ms. OpenClaw's earlierUserWindowRetry asks
         # firstCronActiveTimeInRange for the first active minute
-        # from now; Elora's window opens once a day, so the next
+        # from now; Rose's window opens once a day, so the next
         # opening is today at the start minute, or tomorrow's
         # (next_window_open). The wall time is converted to epoch
         # in the job's zone (wall_to_epoch_ms): a window that opens
@@ -603,7 +603,7 @@ class PcCronScheduler:
                         # Recovery never refunds a launch whose
                         # execution outcome may be unknown."), so a
                         # launch that never starts leaves no claim to
-                        # put back. Elora's poll claim already
+                        # put back. Rose's poll claim already
                         # disabled this one-shot before the race was
                         # lost, so without this the occurrence vanished
                         # (Run 80 limitation (81)'s sibling — Run 105
@@ -857,7 +857,7 @@ class PcCronScheduler:
                     # until the next poll retired it — and a manual run
                     # in that window could spend a (max+1)-th run.
                     # OpenClaw retires in the launch transaction
-                    # itself; Elora retires here, at the settle point,
+                    # itself; Rose retires here, at the settle point,
                     # which is the earliest moment the outcome is
                     # known. A job whose budget was raised while the
                     # retry was pending is not exhausted and stays
@@ -891,7 +891,7 @@ class PcCronScheduler:
         Run 104 — wait-and-retry (Run 91 limitation (69) fixed):
         OpenClaw only waits and retries on its on-exit path
         (``runOnExit`` waits for the active run with
-        ``waitForCronJobRun``, then tries once more); Elora's queued
+        ``waitForCronJobRun``, then tries once more); Rose's queued
         worker already does the same for every queued run (Run 97),
         and this path now does it too. A job already firing no
         longer means an instant ``"already-running"`` refusal: the
@@ -945,7 +945,7 @@ class PcCronScheduler:
         exposes no queue position at all — its ``enqueueRun`` returns
         only ``{ok, enqueued, runId}`` and its ``queuedManualRuns``
         is an unordered ``Map<runId, Promise>`` — so the dashboard
-        could never say where a queued run stands. Elora can: the
+        could never say where a queued run stands. Rose can: the
         records dict keeps admission order, so a queued run's
         position is its index among the same job's queued records.
         ``queuePosition`` is 1-based among the waiting runs;
@@ -1422,7 +1422,7 @@ class PcCronScheduler:
 
         The run was admitted minutes ago — the owner may have paused
         or deleted the job since. OpenClaw re-validates at activation
-        too (its run-queue commit), so Elora does the same: a job that
+        too (its run-queue commit), so Rose does the same: a job that
         is gone reports ``not_found``, a paused one ``disabled``, and
         neither ever reaches on_trigger. A job deleted between this
         re-read and the fire is the pre-existing delete race (Run 89
@@ -1433,7 +1433,7 @@ class PcCronScheduler:
         the scheduled occurrence firing while the owner (or the
         agent) asked for a manual run. OpenClaw only waits and
         retries on its on-exit path (``runOnExit`` waits for the
-        active run, then tries once more); Elora's worker waits for
+        active run, then tries once more); Rose's worker waits for
         every queued run (bounded by
         ``MANUAL_RUN_WAIT_FOR_IN_FLIGHT_SEC``), then re-validates
         and fires. A fire that outlasts the wait still ends as
@@ -1517,7 +1517,7 @@ class PcCronScheduler:
         Run 93 — per-job queueing, beyond OpenClaw: OpenClaw's
         preflight refuses a manual run while the same job is already
         running (``inspectManualRunPreflight`` → ``"already-running"``,
-        and its on-exit path only waits and retries); Elora queues it
+        and its on-exit path only waits and retries); Rose queues it
         instead. A repeat run admitted while the first is still firing
         waits in the queue and fires when the first finishes — the
         serial worker plus the in-flight guard in ``_fire_job`` make
@@ -1673,7 +1673,7 @@ class PcCronScheduler:
     ) -> Optional[Dict[str, Any]]:
         """Block until one queued manual run settles; its result dict.
 
-        OpenClaw's ``waitForManualRun`` returns a bool; Elora returns
+        OpenClaw's ``waitForManualRun`` returns a bool; Rose returns
         the run's result (the ``run_job_now`` shape) so a caller that
         waited — the agent tool — can report the outcome instead of
         just "settled". ``None`` means the wait timed out (the run is
@@ -1812,7 +1812,7 @@ class PcCronScheduler:
         # mirroring the success settle point in _fire_job (Run 107).
         # OpenClaw retires in the launch transaction itself, so a
         # failed final attempt never leaves the job enabled there
-        # either; Elora retires here, at the earliest moment the
+        # either; Rose retires here, at the earliest moment the
         # outcome is known. The retire is conditional — a job with
         # budget left, or an unlimited job, stays enabled for its
         # next occurrence, as it should.

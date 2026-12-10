@@ -283,7 +283,7 @@ class MacroRecorder:
             # Usually the very last click is on the dashboard "Stop Recording" button itself
             if trim_last_click and raw and raw[-1].get("kind") == "click":
                 last_win = str(raw[-1].get("windowTitle") or "").lower()
-                if "elora" in last_win or "rose" in last_win:
+                if "rose" in last_win or "rose" in last_win:
                     raw = raw[:-1]
             steps = coalesce_events(raw)
             name = self._active_name

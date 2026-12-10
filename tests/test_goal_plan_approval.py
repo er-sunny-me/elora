@@ -173,10 +173,10 @@ class TestApplyPlannedMoves(unittest.TestCase):
 
     def test_escape_paths_are_refused_move_by_move(self):
         registry = _make_registry(self.root)
-        outside = os.path.join(tempfile.gettempdir(), "elora-escape-test.txt")
+        outside = os.path.join(tempfile.gettempdir(), "rose-escape-test.txt")
         _write(outside, b"nope")
         moves = self._moves() + [
-            {"from": outside, "to": os.path.join(self.inbox, "documents", "elora-escape-test.txt"),
+            {"from": outside, "to": os.path.join(self.inbox, "documents", "rose-escape-test.txt"),
              "category": "documents"},
             {"from": os.path.join(self.inbox, "report.pdf"), "to": os.path.join(tempfile.gettempdir(), "stolen.pdf"),
              "category": "documents"},

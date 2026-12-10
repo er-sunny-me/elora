@@ -1,1 +1,1 @@
-"""Session-scoped parallel task execution for the Elora dashboard."""
+"""Session-scoped parallel task execution for the Rose dashboard."""

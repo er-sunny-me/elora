@@ -4,16 +4,16 @@ Open **Tasks → Agent execution**, enter `system status`, and choose **Run obje
 
 ## Installation and free inference
 
-Use Elora's existing virtual environment. The repository includes the built dashboard.
+Use Rose's existing virtual environment. The repository includes the built dashboard.
 
 ```powershell
 .\.venv\Scripts\python -m pip install -r requirements.txt
 .\.venv\Scripts\python app.py
 ```
 
-For local inference, run Ollama with a model already installed on your PC. Set `ELORA_LOCAL_MODEL` in the project's `.env` to the exact model name shown by `ollama list`. Restart Elora. A single shared local inference slot limits GPU memory use. [Ollama API](https://docs.ollama.com/openai)
+For local inference, run Ollama with a model already installed on your PC. Set `ROSE_LOCAL_MODEL` in the project's `.env` to the exact model name shown by `ollama list`. Restart Rose. A single shared local inference slot limits GPU memory use. [Ollama API](https://docs.ollama.com/openai)
 
-For multiple models, create `execution.json` in the Rose workspace shown on the dashboard, or point `ELORA_EXECUTION_CONFIG` to its full path. Replace the two model names below with IDs from your installation or provider account. The remote entry starts blocked by its unknown pricing.
+For multiple models, create `execution.json` in the Rose workspace shown on the dashboard, or point `ROSE_EXECUTION_CONFIG` to its full path. Replace the two model names below with IDs from your installation or provider account. The remote entry starts blocked by its unknown pricing.
 
 ```json
 {
@@ -43,9 +43,9 @@ For multiple models, create `execution.json` in the Rose workspace shown on the 
 
 For remote free inference, verify that the specific endpoint, account and model enforce a free quota without paid overflow. Set `pricing` to `free` and `free_until` to the last verified date in `YYYY-MM-DD` format. Recheck the entitlement before renewal. The engine enforces the local declaration. It has no access to the provider's billing contract. Use `local` only for on-device inference behind a loopback address. Explicit paid operation requires both `"free_only": false` and a model marked `"pricing": "paid"`. Unknown and expired entries stay blocked.
 
-Configure RPM and TPM for the quota allocated to Elora. Models with the same provider ID share that provider's strictest limits. A 429 activates a provider-wide cooldown. Unpinned workers may use another eligible provider. Pinned model-comparison workers keep their identities. OpenAI-compatible endpoints can serve Inception, Gemini text, OpenAI, OpenRouter, Groq, NVIDIA NIM, Ollama and custom deployments. For Anthropic Messages use `"protocol": "anthropic"`, `https://api.anthropic.com/v1/messages` and its key variable. Models must accept the selected protocol and output limit. Existing settings supply Gemini and Inception keys. [Gemini compatibility](https://ai.google.dev/gemini-api/docs/openai) · [Anthropic Messages](https://platform.claude.com/docs/en/api/messages/create)
+Configure RPM and TPM for the quota allocated to Rose. Models with the same provider ID share that provider's strictest limits. A 429 activates a provider-wide cooldown. Unpinned workers may use another eligible provider. Pinned model-comparison workers keep their identities. OpenAI-compatible endpoints can serve Inception, Gemini text, OpenAI, OpenRouter, Groq, NVIDIA NIM, Ollama and custom deployments. For Anthropic Messages use `"protocol": "anthropic"`, `https://api.anthropic.com/v1/messages` and its key variable. Models must accept the selected protocol and output limit. Existing settings supply Gemini and Inception keys. [Gemini compatibility](https://ai.google.dev/gemini-api/docs/openai) · [Anthropic Messages](https://platform.claude.com/docs/en/api/messages/create)
 
-Select `low_resource` for one agent and two tasks, or `performance` for four agents and six tasks. The dashboard can lower run-specific limits. The duration includes planning, dispatch and approval time in seconds. Setting `depth` to zero disables model-driven decomposition. The planner creates one generation of workers. Set `checkpoints` to false for a temporary database cleared on shutdown. Set `ELORA_EXECUTION_ENABLED=0` to disable the panel and engine. Restart after configuration changes.
+Select `low_resource` for one agent and two tasks, or `performance` for four agents and six tasks. The dashboard can lower run-specific limits. The duration includes planning, dispatch and approval time in seconds. Setting `depth` to zero disables model-driven decomposition. The planner creates one generation of workers. Set `checkpoints` to false for a temporary database cleared on shutdown. Set `ROSE_EXECUTION_ENABLED=0` to disable the panel and engine. Restart after configuration changes.
 
 ## Modes and examples
 
@@ -69,7 +69,7 @@ For a repeatable coding workflow, enter **Create and check a greeting function**
 ]
 ```
 
-The default file root is `Execution Files` under the Rose workspace. Point `ELORA_EXECUTION_FILES` to an authorized project directory to work there. Files use plain names under that root. Reading returns UTF-8 text and a SHA-256 digest. Updating an existing file requires its digest in `expected_sha256`. Writes use writer serialization, atomic create or replace, and readback. External editors do not participate in the engine's lock. The file limit is 32 KiB.
+The default file root is `Execution Files` under the Rose workspace. Point `ROSE_EXECUTION_FILES` to an authorized project directory to work there. Files use plain names under that root. Reading returns UTF-8 text and a SHA-256 digest. Updating an existing file requires its digest in `expected_sha256`. Writes use writer serialization, atomic create or replace, and readback. External editors do not participate in the engine's lock. The file limit is 32 KiB.
 
 ## API and events
 

@@ -1,6 +1,6 @@
 """Session persistence (Run 73, NEW MANDATE — OpenClaw session store).
 
-OpenClaw's idea, in Elora's own Python: the text-mode session
+OpenClaw's idea, in Rose's own Python: the text-mode session
 (history + compaction checkpoint) lives on disk, so a restart
 rebuilds context from the checkpoint plus the messages after it
 instead of starting empty. Writes are atomic (temp file + replace);

@@ -1,6 +1,6 @@
 """Lifecycle hooks (Run 71, NEW MANDATE #2 — OpenClaw internal hooks).
 
-OpenClaw's hooks system, in Elora's own Python: HOOK.md + hook.py folders
+OpenClaw's hooks system, in Rose's own Python: HOOK.md + hook.py folders
 discovered under ordered roots, family listeners first then exact
 listeners in registration order, a throwing handler caught + logged
 with later handlers still running, workspace hooks needing explicit
@@ -154,10 +154,10 @@ class TestRegistryDispatch(unittest.TestCase):
             seen.update(context)
             return {"ok": True}
 
-        reg = HookRegistry(dirs=[], log_dir="/tmp/elora-hooks-test")
+        reg = HookRegistry(dirs=[], log_dir="/tmp/rose-hooks-test")
         reg.register("ctx", ["session:start"], handle)
         reg.dispatch("session:start", {})
-        self.assertEqual(seen.get("log_dir"), "/tmp/elora-hooks-test")
+        self.assertEqual(seen.get("log_dir"), "/tmp/rose-hooks-test")
 
     def test_register_validates_name_events_and_arity(self):
         with self.assertRaises(ValueError):

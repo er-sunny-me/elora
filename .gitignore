@@ -5,6 +5,6 @@ __pycache__/
 *.pyc
 jarvis-wake-models.zip
 logs/
-assets/elora.ico
+assets/rose.ico
 web/node_modules/
 web/tsconfig.tsbuildinfo

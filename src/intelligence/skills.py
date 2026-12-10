@@ -1,5 +1,5 @@
-"""Agent skills for Elora — the OpenClaw / OpenHands SKILL.md system, in
-Elora's own Python architecture (Run 70, NEW MANDATE #1).
+"""Agent skills for Rose — the OpenClaw / OpenHands SKILL.md system, in
+Rose's own Python architecture (Run 70, NEW MANDATE #1).
 
 **Source + credit.** The format comes from the AgentSkills spec as both
 projects use it: OpenClaw's skill system (``docs/tools/skills.md`` in the
@@ -13,7 +13,7 @@ OpenHands' project skills (``.agents/skills/*/SKILL.md`` in the local clone
 applicable skill before changing that area"). Both projects are MIT-licensed;
 this is a from-scratch Python implementation of the documented format, not a
 copy of either codebase (OpenClaw's loader is TypeScript, OpenHands' skills
-are just the markdown files) — the adaptation decisions are Elora's own and
+are just the markdown files) — the adaptation decisions are Rose's own and
 are marked below.
 
 **What a skill is here.** A folder with a ``SKILL.md``: YAML frontmatter
@@ -23,7 +23,7 @@ body that teaches the agent the workflow for one kind of goal. The body may
 reference companion files (``references/...``) and may use ``{baseDir}`` for
 the skill folder path, as in OpenClaw.
 
-**How Elora uses it.** The planner consults the registry when a goal comes
+**How Rose uses it.** The planner consults the registry when a goal comes
 in (see ``goal_decomposer.py`` / ``planner.py``): the best-matching skill is
 recorded on the plan report, and on the LLM-decomposition path its body is
 included in the decomposition prompt, so the model follows the skill's
@@ -31,15 +31,15 @@ workflow — the same moment OpenClaw loads a skill into the agent's context.
 Template decompositions are fixed step sequences, so a matched skill there is
 recorded but does not rewrite the template (documented, not hidden).
 
-**Elora's own adaptations (where this differs from OpenClaw on purpose):**
+**Rose's own adaptations (where this differs from OpenClaw on purpose):**
 
 * Matching is deterministic and offline — keyword overlap over the skill's
   name (x3) and description (x1), exact skill-name mention ranks first.
-  OpenClaw lets the model decide; Elora has no model in this path, so the
+  OpenClaw lets the model decide; Rose has no model in this path, so the
   score is a measured number with a calibrated threshold, never a guess.
 * Frontmatter is parsed by a small YAML-subset parser (mappings by
   indentation, block sequences of scalars or mappings, flow lists/maps,
-  quoted strings, booleans, ``>``/``|`` block scalars). Elora has no PyYAML
+  quoted strings, booleans, ``>``/``|`` block scalars). Rose has no PyYAML
   dependency, so this parser IS the fallback OpenClaw documents ("YAML
   first; if that fails, a single-line-only parser") — a file it cannot
   parse is invalid, reported, and skipped. A nested block sequence
@@ -670,7 +670,7 @@ class SkillRegistry:
         """Lexical match score for one goal against one skill.
 
         Name tokens count x3, description tokens x1 (OpenClaw weights names
-        and descriptions over body text; Elora scores name over description
+        and descriptions over body text; Rose scores name over description
         the same way). A goal that names the skill outright scores 1.0 —
         exact names rank first. The score is the weighted hit count over a
         short-goal budget (3 + goal tokens): a goal that shares the skill's

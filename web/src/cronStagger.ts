@@ -10,8 +10,8 @@
 // "run exactly on schedule", floors negatives to 0, and rejects
 // non-numeric values; `DEFAULT_TOP_OF_HOUR_STAGGER_MS` is 5 minutes;
 // `resolveCronStaggerMs` prefers an explicit value over the default.
-// Elora's backend mirrors this in `src/memory/cron_stagger.py`
-// (`normalize_stagger_ms`, default 5 min) plus Elora's own guard:
+// Rose's backend mirrors this in `src/memory/cron_stagger.py`
+// (`normalize_stagger_ms`, default 5 min) plus Rose's own guard:
 // a window over 1 hour is refused as a probable seconds-vs-ms
 // mistake (`MAX_STAGGER_MS`). This module is the dashboard half of
 // the same contract, in minutes because a human types "5", not

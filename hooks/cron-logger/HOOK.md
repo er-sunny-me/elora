@@ -6,7 +6,7 @@ events: [cron:*]
 
 # cron-logger
 
-Elora's own cron lifecycle events (Run 85 — OpenClaw has no cron hook
+Rose's own cron lifecycle events (Run 85 — OpenClaw has no cron hook
 events; its cron failures go to failure alerts and webhooks instead;
 Run 86 added the CRUD events, Run 87 the outcome event): every
 triggered / skipped / retry / failed / created / updated / deleted /

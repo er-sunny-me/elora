@@ -10,19 +10,19 @@ SHA-256 hash of its job id (``resolveStableCronOffsetMs``), so the same
 job always fires at the same offset — restart-stable, and the dashboard
 can still show the exact next-run time.
 
-Elora had the retry half of this (Run 83: retry backoff staggered per
+Rose had the retry half of this (Run 83: retry backoff staggered per
 job) but recurring schedules still fired at the exact wall-clock minute
 (Run 83 limitation (38)): five daily 09:00 jobs all triggered at
-09:00:00 together. This module is the schedule half, adapted to Elora's
+09:00:00 together. This module is the schedule half, adapted to Rose's
 own schedule kinds:
 
 * The default window applies to any *recurring* schedule whose
   wall-clock minute is exactly 0 — a cron expression with minute field
   ``"0"``, or a daily ``"HH:00"``. OpenClaw's default only covers cron
-  expressions whose hour field has a wildcard (``0 * * * *``); Elora
+  expressions whose hour field has a wildcard (``0 * * * *``); Rose
   staggers ``0 9 * * *`` and daily ``09:00`` too, because the pile-up
   here is at the shared ``:00`` minute regardless of the hour pattern —
-  most Elora jobs are once-a-day wall-clock jobs, not hourly ones.
+  most Rose jobs are once-a-day wall-clock jobs, not hourly ones.
 * One-shot (``once``) and duration (``interval``) schedules never
   stagger: a one-shot has no recurring pile-up, and an interval has no
   wall-clock alignment to spread (same as OpenClaw's ``"at"`` kind).
@@ -98,7 +98,7 @@ def _is_top_of_hour_cron_expr(expr: str) -> bool:
     """True when a 5-field cron expression fires at minute 0, recurring.
 
     OpenClaw's ``isRecurringTopOfHourCronExpr`` also requires the hour
-    field to contain a wildcard; Elora drops that requirement (see the
+    field to contain a wildcard; Rose drops that requirement (see the
     module docstring): ``0 9 * * *`` piles up at 09:00 exactly like
     ``0 * * * *`` piles up every hour. The minute field must be exactly
     ``"0"`` — a list (``"0,30"``) or step (``"*/15"``) is not a single

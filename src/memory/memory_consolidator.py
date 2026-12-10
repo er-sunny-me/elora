@@ -95,7 +95,7 @@ def extract_preferences_and_reasons(text: str) -> Dict[str, Any]:
         m = re.search(pat, raw, re.IGNORECASE)
         if m:
             cand = m.group(1).strip()
-            if cand and cand.lower() not in ("kya", "rose", "elora"):
+            if cand and cand.lower() not in ("kya", "rose", "rose"):
                 out["name"] = cand
                 break
 

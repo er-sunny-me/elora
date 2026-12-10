@@ -1,5 +1,5 @@
 """Tests for Run 93 — per-job manual run queue (OpenClaw
-``inspectManualRunPreflight`` refuses ``already-running``; Elora
+``inspectManualRunPreflight`` refuses ``already-running``; Rose
 queues instead).
 
 A repeat manual run of a job that is already firing is admitted and

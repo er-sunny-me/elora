@@ -1,10 +1,10 @@
 <#
 .SYNOPSIS
-    One-Click Windows Installer for Elora AI Desktop Assistant.
+    One-Click Windows Installer for Rose AI Desktop Assistant.
 .DESCRIPTION
     Run directly from PowerShell (online):
-      irm https://raw.githubusercontent.com/er-sunny-me/elora/main/scripts/install.ps1 | iex
-    Or locally via Install_Elora.bat / scripts\install.ps1.
+      irm https://raw.githubusercontent.com/er-sunny-me/rose-pc/main/scripts/install.ps1 | iex
+    Or locally via Install_Rose.bat / scripts\install.ps1.
 #>
 [CmdletBinding()]
 param(
@@ -16,7 +16,7 @@ param(
 $ErrorActionPreference = "Stop"
 
 function Write-Step($msg) {
-    Write-Host "[Elora Setup] $msg" -ForegroundColor Cyan
+    Write-Host "[Rose Setup] $msg" -ForegroundColor Cyan
 }
 
 function Refresh-SessionPath {
@@ -83,8 +83,8 @@ function Ensure-Python {
 }
 
 function Ensure-RepoFiles([string]$targetDir) {
-    $repoUrl = "https://github.com/er-sunny-me/elora.git"
-    $zipUrl = "https://github.com/er-sunny-me/elora/archive/refs/heads/main.zip"
+    $repoUrl = "https://github.com/er-sunny-me/rose-pc.git"
+    $zipUrl = "https://github.com/er-sunny-me/rose-pc/archive/refs/heads/main.zip"
     if ((Test-Path (Join-Path $targetDir "app.py")) -and (Test-Path (Join-Path $targetDir "requirements.txt"))) {
         if (Test-Path (Join-Path $targetDir ".git")) {
             $gitCmd = Get-Command git -ErrorAction SilentlyContinue
@@ -116,8 +116,8 @@ function Ensure-RepoFiles([string]$targetDir) {
     }
 
     if ($gitCmd) {
-        Write-Step "Cloning Elora repository into $targetDir..."
-        $tmpClone = Join-Path ([IO.Path]::GetTempPath()) ("elora-clone-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
+        Write-Step "Cloning Rose repository into $targetDir..."
+        $tmpClone = Join-Path ([IO.Path]::GetTempPath()) ("rose-clone-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
         try {
             & $gitCmd.Source clone --depth 1 $repoUrl $tmpClone
             if ($LASTEXITCODE -ne 0) { throw "git clone failed ($LASTEXITCODE)" }
@@ -135,9 +135,9 @@ function Ensure-RepoFiles([string]$targetDir) {
             if (Test-Path $tmpClone) { Remove-Item -Recurse -Force $tmpClone -ErrorAction SilentlyContinue }
         }
     } else {
-        Write-Step "Downloading Elora ZIP package into $targetDir..."
-        $zipFile = Join-Path ([IO.Path]::GetTempPath()) ("elora-main-" + [Guid]::NewGuid().ToString("N").Substring(0, 8) + ".zip")
-        $extractDir = Join-Path ([IO.Path]::GetTempPath()) ("elora-ext-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
+        Write-Step "Downloading Rose ZIP package into $targetDir..."
+        $zipFile = Join-Path ([IO.Path]::GetTempPath()) ("rose-main-" + [Guid]::NewGuid().ToString("N").Substring(0, 8) + ".zip")
+        $extractDir = Join-Path ([IO.Path]::GetTempPath()) ("rose-ext-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
         try {
             Invoke-WebRequest -Uri $zipUrl -OutFile $zipFile -UseBasicParsing
             Expand-Archive -Path $zipFile -DestinationPath $extractDir -Force
@@ -154,7 +154,7 @@ function Ensure-RepoFiles([string]$targetDir) {
     }
 }
 
-function New-EloraShortcut([string]$lnkPath, [string]$targetExe, [string]$argsStr, [string]$workDir, [string]$iconPath) {
+function New-RoseShortcut([string]$lnkPath, [string]$targetExe, [string]$argsStr, [string]$workDir, [string]$iconPath) {
     $parent = Split-Path -Parent $lnkPath
     if ($parent -and -not (Test-Path $parent)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
     $ws = New-Object -ComObject WScript.Shell
@@ -162,16 +162,16 @@ function New-EloraShortcut([string]$lnkPath, [string]$targetExe, [string]$argsSt
     $sc.TargetPath = $targetExe
     $sc.Arguments = $argsStr
     $sc.WorkingDirectory = $workDir
-    $sc.Description = "Elora AI Desktop Assistant"
+    $sc.Description = "Rose AI Desktop Assistant"
     if ($iconPath -and (Test-Path $iconPath)) {
         $sc.IconLocation = "$iconPath,0"
     }
     $sc.Save()
 }
 
-function Install-EloraMain {
+function Install-RoseMain {
     $target = $InstallDir
-    if (-not $target -and $env:ELORA_INSTALL_DIR) { $target = $env:ELORA_INSTALL_DIR }
+    if (-not $target -and $env:ROSE_INSTALL_DIR) { $target = $env:ROSE_INSTALL_DIR }
     if (-not $target -and $PSScriptRoot) {
         $candRoot = Split-Path -Parent $PSScriptRoot
         if ((Test-Path (Join-Path $candRoot "app.py")) -and (Test-Path (Join-Path $candRoot "requirements.txt"))) {
@@ -179,11 +179,11 @@ function Install-EloraMain {
         }
     }
     if (-not $target) {
-        $target = Join-Path $env:LOCALAPPDATA "Elora"
+        $target = Join-Path $env:LOCALAPPDATA "Rose"
     }
 
-    $skipLaunch = $NoLaunch.IsPresent -or ($env:ELORA_NO_LAUNCH -eq "1")
-    $skipLnk = $SkipShortcut.IsPresent -or ($env:ELORA_SKIP_SHORTCUT -eq "1")
+    $skipLaunch = $NoLaunch.IsPresent -or ($env:ROSE_NO_LAUNCH -eq "1")
+    $skipLnk = $SkipShortcut.IsPresent -or ($env:ROSE_SKIP_SHORTCUT -eq "1")
 
     Write-Step "Target directory: $target"
     $pyCmd = Ensure-Python
@@ -231,11 +231,11 @@ function Install-EloraMain {
         Write-Step "Created .env template (add GEMINI_API_KEY in Settings on first launch)."
     }
 
-    Write-Step "Generating Elora desktop icon..."
+    Write-Step "Generating Rose desktop icon..."
     $icoPath = ""
     try {
         Push-Location $target
-        $icoOut = & $venvPython -c "from src.integrations.tray_icon import ensure_elora_ico; print(ensure_elora_ico() or '')"
+        $icoOut = & $venvPython -c "from src.integrations.tray_icon import ensure_rose_ico; print(ensure_rose_ico() or '')"
         if ($icoOut -and (Test-Path $icoOut.Trim())) {
             $icoPath = $icoOut.Trim()
         }
@@ -246,20 +246,20 @@ function Install-EloraMain {
 
     if (-not $skipLnk) {
         $launchExe = if (Test-Path $venvPythonW) { $venvPythonW } else { $venvPython }
-        $desktopLnk = Join-Path ([Environment]::GetFolderPath("Desktop")) "Elora AI.lnk"
-        $programsLnk = Join-Path ([Environment]::GetFolderPath("Programs")) "Elora AI.lnk"
-        New-EloraShortcut $desktopLnk $launchExe "app.py --tray" $target $icoPath
-        New-EloraShortcut $programsLnk $launchExe "app.py --tray" $target $icoPath
-        Write-Step "Created Desktop & Start Menu shortcut: Elora AI"
+        $desktopLnk = Join-Path ([Environment]::GetFolderPath("Desktop")) "Rose AI.lnk"
+        $programsLnk = Join-Path ([Environment]::GetFolderPath("Programs")) "Rose AI.lnk"
+        New-RoseShortcut $desktopLnk $launchExe "app.py --tray" $target $icoPath
+        New-RoseShortcut $programsLnk $launchExe "app.py --tray" $target $icoPath
+        Write-Step "Created Desktop & Start Menu shortcut: Rose AI"
     }
 
     Write-Host ""
-    Write-Host "Elora AI is installed cleanly at: $target" -ForegroundColor Green
+    Write-Host "Rose AI is installed cleanly at: $target" -ForegroundColor Green
     if (-not $skipLaunch) {
-        Write-Step "Launching Elora AI Desktop App (System Tray + Browser Dashboard)..."
+        Write-Step "Launching Rose AI Desktop App (System Tray + Browser Dashboard)..."
         $launchExe = if (Test-Path $venvPythonW) { $venvPythonW } else { $venvPython }
         Start-Process -FilePath $launchExe -ArgumentList "app.py --tray" -WorkingDirectory $target
     }
 }
 
-Install-EloraMain
+Install-RoseMain

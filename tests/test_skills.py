@@ -1,4 +1,4 @@
-"""Agent skills — the OpenClaw / OpenHands SKILL.md system in Elora
+"""Agent skills — the OpenClaw / OpenHands SKILL.md system in Rose
 (Run 70, NEW MANDATE #1).
 
 Tests the registry end to end: frontmatter parsing, discovery + precedence,

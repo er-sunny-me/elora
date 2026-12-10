@@ -561,13 +561,13 @@ export function useAgentSocket() {
           const msg = JSON.parse(String(evt.data));
           switch (msg.type) {
             case "execution_changed":
-              window.dispatchEvent(new Event("elora-execution-refresh"));
+              window.dispatchEvent(new Event("rose-execution-refresh"));
               break;
             case "tasks":
               setTasks(msg.tasks as TaskRun[]);
               break;
             case "snapshot":
-              window.dispatchEvent(new Event("elora-execution-refresh"));
+              window.dispatchEvent(new Event("rose-execution-refresh"));
               clientId.current = String(msg.clientId || "");
               applySnapshot(msg.snapshot as SnapshotPayload);
               break;

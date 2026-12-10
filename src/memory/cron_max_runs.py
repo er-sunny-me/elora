@@ -9,12 +9,12 @@ a counter (``job.state.pluginCommandRuns``), and the launch gate
 command schedule maxRuns exhausted"`` once ``count >= maxRuns`` — a
 terminal schedule is then retired (``retirePluginCommandJob`` disables
 it and drops its next run). OpenClaw only offers the budget to plugin
-command schedules; Elora generalizes it to every cron job, so any
+command schedules; Rose generalizes it to every cron job, so any
 reminder can be told "run at most N times, then stop by itself" —
-the same shape as Elora's one-shot (``once`` = a budget of 1 that the
+the same shape as Rose's one-shot (``once`` = a budget of 1 that the
 poll consumes at claim), now with an explicit, user-settable count.
 
-Elora's own semantics, adapted from that contract:
+Rose's own semantics, adapted from that contract:
 
 * ``max_runs`` is nullable: ``None`` = unlimited (the old behaviour,
   every pre-existing job stays unlimited). A supplied value must be

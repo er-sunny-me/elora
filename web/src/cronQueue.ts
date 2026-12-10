@@ -1,6 +1,6 @@
 // Run 95 — per-job manual-run queue badges (OpenClaw has no such
 // read at all: its queuedManualRuns map is keyed by run id with no
-// per-job view and no queue position — see Run 94. Elora goes beyond
+// per-job view and no queue position — see Run 94. Rose goes beyond
 // it: the dashboard polls the queue and shows a badge on every card
 // whose manual runs are firing or waiting, so a run enqueued by the
 // agent tool — not just the dashboard's own Run-now — is visible.

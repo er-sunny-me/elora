@@ -1,1 +1,1 @@
-"""Elora / Rose PC Agent package root."""
+"""Rose / Rose PC Agent package root."""

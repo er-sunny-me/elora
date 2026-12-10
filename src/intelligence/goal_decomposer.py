@@ -1,6 +1,6 @@
 """Goal -> steps decomposition for the multi-step planner (roadmap #3).
 
-Run 23 gave Elora a planner that runs caller-supplied steps; Run 24 wired
+Run 23 gave Rose a planner that runs caller-supplied steps; Run 24 wired
 its confidences into the calibration loop. Both still needed a human to
 write the steps. This module closes that gap: given a plain goal string it
 produces the ordered step descriptors a plan runs on.

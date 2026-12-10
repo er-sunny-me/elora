@@ -8,7 +8,7 @@
 // `maxRuns: z.number().int().min(1).max(100)`, the stored job keeps a
 // run counter, and the launch gate refuses with "maxRuns exhausted"
 // once the count reaches the budget, retiring the job (disabled, no
-// next run). Elora's backend mirrors this in
+// next run). Rose's backend mirrors this in
 // `src/memory/cron_max_runs.py` (`normalize_max_runs`, 1–100) and
 // generalizes it from plugin command schedules to every cron job.
 // This module is the dashboard half of the same contract: a plain

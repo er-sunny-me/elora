@@ -363,7 +363,7 @@ def can_schedule_reach_active_hours(
     """Can this schedule EVER fire inside the active-hours window?
 
     Creation-time guard (OpenClaw's ``canCronScheduleReachActiveHours``,
-    adapted to Elora's schedule kinds): refuse a job whose occurrences
+    adapted to Rose's schedule kinds): refuse a job whose occurrences
     can never land inside its window, instead of creating a job that
     silently never fires. Days (dom/mon/dow) only remove days, never add
     clock slots, so only the clock pattern matters.
@@ -1450,7 +1450,7 @@ class MemoryVectorStore:
         charge share one transaction (``src/cron/store/run-queue.
         worker.ts`` — "The guard, receipt activation, and monotonic
         charge share this transaction"), so a failed charge leaves
-        no claimed-but-unspent occurrence behind. Elora splits the
+        no claimed-but-unspent occurrence behind. Rose splits the
         claim (``poll_due_jobs`` advances ``next_run_at`` / disables
         a one-shot) from the spend (``_fire_job``), so when the
         spend itself fails — the store raised, the fire was refused
@@ -1533,7 +1533,7 @@ class MemoryVectorStore:
         run returns ``admissionDeferred: true`` with reason
         ``"active-hours"``, and ``src/cron/service/jobs-scheduling.
         ts`` ``earlierUserWindowRetry`` wakes the timer at the first
-        active minute, ``firstCronActiveTimeInRange``). Elora's
+        active minute, ``firstCronActiveTimeInRange``). Rose's
         one-shot used to be consumed by the poll claim itself
         (disabled in ``poll_due_jobs``), so an active-hours skip
         recorded the loss and the job never fired (Run 80
@@ -1669,9 +1669,9 @@ class MemoryVectorStore:
         the mutation goes through the mutation-completion guard
         (``src/cron/mutation-completion.ts``: ``cron.add`` /
         ``cron.update`` / ``cron.remove``) so one invocation keeps
-        only the effect its mutation owner accepted. Elora's own
-        patch, same idea, Elora's shape — no wholesale copy, the
-        validation and the reschedule rules below are Elora's:
+        only the effect its mutation owner accepted. Rose's own
+        patch, same idea, Rose's shape — no wholesale copy, the
+        validation and the reschedule rules below are Rose's:
 
         - Only the fields passed change; anything else keeps its
           stored value. ``None`` clears ``active_hours`` /

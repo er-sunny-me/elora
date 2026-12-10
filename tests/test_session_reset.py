@@ -1,17 +1,17 @@
 """Session auto-reset modes (Run 77, NEW MANDATE — OpenClaw session.reset).
 
-OpenClaw's idea, in Elora's own Python: ``session.reset`` (``docs/
+OpenClaw's idea, in Rose's own Python: ``session.reset`` (``docs/
 reference/session-management-compaction/schema.md`` + ``src/config/
 sessions/reset-policy.ts`` in the local OpenClaw clone, MIT-licensed)
 rolls a session over to a fresh ``sessionId`` on the next user message
 after a daily local-hour boundary (default 04:00) or an idle window —
-whichever went stale first. Elora's version, adapted to Elora's own
+whichever went stale first. Rose's version, adapted to Rose's own
 architecture (from-scratch Python, no OpenClaw code copied):
 
 - The decision is one pure function, ``evaluate_session_reset`` in
   ``src/intelligence/session_store.py``, over the stored session's
   ``createdAt`` (session start) and ``updatedAt`` (last user
-  interaction — Elora only persists on user turns, so no system event
+  interaction — Rose only persists on user turns, so no system event
   can extend freshness, which is OpenClaw's rule too).
 - The backend checks it only on a user message, before the turn is
   processed (dashboard Mercury/provider path, Telegram prompts) — the

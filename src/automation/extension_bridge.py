@@ -1,4 +1,4 @@
-"""WebSocket RPC bridge connecting Elora to the Chrome Extension (Elora AI Browser Bridge)."""
+"""WebSocket RPC bridge connecting Rose to the Chrome Extension (Rose AI Browser Bridge)."""
 import asyncio
 import json
 import threading

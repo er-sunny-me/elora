@@ -98,7 +98,7 @@ class TestIntelligenceSnapshots(unittest.TestCase):
         overview = {
             "userModel": {"name": "X"},
             "goals": [{"title": "ship"}],
-            "projects": [{"name": "elora"}],
+            "projects": [{"name": "rose"}],
             "codingSessions": [{"id": 1}],
             "knowledgeGraph": {"nodes": 3},
             "temporal": {"morning": True},
@@ -109,7 +109,7 @@ class TestIntelligenceSnapshots(unittest.TestCase):
             self.assertEqual(json.loads(Path(out["userModel"]).read_text(encoding="utf-8")), {"name": "X"})
             self.assertEqual(json.loads(Path(out["goals"]).read_text(encoding="utf-8")), [{"title": "ship"}])
             proj = json.loads(Path(out["projects"]).read_text(encoding="utf-8"))
-            self.assertEqual(proj["projects"], [{"name": "elora"}])
+            self.assertEqual(proj["projects"], [{"name": "rose"}])
             self.assertEqual(proj["codingSessions"], [{"id": 1}])
             self.assertEqual(json.loads(Path(out["temporal"]).read_text(encoding="utf-8"))["behaviourChanges"],
                          ["late nights"])
