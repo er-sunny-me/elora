@@ -402,9 +402,14 @@ export function App() {
     void refreshSessions();
   };
 
+  // Voice is "on" from the moment it starts connecting — keying
+  // only off liveConnected left the button reading "Start talking"
+  // during connect, inviting a second start click.
+  const voiceActive = liveConnected || state === "connecting";
+
   const handleToggleVoice = async () => {
     try {
-      if (liveConnected) {
+      if (voiceActive) {
         await stopLiveSession();
       } else {
         await startLiveSession();
@@ -716,7 +721,7 @@ export function App() {
         {onboardingBanner}
         {view === "home" && (
           <HomePage
-            liveConnected={liveConnected}
+            liveConnected={voiceActive}
             muted={muted}
             micAmp={micAmp}
             speakerAmp={speakerAmp}

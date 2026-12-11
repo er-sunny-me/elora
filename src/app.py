@@ -32,6 +32,7 @@ import websockets
 import src.automation.agent_caller as agent_caller
 from src.core.approval import needs_approval, sanitize_args
 from src.voice.audio_engine import PcAudioEngine, list_audio_devices
+from src.voice.audio_owner import client_role_from_path, dashboard_clients, pick_audio_owner
 from src.automation.browser_provider import BrowserProvider
 from src.automation.extension_bridge import ChromeExtensionBridge
 from src.memory.cron_events import (
@@ -542,7 +543,29 @@ class RosePcBackend:
 
         self._ws_loop: Optional[asyncio.AbstractEventLoop] = None
         self._ws_clients: Set[Any] = set()
+        # Role per WS client: "dashboard" (a real tab with a mic) or
+        # "hud" (the floating Rose widget / HUD page — no mic, never
+        # owns audio). Before this, owner selection picked an
+        # arbitrary client from the set, so the always-on HUD could
+        # become audio owner: the dashboard then never opened its
+        # browser mic and Gemini heard nothing (11 Dec report).
+        self._ws_client_roles: Dict[Any, str] = {}
         self._audio_owner = None
+        # Session-scoped PC-audio override (auto-resume / HUD toggle):
+        # those starts must use the PC mic+speakers even when the
+        # Settings toggles are off, WITHOUT flipping the persisted
+        # settings — the old in-memory flip leaked into settings.json
+        # on the next save (e.g. the home model picker), silently
+        # switching X's input from the browser mic (AEC/NS/AGC) to
+        # the raw PC mic for good. Cleared when the session stops.
+        self._session_pc_audio = False
+        # Mic diagnostics for "Gemini sun nahi raha" reports: frames
+        # routed to Gemini vs dropped, peak level seen. Logged every
+        # ~10s while live (see _note_mic_frame).
+        self._mic_frames_sent = 0
+        self._mic_frames_dropped = 0
+        self._mic_peak_level = 0.0
+        self._mic_diag_last_log = 0.0
         self._local_speaker_failed = False
         self._running = True
 
@@ -1450,7 +1473,7 @@ class RosePcBackend:
         def on_audio(pcm24k: bytes):
             if self.state not in ("acting", "speaking"):
                 self._set_state("speaking", "Rose is speaking...")
-            if self.settings.local_speaker_playback or self._local_mic_active():
+            if self._speaker_wanted() or self._local_mic_active():
                 # PC speakers: no-op while the engine isn't running, so a
                 # failed start degrades to browser-only audio. In PC-mic
                 # mode her voice always goes to the speakers, even if
@@ -1598,6 +1621,7 @@ class RosePcBackend:
         trigger is handed to a short-lived thread.
         """
         if self.state not in ("idle", "error"):
+            self._note_mic_frame(pcm, sent=True)
             self.live_client.send_audio_threadsafe(pcm)
             return
         if not self.settings.wake_word_enabled or not self._wake_armed or self.muted:
@@ -1781,18 +1805,100 @@ class RosePcBackend:
         )
         return True
 
+    def _mic_input_wanted(self) -> bool:
+        """PC mic as session input: the Settings opt-in, or this
+        session's PC-audio override (auto-resume / HUD start)."""
+        return bool(self.settings.local_mic_input or self._session_pc_audio)
+
+    def _speaker_wanted(self) -> bool:
+        """PC speakers for Rose's voice: Settings opt-in or override."""
+        return bool(self.settings.local_speaker_playback or self._session_pc_audio)
+
+    def _dashboard_clients(self) -> List[Any]:
+        """Connected clients that can own audio (real dashboard tabs).
+        The HUD widget/page connects over the same WS but has no mic,
+        so it must never be picked as audio owner."""
+        return dashboard_clients(self._ws_clients, self._ws_client_roles)
+
+    def _pick_audio_owner(self, client_id=None):
+        """The dashboard tab that owns this session's audio, or None
+        for a headless PC-audio start (see src/voice/audio_owner.py)."""
+        return pick_audio_owner(self._ws_clients, self._ws_client_roles, client_id)
+
+    def _adopt_audio_owner_if_needed(self, ws) -> None:
+        """A dashboard tab just connected while a session is live but
+        nobody (usable) owns its audio — e.g. voice auto-resumed
+        headless and the PC mic failed, so the fallback "browser mic
+        only" had no tab to run in and Gemini heard nothing while
+        the UI showed Stop. Hand ownership to this tab; its
+        ownsAudio effect then opens the browser mic if the PC mic
+        is not feeding the session."""
+        with self._lock:
+            if self.state in ("idle", "error"):
+                return
+            owner = self._audio_owner
+            if owner is not None and owner in self._ws_clients \
+                    and self._ws_client_roles.get(owner, "dashboard") == "dashboard":
+                return
+            self._audio_owner = ws
+        self._append_log(
+            "System",
+            "Dashboard tab adopted the live voice session's audio.",
+            kind="system",
+        )
+        self._broadcast_state()
+
+    def _note_mic_frame(self, pcm: bytes, sent: bool) -> None:
+        """Count mic frames routed to Gemini vs dropped, track peak
+        level, and log a one-line diagnostic every ~10s while live —
+        so the next "sun nahi raha" report can be pinpointed from
+        the log (no frames = mic path dead; frames + near-zero peak
+        = wrong/quiet device; drops = gate/mute/owner)."""
+        if sent:
+            self._mic_frames_sent += 1
+            try:
+                import array as _array
+
+                samples = _array.array("h")
+                samples.frombytes(pcm[: len(pcm) - (len(pcm) % 2)])
+                if samples:
+                    peak = max(abs(s) for s in samples) / 32768.0
+                    if peak > self._mic_peak_level:
+                        self._mic_peak_level = peak
+            except Exception:
+                pass
+        else:
+            self._mic_frames_dropped += 1
+        now = time.monotonic()
+        if now - self._mic_diag_last_log >= 10.0 and self.state not in ("idle", "error"):
+            self._mic_diag_last_log = now
+            client = self.live_client
+            logger.info(
+                "voice diag: state=%s input=%s muted=%s frames_to_gemini=%d "
+                "dropped=%d peak=%.3f gemini_sent=%d gemini_dropped=%d",
+                self.state,
+                "pc_mic" if self._local_mic_active() else "browser_mic",
+                self.muted,
+                self._mic_frames_sent,
+                self._mic_frames_dropped,
+                self._mic_peak_level,
+                getattr(client, "audio_frames_sent", -1),
+                getattr(client, "audio_frames_dropped", -1),
+            )
+            self._mic_peak_level = 0.0
+
     def _local_mic_active(self) -> bool:
-        """True only while the PC mic is actually feeding Gemini — the
-        setting is on AND the input stream is open AND a session is
-        live. The state guard matters since Run 16: while idle the
-        same input stream is open for wake-word listening, and that
-        must NOT read as a live input (the dashboard would otherwise
-        think the PC mic owns the session and suppress browser audio).
-        The dashboard uses this to stop sending browser-mic PCM
-        (exactly one live input) and to take its mic meter from the
-        backend engine."""
+        """True only while the PC mic is actually feeding Gemini — PC
+        mic wanted (Settings or session override) AND the input
+        stream is open AND a session is live. The state guard matters
+        since Run 16: while idle the same input stream is open for
+        wake-word listening, and that must NOT read as a live input
+        (the dashboard would otherwise think the PC mic owns the
+        session and suppress browser audio). The dashboard uses this
+        to stop sending browser-mic PCM (exactly one live input) and
+        to take its mic meter from the backend engine."""
         return bool(
-            self.settings.local_mic_input
+            self._mic_input_wanted()
             and self.state not in ("idle", "error")
             and self.audio_engine._running
             and self.audio_engine._in_stream is not None
@@ -1811,7 +1917,7 @@ class RosePcBackend:
         counts the mic mode as speaker-active too.
         """
         return bool(
-            (self.settings.local_speaker_playback or self._local_mic_active())
+            (self._speaker_wanted() or self._local_mic_active())
             and self.audio_engine._running
             and self.audio_engine._out_stream is not None
         )
@@ -1830,7 +1936,7 @@ class RosePcBackend:
         # would end up with no output stream. Stop first, then open
         # in the mode the session asks for.
         self.audio_engine.stop()
-        if self.settings.local_mic_input:
+        if self._mic_input_wanted():
             try:
                 self.audio_engine.start(self.settings.input_device, self.settings.output_device)
                 self._append_log(
@@ -1841,7 +1947,7 @@ class RosePcBackend:
                 return "pc_mic"
             except Exception as e:
                 self._append_log("System", f"PC mic unavailable ({e}) — browser mic only.", kind="system")
-        if self.settings.local_speaker_playback:
+        if self._speaker_wanted():
             try:
                 self.audio_engine.start_output(self.settings.output_device)
                 self._append_log(
@@ -2070,6 +2176,7 @@ class RosePcBackend:
                     stale.append(ws)
             for ws in stale:
                 self._ws_clients.discard(ws)
+                self._ws_client_roles.pop(ws, None)
 
         try:
             asyncio.run_coroutine_threadsafe(_send_all(), loop)
@@ -3030,9 +3137,8 @@ class RosePcBackend:
                 "Voice was on before restart — auto-starting voice session.",
                 kind="system",
             )
-            with self._lock:
-                self.settings.local_mic_input = True
-                self.settings.local_speaker_playback = True
+            # allow_pc_audio = session-scoped PC mic+speakers; the
+            # persisted Settings toggles stay exactly as X left them.
             result = self.start_session(allow_pc_audio=True)
             if not result.get("ok"):
                 # One retry: mic/speaker can still be busy right after
@@ -3056,9 +3162,9 @@ class RosePcBackend:
 
     def _start_session_locked(self, client_id, allow_pc_audio: bool = False) -> Dict[str, Any]:
         self._refresh_env_settings()
-        clients = list(self._ws_clients)
-        owner = (clients[-1] if client_id is None and clients else
-                 next((ws for ws in clients if str(ws.id) == client_id), None))
+        # Dashboard tabs only — the HUD widget shares this WS server
+        # but has no mic; picking it as owner starved the session.
+        owner = self._pick_audio_owner(client_id)
         if owner is None and not allow_pc_audio:
             return {"ok": False, "error": "Start Live from a connected dashboard tab."}
         if self.state not in ("idle", "error") or (self._session_thread and self._session_thread.is_alive()):
@@ -3072,13 +3178,36 @@ class RosePcBackend:
             return {"ok": False, "error": msg}
 
         self._audio_owner = owner
+        self._session_pc_audio = bool(allow_pc_audio)
+        # An explicit start means "I want to talk": a mute left over
+        # from an earlier session must not silently carry into this
+        # one (it did — muted persisted across stop/start).
+        if self.muted:
+            self.muted = False
+            self.audio_engine.set_muted(False)
+            self._append_log("System", "Mic unmuted for the new voice session.", kind="system")
+        self._mic_frames_sent = 0
+        self._mic_frames_dropped = 0
+        self._mic_peak_level = 0.0
+        self._mic_diag_last_log = time.monotonic()
         self._new_voice_request()
         self.controller.reset_active_skills()
         self._local_speaker_failed = False
         self._set_state("connecting", "Connecting to Gemini Live...")
         audio_mode = self._start_audio_engine()
-        if audio_mode == "browser":
-            self._append_log("System", "Web Browser Audio mode active.", kind="system")
+        # One explicit line naming the input path that actually won,
+        # so a "sun nahi raha" report is answerable from the log.
+        if audio_mode == "pc_mic":
+            input_desc = f"PC mic ({self.audio_engine.active_input_label})"
+        elif owner is not None:
+            input_desc = "browser mic (dashboard tab)"
+        else:
+            input_desc = "NONE yet — open the dashboard so its browser mic can take over"
+        self._append_log(
+            "System",
+            f"Voice input: {input_desc}.",
+            kind="system",
+        )
         self._broadcast_state()
 
         def run_loop():
@@ -3116,6 +3245,7 @@ class RosePcBackend:
                 return {"ok": True, "stopping": True}
         self._set_voice_resume(False)
         self._audio_owner = None
+        self._session_pc_audio = False
         self._reset_stream_logs()
         self._stop_after_turn = False
         if self._stop_timer:
@@ -3142,14 +3272,13 @@ class RosePcBackend:
     def toggle_voice_from_hud(self) -> Dict[str, Any]:
         """Toggle Voice Mode ON/OFF directly from the floating 2D Rose HUD.
 
-        Always enables PC mic + local speakers so clicking Voice ON on the
-        desktop HUD works immediately without needing browser mic permission.
+        Uses PC mic + local speakers for this session only
+        (allow_pc_audio) so clicking Voice ON on the desktop HUD
+        works immediately without browser mic permission — the
+        persisted Settings toggles are not flipped.
         """
         if self.state not in ("idle", "error"):
             return self.stop_session()
-        with self._lock:
-            self.settings.local_mic_input = True
-            self.settings.local_speaker_playback = True
         return self.start_session(allow_pc_audio=True)
 
     def toggle_mute(self) -> Dict[str, Any]:
@@ -4987,9 +5116,17 @@ async def _run_ws_server(backend: RosePcBackend) -> None:
         except Exception:
             origin_hdr = ""
         is_extension = origin_hdr.startswith("chrome-extension://")
+        # The floating HUD (widget + HUD page) shares this server but
+        # has no mic: it connects with ?client=hud so it is never
+        # picked as audio owner and its reconnects never stop voice.
+        req_path = str(getattr(getattr(ws, "request", None), "path", "") or "")
+        client_role = client_role_from_path(req_path)
         if not is_extension:
             with backend._lock:
                 backend._ws_clients.add(ws)
+                backend._ws_client_roles[ws] = client_role
+            if client_role == "dashboard":
+                backend._adopt_audio_owner_if_needed(ws)
         try:
             if not is_extension:
                 # get_snapshot() does DB queries, profile/audio-device
@@ -5003,7 +5140,12 @@ async def _run_ws_server(backend: RosePcBackend) -> None:
                     if is_extension:
                         continue
                     if backend._browser_audio_allowed(ws):
+                        backend._note_mic_frame(bytes(raw), sent=True)
                         backend.live_client.send_audio_threadsafe(bytes(raw))
+                    elif backend.state not in ("idle", "error"):
+                        # Live session but this tab's PCM was refused
+                        # (not owner / muted / PC mic owns input).
+                        backend._note_mic_frame(bytes(raw), sent=False)
                     elif (
                         backend.state in ("idle", "error")
                         and backend.settings.wake_word_enabled
@@ -5026,6 +5168,7 @@ async def _run_ws_server(backend: RosePcBackend) -> None:
                         is_extension = True
                         with backend._lock:
                             backend._ws_clients.discard(ws)
+                            backend._ws_client_roles.pop(ws, None)
                         backend.extension_bridge.attach(ws, backend._ws_loop, msg)
                         await ws.send(json.dumps({"type": "extension_ack", "ok": True}))
                     else:
@@ -5050,8 +5193,18 @@ async def _run_ws_server(backend: RosePcBackend) -> None:
             else:
                 with backend._lock:
                     backend._ws_clients.discard(ws)
+                    backend._ws_client_roles.pop(ws, None)
                     if backend._audio_owner is ws:
-                        backend.stop_session()
+                        if backend._local_mic_active():
+                            # PC mic feeds the session — the tab was
+                            # only watching. Keep voice alive headless;
+                            # the next dashboard tab adopts ownership.
+                            backend._audio_owner = None
+                            backend._broadcast_state()
+                        else:
+                            # Browser mic was the input; its tab is
+                            # gone, so the session has no ears left.
+                            backend.stop_session()
 
     ws_origins = [
         *dashboard_origins(backend.http_port),

@@ -395,6 +395,11 @@ class GeminiLivePcClient:
         self.on_tool_call: Optional[Callable[[str, Dict[str, Any]], Dict[str, Any]]] = None
         self.on_error: Optional[Callable[[str], None]] = None
         self._retry_stop = None
+        # Mic-frame diagnostics (read by the backend's voice diag
+        # log): frames handed to the socket vs silently dropped
+        # (not connected yet / send slots full).
+        self.audio_frames_sent = 0
+        self.audio_frames_dropped = 0
         self._media_slots = threading.BoundedSemaphore(8)
         self._video_slots = threading.BoundedSemaphore(2)
         self._send_lock: Optional[asyncio.Lock] = None
@@ -487,6 +492,8 @@ SAFETY & MEMORY:
         self._loop = asyncio.get_running_loop()
         self._stop_requested = False
         self._setup_complete = False
+        self.audio_frames_sent = 0
+        self.audio_frames_dropped = 0
 
         key = settings.api_key.strip()
         if not key:
@@ -698,7 +705,10 @@ SAFETY & MEMORY:
 
     def send_audio_threadsafe(self, pcm16k: bytes) -> None:
         if not self.is_connected or not self._loop or not pcm16k:
+            if pcm16k:
+                self.audio_frames_dropped += 1
             return
+        self.audio_frames_sent += 1
         payload = {
             "realtimeInput": {
                 "audio": {
@@ -753,6 +763,8 @@ SAFETY & MEMORY:
         # Keep audio and video slot pools separate so live mic traffic never drops explicit screenshots.
         slot_pool = self._video_slots if video else (self._media_slots if media else None)
         if slot_pool is not None and not slot_pool.acquire(blocking=False):
+            if media:
+                self.audio_frames_dropped += 1
             return
         send = _send()
         try:

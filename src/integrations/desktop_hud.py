@@ -437,7 +437,7 @@ def build_desktop_hud_html(http_port: int, ws_port: int) -> str:
     if (!t) return; i.value = ""; await postJson("/api/chat", {{ text: t }});
   }}
   function connectWs() {{
-    const ws = new WebSocket("ws://127.0.0.1:{ws_port}");
+    const ws = new WebSocket("ws://127.0.0.1:{ws_port}/?client=hud");
     ws.onmessage = (e) => {{
       if (typeof e.data !== "string") return;
       try {{
@@ -483,7 +483,8 @@ def run_standalone_widget(http_port: int, ws_port: int, inp_path: str) -> None:
     def ws_reader() -> None:
         from websockets.sync.client import connect
 
-        uri = f"ws://127.0.0.1:{ws_port}"
+        # ?client=hud: no mic here — never audio owner (see app.py).
+        uri = f"ws://127.0.0.1:{ws_port}/?client=hud"
         ws_origin = f"http://127.0.0.1:{http_port}"
         while not shared["stop"]:
             try:

@@ -67,11 +67,23 @@ class TestDesktopHud(unittest.TestCase):
                     b = RosePcBackend()
                     try:
                         b.settings.local_mic_input = False
+                        b.settings.local_speaker_playback = False
+                        # Test key only; never let env overrides put a
+                        # real key back (same guard as local-mic tests).
+                        b._refresh_env_settings = lambda: None
+                        b.settings.api_key = "test-key"
                         with patch.object(b.live_client, "run_session", new=AsyncMock()):
                             with patch.object(b, "_start_audio_engine", return_value="pc_mic"):
                                 res = b.toggle_voice_from_hud()
-                                self.assertTrue(b.settings.local_mic_input)
-                                self.assertTrue(b.settings.local_speaker_playback)
+                                # Session-scoped PC audio only: the
+                                # persisted Settings toggles must NOT
+                                # flip (the old flip leaked into
+                                # settings.json on the next save).
+                                self.assertFalse(b.settings.local_mic_input)
+                                self.assertFalse(b.settings.local_speaker_playback)
+                                self.assertTrue(b._session_pc_audio)
+                                self.assertTrue(b._mic_input_wanted())
+                                self.assertTrue(b._speaker_wanted())
                                 self.assertTrue(res["ok"], res)
                                 # Calling toggle again turns Voice Mode OFF cleanly
                                 res2 = b.toggle_voice_from_hud()

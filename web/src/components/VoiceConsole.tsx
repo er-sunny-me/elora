@@ -103,7 +103,10 @@ export function VoiceConsole({
   const [simpleFilter, setSimpleFilter] = useState<"all" | "chat" | "agents" | "commands">("all");
   const simpleEndRef = useRef<HTMLDivElement | null>(null);
 
-  const isActive = state !== "idle" && state !== "error";
+  // Voice-session activity only: a text task also sets state to
+  // "acting", and keying off state alone made the Live button read
+  // "Stop" (and stop the task) when no voice session existed.
+  const isActive = liveConnected || state === "connecting";
   const maRuns = multiAgent?.runs || [];
   const activeWorkerCount = countActiveWorkers(maRuns);
   const openExternalAgents = (pcAgents || []).filter((a) => a.installed && a.currentlyOpen);
