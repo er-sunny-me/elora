@@ -453,6 +453,18 @@ PC_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
         "parameters": {"type": "OBJECT", "properties": {}},
     },
     {
+        "name": "power_control",
+        "description": "PC power by voice: action='sleep' puts the PC to sleep now. action='shutdown' or 'restart' schedules it after delaySeconds (default 30) so the user can cancel — always tell the user the delay and that saying 'cancel' stops it. action='cancel' aborts a pending shutdown/restart. Shutdown/restart always need user approval.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "action": {"type": "STRING", "description": "sleep, shutdown, restart, or cancel"},
+                "delaySeconds": {"type": "NUMBER", "description": "For shutdown/restart: seconds before it happens (default 30, min 5, max 3600)"},
+            },
+            "required": ["action"],
+        },
+    },
+    {
         "name": "wait_seconds",
         "description": "Wait 0.5 to 15 seconds for an app, webpage, or AI reply (like ChatGPT generating) to finish loading, then inspect the updated screen. Call repeatedly until generation completes before answering.",
         "parameters": {
@@ -2752,6 +2764,30 @@ class PcController:
             if name == "lock_pc":
                 user32.LockWorkStation()
                 return {"ok": True}
+
+            if name == "power_control":
+                action = str(args.get("action") or "").strip().lower()
+                if action == "sleep":
+                    # SetSuspendState(hibernate=False, force=False, wakeupEventsDisabled=False)
+                    ok = bool(ctypes.windll.powrprof.SetSuspendState(False, False, False))
+                    return {"ok": ok, "action": "sleep"}
+                if action == "cancel":
+                    r = subprocess.run(["shutdown", "/a"], capture_output=True, text=True)
+                    return {"ok": r.returncode == 0, "action": "cancel",
+                            "message": "Pending shutdown/restart cancelled." if r.returncode == 0
+                            else "No pending shutdown/restart to cancel."}
+                if action in ("shutdown", "restart"):
+                    delay = int(max(5, min(3600, float(args.get("delaySeconds", 30)))))
+                    flag = "/s" if action == "shutdown" else "/r"
+                    r = subprocess.run(
+                        ["shutdown", flag, "/t", str(delay)],
+                        capture_output=True, text=True,
+                    )
+                    if r.returncode != 0:
+                        return {"ok": False, "error": (r.stderr or r.stdout).strip()[:300]}
+                    return {"ok": True, "action": action, "delaySeconds": delay,
+                            "message": f"PC will {action} in {delay} seconds. Say 'cancel' to stop it."}
+                return {"ok": False, "error": f"Unsupported power_control action '{action}'."}
 
             if name == "wait_seconds":
                 sec = max(0.3, min(15.0, float(args.get("seconds", 2.0))))

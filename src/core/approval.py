@@ -22,7 +22,7 @@ mcp_search_tools mcp_list_resources mcp_list_prompts""".split())
 # tokens, so reading it needs the same approval as any other sensitive read.
 ROUTINE = set("""move_mouse scroll_screen focus_window control_volume media_control browser_scroll
 save_memory set_user_profile toggle_reminder update_reminder run_reminder record_recommendation_outcome
-configure_agent_settings manage_persona_memory""".split())
+configure_agent_settings manage_persona_memory power_control""".split())
 FULL_AUTO_ALLOWED = set("""browser_click browser_drag browser_fill browser_press browser_tabs browser_switch_profile
 browser_close click_coordinates click_element click_screen_text drag_mouse type_text press_hotkey
 open_app call_pc_agent resume_project_session manage_goal correct_user_model set_clipboard
@@ -39,6 +39,9 @@ DESTRUCTIVE_SUBACTIONS = {
     "correct_user_model": frozenset({"delete"}),
     "manage_skills": frozenset({"delete"}),
     "manage_mcp_plugins": frozenset({"remove"}),
+    # Shutdown/restart kill unsaved work in every open app: always ask.
+    # Sleep/cancel stay routine (recoverable, user asked by voice).
+    "power_control": frozenset({"shutdown", "restart"}),
 }
 
 
