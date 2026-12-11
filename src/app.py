@@ -4651,11 +4651,16 @@ def _stop_running_instance(port: int, info: Dict[str, Any]) -> bool:
         return False
     try:
         if sys.platform == "win32":
+            # NO /T here: during self-update the replacement process is a
+            # CHILD of the old instance, so a tree kill murders the
+            # replacement along with the old process (seen live 11 Dec
+            # 2026: restart.log showed the spawn, then silence).
             subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                ["taskkill", "/F", "/PID", str(pid)],
                 capture_output=True,
                 timeout=8,
                 check=False,
+                creationflags=subprocess.CREATE_NO_WINDOW,
             )
         else:
             os.kill(pid, signal.SIGTERM)

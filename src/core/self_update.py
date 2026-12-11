@@ -28,6 +28,15 @@ def repo_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
+def _no_window() -> Dict[str, Any]:
+    """Console apps (git/pip) spawned from pythonw flash a black window
+    each unless CREATE_NO_WINDOW is set — an update check alone runs git
+    ~5 times, which reads as PowerShell spam on screen (11 Dec 2026)."""
+    if sys.platform == "win32":
+        return {"creationflags": subprocess.CREATE_NO_WINDOW}
+    return {}
+
+
 def _git(repo: Path, *args: str, timeout: int = 120) -> subprocess.CompletedProcess:
     return subprocess.run(
         ["git", "-C", str(repo), *args],
@@ -35,6 +44,7 @@ def _git(repo: Path, *args: str, timeout: int = 120) -> subprocess.CompletedProc
         text=True,
         timeout=timeout,
         check=False,
+        **_no_window(),
     )
 
 
@@ -154,6 +164,7 @@ def update(repo: Optional[Path] = None, python_exe: Optional[str] = None) -> Dic
             [python_exe or sys.executable, "-m", "pip", "install", "-r",
              str(repo / "requirements.txt")],
             capture_output=True, text=True, timeout=900, check=False,
+            **_no_window(),
         )
         deps_updated = pip.returncode == 0
         if not deps_updated:
