@@ -4193,6 +4193,18 @@ class PcController:
                 if args.get(src_k) is not None:
                     payload[dst_k] = args[src_k]
             payload.setdefault("enabled", True)
+            # Filesystem template needs a scope folder. If the user has not
+            # set ROSE_MCP_FILESYSTEM_DIR (and did not pass their own args),
+            # default to the Rose workspace so install works in one step
+            # instead of failing on an unset environment variable.
+            if tpl_id == "filesystem" and not os.environ.get("ROSE_MCP_FILESYSTEM_DIR") \
+                    and args.get("args") is None:
+                from src.core.workspace_manager import get_workspace_paths
+                ws_root = get_workspace_paths()["root"]
+                payload["args"] = [
+                    ws_root if "${ROSE_MCP_FILESYSTEM_DIR}" in str(a) else a
+                    for a in (payload.get("args") or [])
+                ]
             connect_now = bool(args.get("connect", True))
             return self.mcp_manager.upsert_server(payload, connect=connect_now)
         if action == "connect":

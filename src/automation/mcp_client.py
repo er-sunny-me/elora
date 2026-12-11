@@ -38,7 +38,7 @@ MCP_TEMPLATES: List[Dict[str, Any]] = [
     {
         "id": "filesystem",
         "name": "Filesystem MCP",
-        "description": "Directory & file tools scoped to ONE folder you choose. Set ROSE_MCP_FILESYSTEM_DIR to that folder (never your whole drive) before connecting.",
+        "description": "Directory & file tools scoped to ONE folder. Defaults to the Rose workspace folder; set ROSE_MCP_FILESYSTEM_DIR to scope it elsewhere (never your whole drive).",
         "transport": "stdio",
         "command": "npx",
         "args": ["-y", "@modelcontextprotocol/server-filesystem", "${ROSE_MCP_FILESYSTEM_DIR}"],
@@ -198,12 +198,28 @@ class _StdioMcpSession(_McpSessionBase):
         self._closed = False
 
     def _build_cmd(self) -> List[str]:
-        exe = shutil.which(self.command) or os.path.expandvars(os.path.expanduser(self.command))
+        # Template args carry ${VAR} placeholders (e.g. the filesystem
+        # template's ${ROSE_MCP_FILESYSTEM_DIR}); expand them like env
+        # values and headers already are. A placeholder that resolves to
+        # nothing means the user never set it — fail with the variable
+        # name instead of handing the server a literal "${...}" path.
+        args: List[str] = []
+        for raw in self.args:
+            expanded = _expand_vars(raw)
+            if "${" in str(raw) and not expanded.strip():
+                var = re.search(r"\$\{([A-Za-z0-9_]+)", str(raw))
+                raise RuntimeError(
+                    f"Environment variable {var.group(1) if var else '?'} is not set; "
+                    "set it before connecting this MCP server."
+                )
+            args.append(expanded)
+        command = _expand_vars(self.command)
+        exe = shutil.which(command) or os.path.expandvars(os.path.expanduser(command))
         if os.name == "nt" and exe.lower().endswith((".cmd", ".bat")):
-            return ["cmd", "/c", exe, *self.args]
+            return ["cmd", "/c", exe, *args]
         if os.name == "nt" and exe.lower().endswith(".ps1"):
-            return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", exe, *self.args]
-        return [exe, *self.args]
+            return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", exe, *args]
+        return [exe, *args]
 
     def start(self, timeout: float = 15.0) -> None:
         merged_env = dict(os.environ)
