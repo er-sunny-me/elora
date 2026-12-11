@@ -2,6 +2,100 @@
 
 Rose is a local-first AI agent that lives on your Windows PC. You talk to it naturally by voice (**Gemini Live**) or text (**Simple Chat / JARVIS HUD**), wake it hands-free with **"Hey Rose"** or **"Hey Jarvis"**, and let it control your desktop, browser, terminal, files, and specialized coding/research agents — with live visibility, safety approvals, and verified results.
 
+## Requirements
+
+- **Windows PC** (desktop automation, WinRT OCR, and DPAPI vault use Windows APIs)
+- **Python 3.10–3.12** (the one-click installer provisions 3.12 automatically if needed)
+- **Microphone & speakers** for voice interaction
+- **API keys** in `.env` (at least `GEMINI_API_KEY`; optional `INCEPTION_API_KEY`, `TAVILY_API_KEY`)
+- **Node.js** — only needed if you modify and rebuild `web/src` (a prebuilt bundle is included in `web/dist`)
+
+---
+
+## Quick Start (Windows)
+
+### Option A: One-Click Install (Recommended)
+
+Run **one command** in Windows PowerShell (no Node.js required; auto-installs a compatible Python 3.12 via `winget` if no Python 3.10–3.12 is present (a newer system Python is left untouched), sets up `.venv`, creates Desktop & Start Menu **`Rose AI`** shortcuts with system tray support, and launches Rose):
+
+```powershell
+irm https://raw.githubusercontent.com/er-sunny-me/rose-pc/main/scripts/install.ps1 | iex
+```
+
+Or if you already cloned/downloaded this folder, simply double-click **`Install_Rose.bat`**.
+
+### Option B: Manual Developer Setup
+
+1. **Clone the repository**
+
+   ```bat
+   git clone https://github.com/er-sunny-me/rose-pc.git
+   cd rose-pc
+   ```
+
+2. **Configure `.env`** (copy `.env.example` to `.env`):
+
+   ```ini
+   GEMINI_API_KEY=your_gemini_key        # voice supervisor + live brain (required)
+   INCEPTION_API_KEY=your_inception_key  # Mercury non-voice tasks (optional)
+   TAVILY_API_KEY=your_tavily_key        # web research (optional)
+   ```
+
+   Optional settings: `GEMINI_MODEL`, `INCEPTION_MODEL`, `ROSE_VOICE`, `ROSE_LANGUAGE`, `ROSE_EXECUTION_ENABLED`, `ROSE_LOCAL_MODEL`.
+
+   > Keep `.env` private — it is gitignored and never committed.
+
+3. **Run Rose** — double-click **`run_gema_pc.bat`**, or run in PowerShell:
+
+   ```bat
+   python -m venv .venv
+   .venv\Scripts\python.exe -m pip install -r requirements.txt
+   .venv\Scripts\python.exe app.py
+   ```
+
+4. **Open the Dashboard** — opens automatically at:
+
+   ```
+   http://127.0.0.1:8765
+   ```
+
+---
+
+## Configuration — Set This Up Yourself
+
+Everything in this section is what **you** configure by hand. All the explanatory/informational material is further down.
+
+1. **API key (required)** — add `GEMINI_API_KEY` in the dashboard **Settings** on first launch, or put it in the `.env` file in the install folder (copy `.env.example` to `.env` first). Optional keys: `INCEPTION_API_KEY`, `TAVILY_API_KEY`. Keep `.env` private — it is gitignored and never committed.
+2. **Microphone & speakers** — allow mic access when Windows/the browser asks; voice and the "Hey Rose" wake word need it.
+3. **Chrome extension (for browser control)** — open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the `chrome-extension` folder from the install directory. Reload it there after updating Rose.
+4. **Optional settings** — `GEMINI_MODEL`, `INCEPTION_MODEL`, `ROSE_VOICE`, `ROSE_LANGUAGE`, `ROSE_EXECUTION_ENABLED`, `ROSE_LOCAL_MODEL` can be set in `.env`; sensible defaults are used when unset.
+
+---
+
+## CLI & API Quick Reference
+
+### Command-line options
+
+```bat
+python app.py [--port 8765] [--ws-port 8766] [--no-browser]
+```
+
+### Core HTTP Endpoints
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /api/state` / `GET /api/health` | Full dashboard state snapshot & server health |
+| `POST /api/chat` | Send text prompt (routes to Gemini Live if active, else Mercury) |
+| `POST /api/session/start` / `stop` / `mute` | Control Gemini Live voice session & mic mute |
+| `GET /api/commands` / `DELETE /api/commands` | Inspect or clear live command history |
+| `GET /api/multi-agent` / `POST /api/multi-agent/run` | Inspect or launch Voice-Linked Multi-Agent DAG runs |
+| `POST /api/multi-agent/cancel` / `resume` / `config` | Cancel, resume from SQLite checkpoint, or configure `FREE_ONLY`/mode |
+| `GET/POST /api/execution*` | Sandboxed LangGraph execution API (see [docs/EXECUTION.md](docs/EXECUTION.md)) |
+| `GET/POST /api/intelligence/*` | Overview, Goal Plans (`plan_goal`), user model, rollback, calibration |
+| `GET/POST/DELETE /api/memories`, `/api/cron`, `/api/vault`, `/api/settings` | Manage memories, cron jobs, DPAPI vault, and live settings |
+
+---
+
 ## Big Picture (How Everything Works in 10 Seconds)
 
 ```mermaid
@@ -201,89 +295,6 @@ Execution modes supported in `src/intelligence/multi_agent.py`: `auto` (smart ro
 | **Safety, Audit & Vault** | [src/core/approval.py](src/core/approval.py), [src/core/vault_manager.py](src/core/vault_manager.py) | Enforces `ask` / `balanced` / `full_auto` / `full_access` levels, pops Win32 approval dialogs for risky actions, writes daily JSONL audit logs, and stores logins encrypted with Windows DPAPI (Zero-Eyes autofill). |
 | **Memory & Intelligence** | [src/memory/memory_store.py](src/memory/memory_store.py), [src/intelligence/](src/intelligence/), [src/core/workspace_manager.py](src/core/workspace_manager.py), [src/memory/cron_scheduler.py](src/memory/cron_scheduler.py) | Stores vector memories in `Rose_AI_Workspace/02_Database/rose_memory.db`, builds a knowledge graph + user model + goal plans, manages skills & persona files, and triggers scheduled cron jobs. |
 | **Web Dashboard & Tray** | [web/src/](web/src/), [src/integrations/tray_icon.py](src/integrations/tray_icon.py) | Built with React + TypeScript + Vite (`web/dist` prebuilt) with **Simple** chat-first layout, toggleable **JARVIS HUD**, **Tasks**, **Memory & Cron**, **Intelligence**, **Pass Vault**, **Settings**, and silent Windows System Tray mode. |
-
----
-
-## Requirements
-
-- **Windows PC** (desktop automation, WinRT OCR, and DPAPI vault use Windows APIs)
-- **Python 3.10+**
-- **Microphone & speakers** for voice interaction
-- **API keys** in `.env` (at least `GEMINI_API_KEY`; optional `INCEPTION_API_KEY`, `TAVILY_API_KEY`)
-- **Node.js** — only needed if you modify and rebuild `web/src` (a prebuilt bundle is included in `web/dist`)
-
----
-
-## Quick Start (Windows)
-
-### Option A: One-Click Install (Recommended)
-
-Run **one command** in Windows PowerShell (no Node.js required; auto-installs a compatible Python 3.12 via `winget` if no Python 3.10–3.12 is present (a newer system Python is left untouched), sets up `.venv`, creates Desktop & Start Menu **`Rose AI`** shortcuts with system tray support, and launches Rose):
-
-```powershell
-irm https://raw.githubusercontent.com/er-sunny-me/rose-pc/main/scripts/install.ps1 | iex
-```
-
-Or if you already cloned/downloaded this folder, simply double-click **`Install_Rose.bat`**.
-
-### Option B: Manual Developer Setup
-
-1. **Clone the repository**
-
-   ```bat
-   git clone https://github.com/er-sunny-me/rose-pc.git
-   cd rose-pc
-   ```
-
-2. **Configure `.env`** (copy `.env.example` to `.env`):
-
-   ```ini
-   GEMINI_API_KEY=your_gemini_key        # voice supervisor + live brain (required)
-   INCEPTION_API_KEY=your_inception_key  # Mercury non-voice tasks (optional)
-   TAVILY_API_KEY=your_tavily_key        # web research (optional)
-   ```
-
-   Optional settings: `GEMINI_MODEL`, `INCEPTION_MODEL`, `ROSE_VOICE`, `ROSE_LANGUAGE`, `ROSE_EXECUTION_ENABLED`, `ROSE_LOCAL_MODEL`.
-
-   > Keep `.env` private — it is gitignored and never committed.
-
-3. **Run Rose** — double-click **`run_gema_pc.bat`**, or run in PowerShell:
-
-   ```bat
-   python -m venv .venv
-   .venv\Scripts\python.exe -m pip install -r requirements.txt
-   .venv\Scripts\python.exe app.py
-   ```
-
-4. **Open the Dashboard** — opens automatically at:
-
-   ```
-   http://127.0.0.1:8765
-   ```
-
----
-
-## CLI & API Quick Reference
-
-### Command-line options
-
-```bat
-python app.py [--port 8765] [--ws-port 8766] [--no-browser]
-```
-
-### Core HTTP Endpoints
-
-| Endpoint | Purpose |
-|---|---|
-| `GET /api/state` / `GET /api/health` | Full dashboard state snapshot & server health |
-| `POST /api/chat` | Send text prompt (routes to Gemini Live if active, else Mercury) |
-| `POST /api/session/start` / `stop` / `mute` | Control Gemini Live voice session & mic mute |
-| `GET /api/commands` / `DELETE /api/commands` | Inspect or clear live command history |
-| `GET /api/multi-agent` / `POST /api/multi-agent/run` | Inspect or launch Voice-Linked Multi-Agent DAG runs |
-| `POST /api/multi-agent/cancel` / `resume` / `config` | Cancel, resume from SQLite checkpoint, or configure `FREE_ONLY`/mode |
-| `GET/POST /api/execution*` | Sandboxed LangGraph execution API (see [docs/EXECUTION.md](docs/EXECUTION.md)) |
-| `GET/POST /api/intelligence/*` | Overview, Goal Plans (`plan_goal`), user model, rollback, calibration |
-| `GET/POST/DELETE /api/memories`, `/api/cron`, `/api/vault`, `/api/settings` | Manage memories, cron jobs, DPAPI vault, and live settings |
 
 ---
 
