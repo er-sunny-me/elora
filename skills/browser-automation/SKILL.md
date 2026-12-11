@@ -27,3 +27,11 @@ Follow this workflow whenever working in Google Chrome or any web application:
 3. **REAL CHROME PROFILE & CAPTCHA RULES**
    - Always work inside the user's active real Chrome window/profile (`browser_list_profiles` / `browser_switch_profile`).
    - Prefer `web_search` or DuckDuckGo (`https://duckduckgo.com/?q=...`) for general searches to avoid automated-traffic CAPTCHAs unless the user explicitly asks for Google.
+
+4. **CLICK TARGETING (Phase C)**
+   - Labels are scored: exact aria-label > exact text > placeholder > title > partial. Hidden and disabled elements are never clicked.
+   - If a label matches multiple elements equally, `browser_click`/`browser_fill` returns `ambiguous: true` with candidates instead of guessing — take a fresh `browser_snapshot` and use the exact `@ref`.
+   - `@ref`s are fingerprint-checked: if the page changed since the snapshot, the tool re-resolves by the stored label or returns `staleRef: true`. Never reuse refs from an old snapshot after navigation.
+   - `verified: true` now means a URL/title/focus/DOM change was actually observed after the click. `verified: false` + `doNotClaimDone: true` means the click was dispatched but nothing visibly changed — snapshot and check before claiming done. One automatic retry with the next-best candidate may already have happened (`retriedWithNextCandidate`).
+   - Drag sliders/sortable items with `browser_drag` (`target` + `toTarget`, or `dx`/`dy` pixels). It fires a pointer sequence with intermediate steps; check `verified`/`valueChanged`.
+   - Snapshot/click/fill also see open shadow DOM and same-origin iframes. Cross-origin iframes cannot be inspected — say so honestly instead of guessing coordinates.

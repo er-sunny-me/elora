@@ -177,9 +177,17 @@ class TestSkillsHooksApi(unittest.TestCase):
         self.assertTrue(payload["ok"], payload)
         names = {s["name"] for s in payload["skills"]}
         self.assertEqual(
-            names, {"research-topic", "compare-two-things", "organise-folder"})
+            names,
+            {
+                "research-topic", "compare-two-things", "organise-folder",
+                "browser-automation", "pc-agents-orchestration",
+                "vault-memory-cron", "windows-desktop-control",
+                "youtube-studio-upload", "github-workflow",
+                "windows-troubleshoot",
+            },
+        )
         self.assertIsInstance(payload["errors"], dict)
-        self.assertEqual(payload["stats"]["skills"], 3)
+        self.assertEqual(payload["stats"]["skills"], 10)
         # Every listed skill carries the fields the panel needs.
         for skill in payload["skills"]:
             self.assertIn("description", skill)

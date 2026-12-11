@@ -162,6 +162,20 @@ class ChromeExtensionBridge:
             payload["tabId"] = int(tab_id)
         return self.call("click", payload, timeout=14.0)
 
+    def drag(
+        self,
+        target: str,
+        to_target: str = "",
+        dx: int = 0,
+        dy: int = 0,
+        tab_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return self._command(
+            "drag",
+            {"target": target, "toTarget": to_target, "dx": int(dx), "dy": int(dy), "tabId": tab_id},
+            timeout=20,
+        )
+
     def fill(self, target: str, text: str, submit: bool = False, tab_id: Optional[int] = None) -> Dict[str, Any]:
         payload: Dict[str, Any] = {"target": target, "text": text, "submit": bool(submit)}
         if tab_id is not None:

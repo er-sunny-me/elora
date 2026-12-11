@@ -836,6 +836,20 @@ class BrowserProvider:
             "refs": snap.get("refs", {}),
         }
 
+    def drag(self, target: str, to_target: str = "", dx: int = 0, dy: int = 0) -> Dict[str, Any]:
+        # agent-browser CLI drag support is unverified in this repo; do not
+        # invent a CLI verb. The extension bridge implements real drag.
+        return {
+            "ok": False,
+            "verified": False,
+            "doNotClaimDone": True,
+            "provider": "agent-browser",
+            "error": (
+                "browser_drag needs the Rose Chrome extension bridge (pointer-sequence drag). "
+                "With the extension disconnected, use drag_mouse with screen coordinates instead."
+            ),
+        }
+
     def fill(self, target: str, text: str, submit: bool = False) -> Dict[str, Any]:
         ref = _normalize_ref(target)
         if not ref:

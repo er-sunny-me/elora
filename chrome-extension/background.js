@@ -411,56 +411,50 @@ function formatTabSummary(tabs) {
   }));
 }
 
+async function injectTargeting(tabId) {
+  try {
+    await chrome.scripting.executeScript({ target: { tabId }, files: ["targeting.js"] });
+    return true;
+  } catch (_e) {
+    return false;
+  }
+}
+
 async function runDomSnapshot(tabId, interactive = true) {
+  await injectTargeting(tabId);
   const [{ result }] = await chrome.scripting.executeScript({
     target: { tabId },
     func: (wantInteractive) => {
-      const isVisible = (el) => {
-        if (!el || el.disabled) return false;
-        const style = window.getComputedStyle(el);
-        if (!style || style.display === "none" || style.visibility === "hidden" || parseFloat(style.opacity || "1") === 0) {
-          return false;
-        }
-        const rect = el.getBoundingClientRect();
-        return rect.width > 1 && rect.height > 1;
-      };
+      const T = window.__roseTargeting;
       const refs = {};
       const lines = [];
-      if (wantInteractive) {
-        const sel = [
-          "a[href]",
-          "button",
-          "input",
-          "textarea",
-          "select",
-          "[role='button']",
-          "[role='link']",
-          "[role='textbox']",
-          "[role='tab']",
-          "[contenteditable='true']",
-          "[contenteditable='']",
-        ].join(",");
-        const nodes = Array.from(document.querySelectorAll(sel));
-        let idx = 0;
-        for (const el of nodes) {
-          if (!isVisible(el)) continue;
-          if (el.closest("#rose-agent-control-host")) continue;
-          idx += 1;
-          if (idx > 140) break;
-          const refKey = `e${idx}`;
-          el.setAttribute("data-rose-ref", refKey);
-          const tag = el.tagName.toLowerCase();
-          const role = el.getAttribute("role") || tag;
-          const aria = (el.getAttribute("aria-label") || "").trim();
-          const ph = (el.getAttribute("placeholder") || "").trim();
-          const titleAttr = (el.getAttribute("title") || "").trim();
-          const txt = (el.innerText || el.value || "").replace(/\s+/g, " ").trim().slice(0, 90);
-          const label = aria || ph || titleAttr || txt || (el.getAttribute("name") || "");
-          refs[`@${refKey}`] = { role, label: label.slice(0, 90), tag };
-          lines.push(`[@${refKey}] <${role}> ${label.slice(0, 100)}`);
-        }
+      if (wantInteractive && T) {
+        const items = T.collectElements(document, window)
+          .filter((it) => it.desc.visible && it.desc.enabled)
+          .slice(0, 140);
+        const stored = {};
+        items.forEach((it, i) => {
+          const refKey = `e${i + 1}`;
+          it.el.setAttribute("data-rose-ref", refKey);
+          it.el.setAttribute("data-rose-fp", it.desc.fingerprint);
+          stored[refKey] = {
+            fingerprint: it.desc.fingerprint,
+            label: it.desc.label,
+            role: it.desc.role,
+            tag: it.desc.tag,
+          };
+          refs[`@${refKey}`] = {
+            role: it.desc.role,
+            label: it.desc.label.slice(0, 90),
+            tag: it.desc.tag,
+            fingerprint: it.desc.fingerprint,
+            inViewport: it.desc.inViewport,
+            frame: it.desc.frame || undefined,
+          };
+          lines.push(`[@${refKey}] <${it.desc.role}> ${it.desc.label.slice(0, 100)}`);
+        });
+        window.__roseRefs = stored;
       }
-      const bodyClone = document.body ? document.body.innerText : "";
       return {
         ok: true,
         url: location.href,
@@ -468,7 +462,7 @@ async function runDomSnapshot(tabId, interactive = true) {
         elementCount: Object.keys(refs).length,
         refs,
         snapshot: lines.join("\n").slice(0, 6000),
-        text: String(bodyClone || "").trim().slice(0, 6000),
+        text: String(document.body ? document.body.innerText || "" : "").trim().slice(0, 6000),
       };
     },
     args: [Boolean(interactive)],
@@ -676,64 +670,139 @@ async function handleCommand(command, args) {
       activeAgentTabId = tab.id;
       await ensureTabInAgentGroup(tab.id, tab.windowId);
       await pushBadgeToTab(tab.id, `Clicking: ${target.slice(0, 26)}`, true);
+      await injectTargeting(tab.id);
 
       const [{ result }] = await chrome.scripting.executeScript({
         target: { tabId: tab.id },
-        func: (rawTarget) => {
-          const isVisible = (el) => {
-            if (!el) return false;
-            const st = window.getComputedStyle(el);
-            if (!st || st.display === "none" || st.visibility === "hidden") return false;
-            const r = el.getBoundingClientRect();
-            return r.width > 0 && r.height > 0;
-          };
+        func: async (rawTarget) => {
+          const T = window.__roseTargeting;
+          if (!T) return { ok: false, verified: false, doNotClaimDone: true, error: "Targeting engine failed to inject." };
+          const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+          const items = T.collectElements(document, window);
+          const byDesc = new Map(items.map((it) => [it.desc, it.el]));
+          const describeCands = (cands) =>
+            cands.map((c) => ({
+              label: c.desc.label.slice(0, 80),
+              role: c.desc.role,
+              tag: c.desc.tag,
+              score: c.score,
+              inViewport: c.desc.inViewport,
+              frame: c.desc.frame || undefined,
+            }));
+
           let el = null;
+          let resolvedVia = "";
+          let nextCandidate = null;
           const ref = rawTarget.startsWith("@") ? rawTarget.slice(1) : rawTarget;
           if (/^e\d+$/i.test(ref)) {
-            el = document.querySelector(`[data-rose-ref='${ref.toLowerCase()}']`);
+            const stored = (window.__roseRefs || {})[ref.toLowerCase()];
+            const found = document.querySelector(`[data-rose-ref='${ref.toLowerCase()}']`);
+            if (found && stored) {
+              const nowDesc = T.describeElement(found, window, "");
+              if (nowDesc.fingerprint === stored.fingerprint) {
+                el = found;
+                resolvedVia = "ref";
+              } else {
+                // Stale ref: a different element now sits at this ref.
+                // Re-resolve by the stored label instead of clicking blind.
+                const re = T.resolveTarget(stored.label, items.map((i) => i.desc));
+                if (re.status === "ok") {
+                  el = byDesc.get(re.best.desc);
+                  resolvedVia = "stale-ref-reresolved";
+                } else {
+                  return {
+                    ok: false, verified: false, doNotClaimDone: true, staleRef: true,
+                    error: `Ref '${rawTarget}' is stale (page changed since snapshot) and '${stored.label}' could not be uniquely re-found. Take a fresh browser_snapshot.`,
+                    candidates: describeCands(re.candidates),
+                  };
+                }
+              }
+            } else if (found && !stored) {
+              el = found;
+              resolvedVia = "ref-unverified";
+            } else if (stored) {
+              const re = T.resolveTarget(stored.label, items.map((i) => i.desc));
+              if (re.status === "ok") {
+                el = byDesc.get(re.best.desc);
+                resolvedVia = "ref-gone-reresolved";
+              }
+            }
+            if (!el) {
+              return {
+                ok: false, verified: false, doNotClaimDone: true, staleRef: true,
+                error: `Ref '${rawTarget}' not found. Take a fresh browser_snapshot.`,
+              };
+            }
+          }
+          if (!el && /^[#.\[>:]/.test(rawTarget)) {
+            try { el = document.querySelector(rawTarget); } catch (_e) {}
+            if (el) resolvedVia = "selector";
           }
           if (!el) {
-            try {
-              el = document.querySelector(rawTarget);
-            } catch (_e) {}
+            const res = T.resolveTarget(rawTarget, items.map((i) => i.desc));
+            if (res.status === "ambiguous") {
+              return {
+                ok: false, verified: false, doNotClaimDone: true, ambiguous: true,
+                error: `'${rawTarget}' matches multiple elements equally. Take browser_snapshot and click the exact @ref.`,
+                candidates: describeCands(res.candidates),
+              };
+            }
+            if (res.status !== "ok") {
+              return {
+                ok: false, verified: false, doNotClaimDone: true,
+                error: `Element '${rawTarget}' not found in DOM.`,
+                candidates: describeCands(res.candidates),
+              };
+            }
+            el = byDesc.get(res.best.desc);
+            resolvedVia = "scored-label";
+            if (res.candidates.length > 1 && res.candidates[1].score >= 40) {
+              nextCandidate = byDesc.get(res.candidates[1].desc);
+            }
           }
-          if (!el) {
-            const ql = rawTarget.toLowerCase();
-            const cands = Array.from(
-              document.querySelectorAll("button, a, [role='button'], [role='link'], [role='tab'], input[type='submit'], input[type='button'], [contenteditable='true']")
-            ).filter((n) => isVisible(n) && !n.closest("#rose-agent-control-host"));
-            el =
-              cands.find((n) => {
-                const label = `${n.getAttribute("aria-label") || ""} ${n.getAttribute("title") || ""} ${n.innerText || n.value || ""}`
-                  .replace(/\s+/g, " ")
-                  .trim()
-                  .toLowerCase();
-                return label === ql;
-              }) ||
-              cands.find((n) => {
-                const label = `${n.getAttribute("aria-label") || ""} ${n.getAttribute("title") || ""} ${n.innerText || n.value || ""}`
-                  .replace(/\s+/g, " ")
-                  .trim()
-                  .toLowerCase();
-                return label.includes(ql);
-              });
+          const desc = T.describeElement(el, window, "");
+          if (!desc.visible || !desc.enabled) {
+            return {
+              ok: false, verified: false, doNotClaimDone: true,
+              error: `'${desc.label || rawTarget}' is ${!desc.visible ? "hidden" : "disabled"}; not clicking it.`,
+            };
           }
-          if (!el) {
-            return { ok: false, verified: false, error: `Element '${rawTarget}' not found in DOM.` };
+          const before = T.pageState(document, window);
+          const at = T.clickElement(el, window);
+          await sleep(350);
+          let after = T.pageState(document, window);
+          let check = T.verifyChange(before, after);
+          let retried = false;
+          if (!check.changed && nextCandidate && nextCandidate !== el && nextCandidate.isConnected) {
+            // One smart retry with the next-best candidate.
+            retried = true;
+            const before2 = T.pageState(document, window);
+            T.clickElement(nextCandidate, window);
+            await sleep(350);
+            after = T.pageState(document, window);
+            check = T.verifyChange(before2, after);
+            el = nextCandidate;
           }
-          el.scrollIntoView({ behavior: "instant", block: "center", inline: "center" });
-          if (typeof el.focus === "function") el.focus();
-          for (const evType of ["pointerdown", "mousedown", "pointerup", "mouseup"]) {
-            el.dispatchEvent(new MouseEvent(evType, { bubbles: true, cancelable: true, view: window }));
-          }
-          el.click();
-          const label = (el.getAttribute("aria-label") || el.innerText || el.value || rawTarget).trim().slice(0, 80);
-          return { ok: true, verified: true, clicked: rawTarget, label };
+          const finalDesc = T.describeElement(el, window, "");
+          return {
+            ok: true,
+            verified: check.changed,
+            doNotClaimDone: !check.changed,
+            clicked: rawTarget,
+            label: (finalDesc.label || rawTarget).slice(0, 80),
+            resolvedVia,
+            retriedWithNextCandidate: retried,
+            clickAt: at,
+            changeSignals: check.signals,
+            note: check.changed
+              ? undefined
+              : "Click dispatched but no URL/title/focus/DOM change was observed; verify with browser_snapshot before claiming done.",
+          };
         },
         args: [target],
       });
 
-      await new Promise((r) => setTimeout(r, 300));
+      await new Promise((r) => setTimeout(r, 200));
       let snap = {};
       if (result && result.ok) {
         try {
@@ -751,6 +820,68 @@ async function handleCommand(command, args) {
       };
     }
 
+    case "drag": {
+      const tab = await resolveTargetTab(args.tabId);
+      if (!tab) return { ok: false, error: "No Chrome tab available." };
+      const target = String(args.target || "").trim();
+      if (!target) return { ok: false, error: "Target is required." };
+      activeAgentTabId = tab.id;
+      await ensureTabInAgentGroup(tab.id, tab.windowId);
+      await pushBadgeToTab(tab.id, `Dragging: ${target.slice(0, 26)}`, true);
+      await injectTargeting(tab.id);
+      const [{ result }] = await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        func: async (rawTarget, toTarget, dx, dy) => {
+          const T = window.__roseTargeting;
+          if (!T) return { ok: false, verified: false, doNotClaimDone: true, error: "Targeting engine failed to inject." };
+          const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+          const items = T.collectElements(document, window);
+          const byDesc = new Map(items.map((it) => [it.desc, it.el]));
+          const resolveOne = (q) => {
+            const ref = q.startsWith("@") ? q.slice(1) : q;
+            if (/^e\d+$/i.test(ref)) {
+              return document.querySelector(`[data-rose-ref='${ref.toLowerCase()}']`);
+            }
+            const res = T.resolveTarget(q, items.map((i) => i.desc));
+            return res.status === "ok" ? byDesc.get(res.best.desc) : null;
+          };
+          const el = resolveOne(rawTarget);
+          if (!el) {
+            return { ok: false, verified: false, doNotClaimDone: true, error: `Drag source '${rawTarget}' not found or ambiguous.` };
+          }
+          const toEl = toTarget ? resolveOne(toTarget) : null;
+          if (toTarget && !toEl) {
+            return { ok: false, verified: false, doNotClaimDone: true, error: `Drag target '${toTarget}' not found or ambiguous.` };
+          }
+          const before = T.pageState(document, window);
+          const beforeValue = typeof el.value === "string" ? el.value : "";
+          const path = T.dragElement(el, window, { dx, dy, toEl });
+          await sleep(300);
+          const after = T.pageState(document, window);
+          const check = T.verifyChange(before, after);
+          const valueChanged = typeof el.value === "string" && el.value !== beforeValue;
+          return {
+            ok: true,
+            verified: check.changed || valueChanged,
+            doNotClaimDone: !(check.changed || valueChanged),
+            dragged: rawTarget,
+            to: toTarget || undefined,
+            path,
+            changeSignals: check.signals,
+            valueChanged,
+          };
+        },
+        args: [target, String(args.toTarget || ""), Number(args.dx) || 0, Number(args.dy) || 0],
+      });
+      await pushBadgeToTab(tab.id, tab.active ? "Controlled by Agent" : "Background tab controlled", false);
+      return {
+        ...(result || { ok: false, error: "Drag failed" }),
+        provider: "chrome-extension",
+        tabId: tab.id,
+        background: !tab.active,
+      };
+    }
+
     case "fill": {
       const tab = await resolveTargetTab(args.tabId);
       if (!tab) return { ok: false, error: "No Chrome tab available." };
@@ -761,6 +892,7 @@ async function handleCommand(command, args) {
       activeAgentTabId = tab.id;
       await ensureTabInAgentGroup(tab.id, tab.windowId);
       await pushBadgeToTab(tab.id, `Filling: ${target.slice(0, 26)}`, true);
+      await injectTargeting(tab.id);
 
       const [{ result }] = await chrome.scripting.executeScript({
         target: { tabId: tab.id },
@@ -777,30 +909,32 @@ async function handleCommand(command, args) {
           if (/^e\d+$/i.test(ref)) {
             el = document.querySelector(`[data-rose-ref='${ref.toLowerCase()}']`);
           }
-          if (!el) {
+          if (!el && /^[#.\[>:]/.test(rawTarget)) {
             try {
               el = document.querySelector(rawTarget);
             } catch (_e) {}
           }
-          if (!el) {
-            const ql = rawTarget.toLowerCase();
-            const inputs = Array.from(
-              document.querySelectorAll("input, textarea, [contenteditable='true'], [contenteditable=''], [role='textbox']")
-            ).filter((n) => isVisible(n) && !n.closest("#rose-agent-control-host"));
-            el =
-              inputs.find((n) => {
-                const hay = [
-                  n.getAttribute("aria-label"),
-                  n.getAttribute("placeholder"),
-                  n.getAttribute("name"),
-                  n.getAttribute("title"),
-                  n.id,
-                ]
-                  .filter(Boolean)
-                  .join(" ")
-                  .toLowerCase();
-                return hay.includes(ql);
-              }) || null;
+          if (!el && window.__roseTargeting) {
+            const T = window.__roseTargeting;
+            const inputs = T.collectElements(document, window).filter((it) =>
+              ["input", "textarea"].includes(it.desc.tag) ||
+              it.desc.role === "textbox" ||
+              it.el.isContentEditable
+            );
+            const res = T.resolveTarget(rawTarget, inputs.map((i) => i.desc));
+            if (res.status === "ambiguous") {
+              return {
+                ok: false,
+                verified: false,
+                doNotClaimDone: true,
+                ambiguous: true,
+                error: `'${rawTarget}' matches multiple fields equally. Take browser_snapshot and fill the exact @ref.`,
+                candidates: res.candidates.map((c) => ({ label: c.desc.label.slice(0, 80), score: c.score })),
+              };
+            }
+            if (res.status === "ok") {
+              el = inputs.find((i) => i.desc === res.best.desc).el;
+            }
           }
           if (!el) {
             return {

@@ -1,0 +1,63 @@
+<!doctype html>
+<!-- Tricky click-target fixtures. Mirrors the descriptor cases in
+     click_accuracy_harness.js for manual/live verification in Chrome.
+     Open this file, snapshot via Rose, and try the queries in the harness. -->
+<html lang="en">
+<head><meta charset="utf-8"><title>Rose click accuracy fixtures</title>
+<style>.hidden{display:none} .modal{position:fixed;inset:20% 30%;background:#222;color:#fff;padding:16px}</style>
+</head>
+<body>
+  <button id="save">Save</button>
+  <button id="save-all">Save all</button>
+
+  <button class="hidden">Publish</button>
+  <button id="publish">Publish</button>
+
+  <button disabled>Submit</button>
+  <button id="submit">Submit</button>
+
+  <button>Delete</button>
+  <button>Delete</button>
+
+  <button id="settings-icon" aria-label="Settings">⚙</button>
+  <a href="#">Settings page</a>
+
+  <input id="search" placeholder="Search">
+  <button>Search now</button>
+
+  <button>Remove</button>
+  <div class="modal" role="dialog" aria-modal="true">
+    <p>Really remove?</p>
+    <button id="modal-remove">Remove</button>
+  </div>
+
+  <button id="upload">Upload videos</button>
+  <button>Video settings</button>
+
+  <button id="help" title="Help">?</button>
+  <a href="#">Help center</a>
+
+  <input name="email" placeholder="you@example.com">
+  <input placeholder="Email address">
+
+  <iframe title="frame" srcdoc="<button>Frame action</button>"></iframe>
+
+  <div id="shadow-host"></div>
+  <script>
+    const root = document.getElementById('shadow-host').attachShadow({mode:'open'});
+    root.innerHTML = '<button>Shadow action</button>';
+  </script>
+
+  <input type="range" aria-label="Volume">
+  <button>Volume up</button>
+
+  <button role="tab">Overview</button>
+  <a href="#">Overview page</a>
+
+  <input type="submit" value="Send">
+  <button>Send message</button>
+
+  <div draggable="true">Task A</div>
+  <div draggable="true">Task B</div>
+</body>
+</html>

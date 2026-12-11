@@ -655,11 +655,26 @@ PC_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "browser_click",
-        "description": "Click an interactive element in real Chrome by ref (e.g. '@e2'), CSS selector, or visible label (supports background tabId via Chrome Extension).",
+        "description": "Click an interactive element in real Chrome by ref (e.g. '@e2'), CSS selector, or visible label (supports background tabId via Chrome Extension). Labels are scored (exact aria/text > placeholder > partial); ambiguous labels return candidates instead of guessing, stale @refs are fingerprint-checked and re-resolved, and verified is true only when a URL/title/focus/DOM change was observed.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
                 "target": {"type": "STRING"},
+                "tabId": {"type": "INTEGER", "description": "Optional Chrome tab ID."},
+            },
+            "required": ["target"],
+        },
+    },
+    {
+        "name": "browser_drag",
+        "description": "Drag a page element (slider, sortable item, draggable card) by @ref or visible label, onto another element (toTarget) or by dx/dy pixels, via a pointer-event sequence with intermediate steps in real Chrome. Ambiguous labels return candidates instead of guessing — snapshot and use the exact @ref.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "target": {"type": "STRING", "description": "Element @ref or visible label to drag."},
+                "toTarget": {"type": "STRING", "description": "Optional drop-target @ref or label."},
+                "dx": {"type": "INTEGER", "description": "Horizontal pixels when toTarget is not given."},
+                "dy": {"type": "INTEGER", "description": "Vertical pixels when toTarget is not given."},
                 "tabId": {"type": "INTEGER", "description": "Optional Chrome tab ID."},
             },
             "required": ["target"],
@@ -1519,6 +1534,17 @@ class PcController:
             if res.get("ok") and not res.get("background"):
                 self._push_screen_frame()
             return res
+        if name == "browser_drag":
+            res = ext.drag(
+                str(args.get("target", "")),
+                to_target=str(args.get("toTarget", "") or ""),
+                dx=int(args.get("dx", 0) or 0),
+                dy=int(args.get("dy", 0) or 0),
+                tab_id=tab_id,
+            )
+            if res.get("ok") and not res.get("background"):
+                self._push_screen_frame()
+            return res
         if name == "browser_fill":
             res = ext.fill(
                 str(args.get("target", "")),
@@ -1971,6 +1997,7 @@ class PcController:
         "browser_open": "browser-automation",
         "browser_snapshot": "browser-automation",
         "browser_click": "browser-automation",
+        "browser_drag": "browser-automation",
         "browser_fill": "browser-automation",
         "browser_get_text": "browser-automation",
         "browser_wait": "browser-automation",
@@ -2865,6 +2892,7 @@ class PcController:
                 "browser_open",
                 "browser_snapshot",
                 "browser_click",
+                "browser_drag",
                 "browser_fill",
                 "browser_get_text",
                 "browser_wait",
@@ -2918,6 +2946,14 @@ class PcController:
                 if res.get("ok"):
                     self._push_screen_frame()
                 return res
+            if name == "browser_drag":
+                self._show_agent_browser_banner()
+                return self.browser.drag(
+                    str(args.get("target", "")),
+                    to_target=str(args.get("toTarget", "") or ""),
+                    dx=int(args.get("dx", 0) or 0),
+                    dy=int(args.get("dy", 0) or 0),
+                )
             if name == "browser_fill":
                 self._show_agent_browser_banner()
                 res = self.browser.fill(
