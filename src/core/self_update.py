@@ -129,12 +129,83 @@ def update(repo: Optional[Path] = None, python_exe: Optional[str] = None) -> Dic
     }
 
 
+def _restart_log_path(repo: Path) -> Path:
+    try:
+        from src.core.workspace_manager import get_workspace_paths
+
+        logs_dir = Path(get_workspace_paths()["agent_logs_dir"])
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        return logs_dir / "restart.log"
+    except Exception:
+        return repo / "restart.log"
+
+
+def _log_restart(log_path: Path, message: str) -> None:
+    try:
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        with open(log_path, "a", encoding="utf-8", errors="replace") as fh:
+            fh.write(f"[{stamp}] {message}\n")
+    except Exception:
+        pass
+
+
+def _spawn_replacement(argv: List[str], repo: Path, log_path: Path) -> bool:
+    """Start the replacement process; never fail silently.
+
+    The child's stdout/stderr go to restart.log (not DEVNULL) so a crash
+    before --replace takes over is visible. On Windows use
+    CREATE_NO_WINDOW instead of DETACHED_PROCESS: pythonw has no console
+    anyway, and detached children lose console inheritance for anything
+    they spawn later.
+    """
+    for attempt, extra in enumerate((True, False)):
+        try:
+            log_fh = open(log_path, "a", encoding="utf-8", errors="replace")
+            kwargs: Dict[str, Any] = {
+                "cwd": str(repo),
+                "stdout": log_fh,
+                "stderr": subprocess.STDOUT,
+                "stdin": subprocess.DEVNULL,
+            }
+            if sys.platform == "win32":
+                kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | (
+                    subprocess.CREATE_NO_WINDOW if extra else 0
+                )
+            elif extra:
+                kwargs["start_new_session"] = True
+            proc = subprocess.Popen(argv, **kwargs)
+            _log_restart(log_path, f"spawned replacement pid={proc.pid} argv={argv}")
+            return True
+        except Exception as exc:  # noqa: BLE001 - logged, then retried plain
+            _log_restart(log_path, f"spawn attempt {attempt + 1} failed: {exc!r}")
+    return False
+
+
+def _health_pid(port: int) -> Optional[int]:
+    import json
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/api/health", timeout=1.0
+        ) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            pid = data.get("pid") if isinstance(data, dict) else None
+            return pid if isinstance(pid, int) else None
+    except Exception:
+        return None
+
+
 def schedule_restart(delay_seconds: float = 4.0) -> Dict[str, Any]:
     """Spawn a replacement app process after a delay; it stops this one.
 
     The delay lets the agent speak the update result first. The new process
     uses the app's own --replace flag, which terminates the old PID and
-    takes over the same ports.
+    takes over the same ports. A watchdog then verifies the takeover: if
+    this process is still the one serving /api/health after ~12s, the
+    replacement never landed, so it respawns once. Every step is written
+    to restart.log — a silent no-restart (seen live 11 Dec 2026) must
+    never be invisible again.
     """
     repo = repo_root()
     app_py = repo / "app.py"
@@ -143,29 +214,54 @@ def schedule_restart(delay_seconds: float = 4.0) -> Dict[str, Any]:
     argv = [sys.executable, str(app_py), "--replace", "--no-browser"]
     # Preserve the ports/tray mode this instance was started with.
     orig = sys.argv[1:]
+    port = 8765
     for flag in ("--port", "--ws-port"):
         if flag in orig:
             i = orig.index(flag)
             if i + 1 < len(orig):
                 argv += [flag, orig[i + 1]]
+                if flag == "--port":
+                    try:
+                        port = int(orig[i + 1])
+                    except ValueError:
+                        pass
     if "--tray" in orig:
         argv.append("--tray")
+    log_path = _restart_log_path(repo)
+    my_pid = os.getpid()
 
-    def _spawn() -> None:
+    def _spawn_and_watch() -> None:
         time.sleep(delay_seconds)
-        kwargs: Dict[str, Any] = {
-            "cwd": str(repo),
-            "stdout": subprocess.DEVNULL,
-            "stderr": subprocess.DEVNULL,
-            "stdin": subprocess.DEVNULL,
-        }
-        if sys.platform == "win32":
-            kwargs["creationflags"] = (
-                subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
-            )
-        else:
-            kwargs["start_new_session"] = True
-        subprocess.Popen(argv, **kwargs)
+        _log_restart(log_path, f"restart requested by pid={my_pid}")
+        if not _spawn_replacement(argv, repo, log_path):
+            _log_restart(log_path, "replacement spawn failed twice; giving up")
+            return
+        deadline = time.time() + 30.0
+        respawned = False
+        while time.time() < deadline:
+            time.sleep(2.0)
+            pid = _health_pid(port)
+            if pid is not None and pid != my_pid:
+                _log_restart(log_path, f"takeover verified: new pid={pid} serving")
+                return
+            if (
+                not respawned
+                and pid == my_pid
+                and time.time() > deadline - 18.0
+            ):
+                respawned = True
+                _log_restart(
+                    log_path, "old pid still serving after 12s; respawning once"
+                )
+                _spawn_replacement(argv, repo, log_path)
+        _log_restart(log_path, "takeover NOT verified within 30s")
 
-    threading.Thread(target=_spawn, daemon=True, name="RoseSelfUpdateRestart").start()
-    return {"ok": True, "restartScheduledInSeconds": delay_seconds, "command": argv}
+    threading.Thread(
+        target=_spawn_and_watch, daemon=True, name="RoseSelfUpdateRestart"
+    ).start()
+    return {
+        "ok": True,
+        "restartScheduledInSeconds": delay_seconds,
+        "command": argv,
+        "restartLog": str(log_path),
+    }
