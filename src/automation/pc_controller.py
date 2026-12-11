@@ -205,6 +205,19 @@ PC_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "vision_click",
+        "description": "SEE the screen and click what you describe — for icons, images, and controls with no text label, or when click_element/click_screen_text cannot find the target. Takes a screenshot, locates the element visually, clicks its centre, and verifies the screen changed. Describe it like a human would: 'the red record button', 'the settings gear icon top-right'. If it is not visible, this honestly says so instead of guessing. Prefer click_element/click_screen_text first when the target has a text label; never guess coordinates yourself when this tool can look.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "description": {"type": "STRING", "description": "What to find and click, described visually (e.g. 'the play button on the video', 'the trash can icon')."},
+                "doubleClick": {"type": "BOOLEAN"},
+                "rightClick": {"type": "BOOLEAN"},
+            },
+            "required": ["description"],
+        },
+    },
+    {
         "name": "read_screen_text",
         "description": "Read all visible text and their (x, y) pixel centers from the current screen using Windows OCR (great for Discord, Electron apps, or custom UIs).",
         "parameters": {"type": "OBJECT", "properties": {}},
@@ -1882,6 +1895,74 @@ class PcController:
 
         return best_target, best_score
 
+    def _vision_click(self, description: str, double_click: bool = False,
+                      right_click: bool = False) -> Dict[str, Any]:
+        """See the screen, ground the described element, click it, verify.
+
+        Vision is the extra layer above the text tools (X, 11 Dec 2026):
+        icons and unlabelled controls have no accessibility name and no
+        OCR text, so only looking at the screenshot can find them. A
+        not-visible element is reported honestly — never a guessed click.
+        """
+        from src.automation.vision_ground import locate
+
+        desc = (description or "").strip()
+        if not desc:
+            return {"ok": False, "error": "Describe what to find and click."}
+        key = ""
+        if self.gemini_key_getter:
+            try:
+                key = str(self.gemini_key_getter() or "")
+            except Exception:
+                key = ""
+        b64 = self.capture_screenshot_base64(max_width=1600, quality=80)
+        if not b64:
+            return {"ok": False, "error": "Could not capture the screen."}
+        found = locate(b64, desc, key)
+        if not found.get("ok"):
+            return {"ok": False, "error": found.get("error", "Vision lookup failed.")}
+        if not found.get("found"):
+            return {
+                "ok": False,
+                "found": False,
+                "error": f"Not visible on screen: {desc}.",
+                "screenShows": found.get("what", ""),
+                "doNotClaimDone": True,
+            }
+        sw, sh = pyautogui.size()
+        x = int((found["x"] / 1000.0) * sw)
+        y = int((found["y"] / 1000.0) * sh)
+        button = "right" if right_click else "left"
+        clicks = 2 if double_click else 1
+        try:
+            before_title = self.get_active_window_title() or ""
+        except Exception:
+            before_title = ""
+        before_titles = self._safe_window_titles()
+        before_thumb = self._capture_screen_thumb(exclude_xy=(x, y))
+        self._flash_click(x, y, label="Vision Click", button=button)
+        ok, err, attempts = self._retry_ui(
+            lambda: pyautogui.click(x=x, y=y, clicks=clicks, button=button),
+            "vision_click",
+        )
+        if not ok:
+            return {"ok": False, "error": err, "attempts": attempts, "retried": True}
+        self.ui_sleep_fn(0.15)
+        self._push_screen_frame()
+        return {
+            "ok": True,
+            "found": True,
+            "what": found.get("what", desc),
+            "confidence": found.get("confidence"),
+            "x": x,
+            "y": y,
+            "dispatched": True,
+            **self._click_verify_fields(
+                before_title, before_titles, before_thumb=before_thumb,
+                exclude_xy=(x, y),
+            ),
+        }
+
     def _click_screen_text(self, query: str, double_click: bool = False, right_click: bool = False,
                            expected: str = "", *, try_native: bool = True) -> Dict[str, Any]:
         q = (query or "").strip()
@@ -2457,6 +2538,13 @@ class PcController:
                     double_click=bool(args.get("doubleClick", False)),
                     right_click=bool(args.get("rightClick", False)),
                     expected=str(args.get("expectedControlName") or "").strip(),
+                )
+
+            if name == "vision_click":
+                return self._vision_click(
+                    description=str(args.get("description", "")),
+                    double_click=bool(args.get("doubleClick", False)),
+                    right_click=bool(args.get("rightClick", False)),
                 )
 
             if name == "read_screen_text":

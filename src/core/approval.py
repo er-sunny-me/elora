@@ -24,7 +24,7 @@ ROUTINE = set("""move_mouse scroll_screen focus_window control_volume media_cont
 save_memory set_user_profile toggle_reminder update_reminder run_reminder record_recommendation_outcome
 configure_agent_settings manage_persona_memory power_control""".split())
 FULL_AUTO_ALLOWED = set("""browser_click browser_drag browser_fill browser_press browser_tabs browser_switch_profile
-browser_close click_coordinates click_element click_screen_text drag_mouse type_text press_hotkey
+browser_close click_coordinates click_element click_screen_text vision_click drag_mouse type_text press_hotkey
 open_app call_pc_agent resume_project_session manage_goal correct_user_model set_clipboard
 run_multi_agent manage_skills manage_mcp_plugins self_update""".split())
 
