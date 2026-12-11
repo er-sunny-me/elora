@@ -1855,6 +1855,9 @@ class RosePcBackend:
         # browser tab needed to wake Rose. A mic that won't open just
         # logs it; browser-mic wake still works.
         self._start_wake_listening()
+        # Voice was on when the last process died (e.g. update restart)?
+        # Bring it back without waiting for a button press.
+        self._maybe_auto_resume_voice()
 
     def _emit_vision_frame(self, b64: str) -> None:
         if not b64:
@@ -2849,6 +2852,62 @@ class RosePcBackend:
         # the next boot restores it instead of starting empty).
         self._persist_text_session()
 
+    # -- Voice auto-resume -------------------------------------------------
+    # If voice was ON when the process died (self-update restart kills the
+    # old instance), the next boot brings voice back by itself — the user
+    # should not have to press Start Live again after every update
+    # (asked 11 Dec 2026). An explicit stop/quit clears the flag, so a
+    # deliberate stop stays stopped.
+    def _voice_resume_path(self) -> str:
+        return os.path.join(get_workspace_paths()["config_dir"], "voice_resume.json")
+
+    def _set_voice_resume(self, on: bool) -> None:
+        try:
+            path = self._voice_resume_path()
+            if on:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as fh:
+                    json.dump({"voiceOn": True, "updatedAt": time.time()}, fh)
+            elif os.path.exists(path):
+                os.remove(path)
+        except Exception:
+            pass
+
+    def _voice_resume_wanted(self) -> bool:
+        try:
+            with open(self._voice_resume_path(), encoding="utf-8") as fh:
+                return bool(json.load(fh).get("voiceOn"))
+        except Exception:
+            return False
+
+    def _maybe_auto_resume_voice(self) -> None:
+        if not self._voice_resume_wanted():
+            return
+
+        def _resume() -> None:
+            time.sleep(3.0)
+            if self.state not in ("idle", "error"):
+                return
+            self._append_log(
+                "System",
+                "Voice was on before restart — auto-starting voice session.",
+                kind="system",
+            )
+            with self._lock:
+                self.settings.local_mic_input = True
+                self.settings.local_speaker_playback = True
+            result = self.start_session(allow_pc_audio=True)
+            if not result.get("ok"):
+                # Do not retry forever on every boot (e.g. missing key).
+                self._set_voice_resume(False)
+                self._append_log(
+                    "System",
+                    f"Voice auto-resume failed: {result.get('error', 'unknown')}",
+                    kind="error",
+                )
+
+        threading.Thread(target=_resume, daemon=True, name="RoseVoiceResume").start()
+
     def start_session(self, client_id=None, allow_pc_audio: bool = False) -> Dict[str, Any]:
         with self._lock:
             return self._start_session_locked(client_id, allow_pc_audio=allow_pc_audio)
@@ -2886,6 +2945,7 @@ class RosePcBackend:
 
         self._session_thread = threading.Thread(target=run_loop, daemon=True, name="RoseGeminiLiveThread")
         self._session_thread.start()
+        self._set_voice_resume(True)
         self._dispatch_hook(
             "session:start",
             {"mode": "voice", "owner": "pc-audio" if allow_pc_audio else "dashboard"},
@@ -2912,6 +2972,7 @@ class RosePcBackend:
                 self._publish_tasks()
                 self._set_state("acting", "Stopping after the current operation...")
                 return {"ok": True, "stopping": True}
+        self._set_voice_resume(False)
         self._audio_owner = None
         self._reset_stream_logs()
         self._stop_after_turn = False
