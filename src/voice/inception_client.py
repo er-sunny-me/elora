@@ -118,7 +118,8 @@ class InceptionPcClient:
             f"1. GATHER INFO FIRST: Inspect actual PC/browser state (`get_screen_state`, `browser_tabs`, `list_directory`, `read_file`, `discover_pc_agents`) or `web_search` official docs before mutating anything. Never run unbounded `Get-ChildItem -Recurse` without `-Depth`.\n"
             f"2. PLAN BEFORE EXECUTING, VERIFY EVERY CHANGE, ZERO HALLUCINATION: Never claim 'done', 'configured', or 'installed' unless a tool ran AND returned `ok: true` AND `verified` is not `false` (`doNotClaimDone` is not `true`).\n"
             f"3. SIMPLE & FAST: Act directly without stalling. Use `get_screen_state` (returns OCR `screenText`, elements, and open Chrome tabs) or `browser_snapshot` / `browser_get_text` to read the screen.\n"
-            f"4. ON-DEMAND SKILLS: Use `use_skill(slug)` ONLY when entering a domain (`browser-automation`, `windows-desktop-control`, `pc-agents-orchestration`, `vault-memory-cron`, etc.) or rely on matched skill playbooks in context.{mem_block}"
+            f"4. ON-DEMAND SKILLS: Use `use_skill(slug)` ONLY when entering a domain (`browser-automation`, `windows-desktop-control`, `pc-agents-orchestration`, `vault-memory-cron`, etc.) or rely on matched skill playbooks in context.\n"
+            f"5. SKILLS/MCP QUESTIONS — EXACT ANSWER, NEVER VAGUE: When asked how many skills you have, to show/list skills, or what MCP servers/templates you have, FIRST call `manage_skills(action=\"list\")` or `manage_mcp_plugins(action=\"list\")` + `manage_mcp_plugins(action=\"templates\")`, then answer with the EXACT count and EVERY name from the tool result. Never say 'several', 'some', or 'and more'.{mem_block}"
         )
 
         messages: List[Dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
