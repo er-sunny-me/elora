@@ -28,7 +28,9 @@ function Refresh-SessionPath {
 function Test-PythonExecutable($exePath, [string[]]$extraArgs = @()) {
     if (-not $exePath) { return $false }
     try {
-        $allArgs = @($extraArgs) + @("-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)")
+        # Rose's dependencies (onnxruntime, numpy) ship wheels for 3.10-3.12 only.
+        # A newer system Python (3.13+) must NOT be picked, or pip install fails.
+        $allArgs = @($extraArgs) + @("-c", "import sys; raise SystemExit(0 if (3, 10) <= sys.version_info < (3, 13) else 1)")
         & $exePath @allArgs *> $null
         return ($LASTEXITCODE -eq 0)
     } catch {
@@ -37,11 +39,13 @@ function Test-PythonExecutable($exePath, [string[]]$extraArgs = @()) {
 }
 
 function Resolve-PythonCommand {
+    # Prefer an explicitly compatible version first: plain "python" may be a
+    # too-new release (3.13+) even when a compatible one is also installed.
     $candidates = @(
-        @{ Exe = "python"; Args = @() },
         @{ Exe = "py"; Args = @("-3.12") },
         @{ Exe = "py"; Args = @("-3.11") },
         @{ Exe = "py"; Args = @("-3.10") },
+        @{ Exe = "python"; Args = @() },
         @{ Exe = "py"; Args = @("-3") }
     )
     foreach ($c in $candidates) {
@@ -70,14 +74,16 @@ function Ensure-Python {
     if ($py) { return $py }
     $winget = Get-Command winget -ErrorAction SilentlyContinue
     if (-not $winget) {
-        throw "Python 3.10+ not found and winget is unavailable. Install Python 3.11 from https://www.python.org/downloads/windows/ and re-run."
+        throw "No compatible Python (3.10-3.12) found and winget is unavailable. Install Python 3.12 from https://www.python.org/downloads/windows/ and re-run."
     }
-    Write-Step "Python 3.10+ not found. Installing Python 3.11 via winget..."
-    & $winget.Source install --id Python.Python.3.11 -e --silent --accept-package-agreements --accept-source-agreements
+    # Side-by-side install: the user's existing Python is left untouched;
+    # Rose's .venv is built from this compatible one.
+    Write-Step "No compatible Python (3.10-3.12) found. Installing Python 3.12 alongside your existing Python via winget..."
+    & $winget.Source install --id Python.Python.3.12 -e --silent --accept-package-agreements --accept-source-agreements
     Refresh-SessionPath
     $py = Resolve-PythonCommand
     if (-not $py) {
-        throw "Python 3.11 installed, please restart PowerShell once and re-run this command."
+        throw "Python 3.12 installed, please restart PowerShell once and re-run this command."
     }
     return $py
 }
@@ -193,6 +199,12 @@ function Install-RoseMain {
     $venvPython = Join-Path $venvDir "Scripts\python.exe"
     $venvPythonW = Join-Path $venvDir "Scripts\pythonw.exe"
 
+    if ((Test-Path $venvPython) -and (-not (Test-PythonExecutable $venvPython))) {
+        # An earlier run may have built .venv from an incompatible Python
+        # (e.g. 3.13+); pip would keep failing inside it. Rebuild it.
+        Write-Step "Existing .venv uses an incompatible Python. Rebuilding it..."
+        Remove-Item -Recurse -Force $venvDir
+    }
     if (-not (Test-Path $venvPython)) {
         Write-Step "Creating Python virtual environment (.venv)..."
         $mkArgs = @($pyCmd.Args) + @("-m", "venv", $venvDir)

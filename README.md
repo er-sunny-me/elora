@@ -218,7 +218,7 @@ Execution modes supported in `src/intelligence/multi_agent.py`: `auto` (smart ro
 
 ### Option A: One-Click Install (Recommended)
 
-Run **one command** in Windows PowerShell (no Node.js required; auto-installs Python 3.11 via `winget` if missing, sets up `.venv`, creates Desktop & Start Menu **`Rose AI`** shortcuts with system tray support, and launches Rose):
+Run **one command** in Windows PowerShell (no Node.js required; auto-installs a compatible Python 3.12 via `winget` if no Python 3.10–3.12 is present (a newer system Python is left untouched), sets up `.venv`, creates Desktop & Start Menu **`Rose AI`** shortcuts with system tray support, and launches Rose):
 
 ```powershell
 irm https://raw.githubusercontent.com/er-sunny-me/rose-pc/main/scripts/install.ps1 | iex
