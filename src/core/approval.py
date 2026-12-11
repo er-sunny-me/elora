@@ -141,24 +141,98 @@ def needs_approval(level, name, args):
     return True
 
 
+# Routine interaction tools the user may allow once for the whole session
+# (balanced/full_auto only — the caller passes remember=True). A browser
+# task otherwise prompts for every single click/drag/fill, which reads as
+# an endless popup pile-up. Destructive and sensitive actions are never in
+# this set and always prompt.
+SESSION_REMEMBER_TOOLS = frozenset({
+    "browser_click", "browser_drag", "browser_fill", "browser_press",
+    "browser_scroll", "click_coordinates", "click_element",
+    "click_screen_text", "drag_mouse",
+})
+# After a decline, an identical retry inside this window returns "declined"
+# without a new popup (agent retry loops were re-prompting instantly).
+DECLINE_COOLDOWN_SECONDS = 30
+
+
 class ApprovalDialog:
+    """One visible popup at a time, queued; identical concurrent requests
+    share one popup and one answer; routine interaction tools can be
+    allowed for the session. Previously every ask() spawned its own
+    MessageBox immediately, so parallel/repeated actions stacked popups
+    in the background faster than the user could answer them."""
+
     def __init__(self):
         self._lock = threading.Lock()
-        self._pending = set()
+        self._pending = set()          # cancel signals of live asks
+        self._show_lock = threading.Lock()  # serializes visible popups
+        self._inflight = {}            # signature -> [done Event, result]
+        self._session_allowed = set()  # tool names allowed this session
+        self._declined_until = {}      # signature -> monotonic deadline
 
     def cancel(self):
         with self._lock:
             for signal in self._pending:
                 signal.set()
 
-    def ask(self, name, args, notify, timeout=60):
+    def ask(self, name, args, notify, timeout=60, remember=False):
         details = sanitize_args(name, args)
         preview = str(args.get("command", "")) if name == "run_powershell" else json.dumps(details, ensure_ascii=False)
         if len(preview) > 3000 or "\0" in preview:
             return "preview_unavailable"
+        signature = name + "\n" + preview
+        remember = bool(remember) and name in SESSION_REMEMBER_TOOLS \
+            and not is_destructive(name, args)
+        with self._lock:
+            if remember and name in self._session_allowed:
+                return "approved"
+            if self._declined_until.get(signature, 0) > time.monotonic():
+                return "declined"
+            entry = self._inflight.get(signature)
+            if entry is None:
+                entry = [threading.Event(), None]
+                self._inflight[signature] = entry
+                owner = True
+            else:
+                owner = False
+        if not owner:
+            # Same action already has a popup up: share its answer instead
+            # of stacking a second dialog for the identical request.
+            entry[0].wait(timeout + 5)
+            return entry[1] or "expired"
         signal = threading.Event()
         with self._lock:
             self._pending.add(signal)
+        result = "dialog_unavailable"
+        try:
+            # Queue behind any popup already visible; bail out if cancelled
+            # while waiting so a stopped task leaves no orphan dialog.
+            while not self._show_lock.acquire(timeout=0.1):
+                if signal.is_set():
+                    result = "cancelled"
+                    return result
+            try:
+                if signal.is_set():
+                    result = "cancelled"
+                    return result
+                result = self._show_once(name, preview, notify, timeout, signal)
+                return result
+            finally:
+                self._show_lock.release()
+        finally:
+            with self._lock:
+                self._pending.discard(signal)
+                self._inflight.pop(signature, None)
+                if result == "approved" and remember:
+                    self._session_allowed.add(name)
+                elif result == "declined":
+                    self._declined_until[signature] = \
+                        time.monotonic() + DECLINE_COOLDOWN_SECONDS
+                entry[1] = result
+                entry[0].set()
+
+    def _show_once(self, name, preview, notify, timeout, signal):
         try:
             notify(f"Waiting for Windows approval: {name} (up to {timeout}s)")
             with subprocess.Popen([sys.executable, str(Path(__file__).resolve())],
@@ -178,9 +252,6 @@ class ApprovalDialog:
                         proc.kill()
         except OSError:
             return "dialog_unavailable"
-        finally:
-            with self._lock:
-                self._pending.discard(signal)
 
 
 class ApprovalAudit:
@@ -247,6 +318,11 @@ class ApprovalAudit:
 
 if __name__ == "__main__":
     tool, preview = json.load(sys.stdin)
-    result = ctypes.windll.user32.MessageBoxW(None, preview, f"Rose — Allow {tool}?",
-                                             0x04 | 0x30 | 0x100 | 0x40000)
+    # MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 (No is the safe default) |
+    # MB_SETFOREGROUND | MB_TOPMOST — the popup must come to the front and
+    # ask clearly, not lurk behind other windows.
+    text = f"Rose wants to run: {tool}\n\n{preview}\n\nAllow this?"
+    result = ctypes.windll.user32.MessageBoxW(
+        None, text, f"Rose — Allow {tool}?",
+        0x04 | 0x30 | 0x100 | 0x10000 | 0x40000)
     sys.exit(0 if result == 6 else 2)

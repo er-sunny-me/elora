@@ -836,7 +836,7 @@ class BrowserProvider:
             "refs": snap.get("refs", {}),
         }
 
-    def drag(self, target: str, to_target: str = "", dx: int = 0, dy: int = 0) -> Dict[str, Any]:
+    def drag(self, target: str, to_target: str = "", dx: int = 0, dy: int = 0, value=None) -> Dict[str, Any]:
         # agent-browser CLI drag support is unverified in this repo; do not
         # invent a CLI verb. The extension bridge implements real drag.
         return {

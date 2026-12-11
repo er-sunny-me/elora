@@ -21,7 +21,7 @@ import pyautogui
 import pyperclip
 from PIL import Image
 import src.automation.agent_caller as agent_caller
-from src.core.approval import ApprovalAudit, ApprovalDialog, needs_approval
+from src.core.approval import ApprovalAudit, ApprovalDialog, needs_approval, sanitize_args
 import src.automation.research_helper as research_helper
 from src.automation.browser_provider import BrowserProvider
 from src.core.click_overlay import AgentControlBanner, ClickHighlightOverlay
@@ -667,7 +667,7 @@ PC_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "browser_drag",
-        "description": "Drag a page element (slider, sortable item, draggable card) by @ref or visible label, onto another element (toTarget) or by dx/dy pixels, via a pointer-event sequence with intermediate steps in real Chrome. Ambiguous labels return candidates instead of guessing — snapshot and use the exact @ref.",
+        "description": "Drag a page element (slider, sortable item, draggable card) by @ref or visible label, onto another element (toTarget) or by dx/dy pixels, via a pointer-event sequence with intermediate steps in real Chrome. For a range slider, pass value to set it exactly (e.g. value=3.5) — synthetic pointer drags alone cannot move a native slider thumb. Ambiguous labels return candidates instead of guessing — snapshot and use the exact @ref.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
@@ -675,6 +675,7 @@ PC_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
                 "toTarget": {"type": "STRING", "description": "Optional drop-target @ref or label."},
                 "dx": {"type": "INTEGER", "description": "Horizontal pixels when toTarget is not given."},
                 "dy": {"type": "INTEGER", "description": "Vertical pixels when toTarget is not given."},
+                "value": {"type": "NUMBER", "description": "Exact target value for a range slider (snapped to its step). Preferred over dx for sliders."},
                 "tabId": {"type": "INTEGER", "description": "Optional Chrome tab ID."},
             },
             "required": ["target"],
@@ -1222,6 +1223,7 @@ class PcController:
         self._ps_jobs: Dict[str, Dict[str, Any]] = {}
         self._ps_job_seq = 0
         self.approval = ApprovalDialog()
+        self._preapproved = set()  # (tool, args) already approved by an outer gate
         self.audit = ApprovalAudit(path=audit_log_path)
         self._last_elements: Dict[str, Dict[str, Any]] = {}
         self._observed_hwnd = None
@@ -1541,6 +1543,7 @@ class PcController:
                 dx=int(args.get("dx", 0) or 0),
                 dy=int(args.get("dy", 0) or 0),
                 tab_id=tab_id,
+                value=(float(args["value"]) if args.get("value") is not None else None),
             )
             if res.get("ok") and not res.get("background"):
                 self._push_screen_frame()
@@ -2187,6 +2190,14 @@ class PcController:
     # and inspecting configuration must never lock the agent out.
     _SKILL_SCOPE_EXEMPT = frozenset({"use_skill", "get_agent_configuration"})
 
+    @staticmethod
+    def _approval_signature(name: str, args: Dict[str, Any]) -> str:
+        try:
+            return name + "\n" + json.dumps(sanitize_args(name, args),
+                                             ensure_ascii=False, sort_keys=True, default=str)
+        except Exception:
+            return name
+
     def execute(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
         # Skills v2 allowed-tools gate: inside an explicitly activated
         # skill scope, tools outside allowed-tools need user approval
@@ -2198,9 +2209,12 @@ class PcController:
         ):
             level = self.approval_level() if self.approval_level else ("balanced" if self.confirm_sensitive() else None)
             if level != "full_access":
-                decision = self.approval.ask(name, args, self.on_progress)
+                decision = self.approval.ask(name, args, self.on_progress,
+                                             remember=level in ("balanced", "full_auto"))
                 self.audit.record(level or "skill_scope", name, args, decision,
                                   reason=f"outside allowed-tools of skill {self._active_skill_name}")
+                if decision == "approved":
+                    self._preapproved.add(self._approval_signature(name, args))
                 if decision != "approved":
                     return {
                         "ok": False,
@@ -2223,9 +2237,12 @@ class PcController:
                     self._maybe_attach_domain_skill(name, res)
                 return res
             if policy.get("destructive") and level != "full_access":
-                decision = self.approval.ask(name, args, self.on_progress)
+                decision = self.approval.ask(name, args, self.on_progress,
+                                             remember=level in ("balanced", "full_auto"))
                 self.audit.record(level or "mcp_destructive", name, args, decision,
                                   reason="MCP destructiveHint annotation")
+                if decision == "approved":
+                    self._preapproved.add(self._approval_signature(name, args))
                 if decision != "approved":
                     return {"ok": False, "declined": True, "approval": decision,
                             "error": f"Destructive MCP tool '{name}' was not approved "
@@ -2252,8 +2269,17 @@ class PcController:
         try:
             level = self.approval_level() if self.approval_level else ("balanced" if self.confirm_sensitive() else None)
             if level:
-                if name != "search_workspace_rag" and needs_approval(level, name, args):
-                    decision = self.approval.ask(name, args, self.on_progress)
+                _sig = self._approval_signature(name, args)
+                if _sig in self._preapproved:
+                    # An outer gate (skill scope / MCP policy) already asked
+                    # for this exact action; asking again was one source of
+                    # the repeated-popup pile-up.
+                    self._preapproved.discard(_sig)
+                    self.audit.record(level, name, args, "approved",
+                                      reason="pre-approved by outer gate")
+                elif name != "search_workspace_rag" and needs_approval(level, name, args):
+                    decision = self.approval.ask(name, args, self.on_progress,
+                                             remember=level in ("balanced", "full_auto"))
                     self.audit.record(level, name, args, decision)
                     if decision != "approved":
                         return {"ok": False, "declined": True, "approval": decision,
@@ -2953,6 +2979,7 @@ class PcController:
                     to_target=str(args.get("toTarget", "") or ""),
                     dx=int(args.get("dx", 0) or 0),
                     dy=int(args.get("dy", 0) or 0),
+                    value=(float(args["value"]) if args.get("value") is not None else None),
                 )
             if name == "browser_fill":
                 self._show_agent_browser_banner()

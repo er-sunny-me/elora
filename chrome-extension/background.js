@@ -831,7 +831,7 @@ async function handleCommand(command, args) {
       await injectTargeting(tab.id);
       const [{ result }] = await chrome.scripting.executeScript({
         target: { tabId: tab.id },
-        func: async (rawTarget, toTarget, dx, dy) => {
+        func: async (rawTarget, toTarget, dx, dy, value) => {
           const T = window.__roseTargeting;
           if (!T) return { ok: false, verified: false, doNotClaimDone: true, error: "Targeting engine failed to inject." };
           const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -855,7 +855,7 @@ async function handleCommand(command, args) {
           }
           const before = T.pageState(document, window);
           const beforeValue = typeof el.value === "string" ? el.value : "";
-          const path = T.dragElement(el, window, { dx, dy, toEl });
+          const path = T.dragElement(el, window, { dx, dy, toEl, value });
           await sleep(300);
           const after = T.pageState(document, window);
           const check = T.verifyChange(before, after);
@@ -869,9 +869,13 @@ async function handleCommand(command, args) {
             path,
             changeSignals: check.signals,
             valueChanged,
+            slider: Boolean(path && path.slider),
+            valueBefore: path ? path.valueBefore : undefined,
+            valueAfter: path ? path.valueAfter : undefined,
           };
         },
-        args: [target, String(args.toTarget || ""), Number(args.dx) || 0, Number(args.dy) || 0],
+        args: [target, String(args.toTarget || ""), Number(args.dx) || 0, Number(args.dy) || 0,
+          args.value == null || args.value === "" ? null : Number(args.value)],
       });
       await pushBadgeToTab(tab.id, tab.active ? "Controlled by Agent" : "Background tab controlled", false);
       return {

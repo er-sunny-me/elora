@@ -75,6 +75,28 @@ class TestTargetingWiring(unittest.TestCase):
         self.assertEqual(seen["args"]["toTarget"], "@e7")
         self.assertEqual(seen["args"]["tabId"], 42)
 
+    def test_slider_drag_harness(self):
+        # Native range thumbs ignore synthetic pointer events; the harness
+        # proves dragElement moves the value via native setter + input/change.
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+        proc = subprocess.run(
+            [node, str(ROOT / "tests" / "fixtures" / "slider_drag_harness.js")],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        report = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertEqual(report["passed"], report["total"], report["cases"])
+
+    def test_bridge_drag_passes_slider_value(self):
+        from src.automation.extension_bridge import ChromeExtensionBridge
+        bridge = ChromeExtensionBridge.__new__(ChromeExtensionBridge)
+        seen = {}
+        bridge._command = lambda command, args, timeout=20: seen.update(args=args) or {"ok": True}
+        bridge.drag("@e3", value=3.5)
+        self.assertEqual(seen["args"]["value"], 3.5)
+
     def test_provider_drag_is_honest_without_extension(self):
         from src.automation.browser_provider import BrowserProvider
         provider = BrowserProvider.__new__(BrowserProvider)

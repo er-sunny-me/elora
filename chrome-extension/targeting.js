@@ -230,22 +230,129 @@
     return { x: Math.round(c.x), y: Math.round(c.y) };
   }
 
+  // ---- Range sliders ------------------------------------------------------
+  // A native <input type=range> thumb is moved by the browser's own input
+  // pipeline, which only responds to TRUSTED input. Synthetic PointerEvent/
+  // MouseEvent dispatched from script (isTrusted=false) never change the
+  // value — that is why pointer-sequence drags left sliders untouched.
+  // The reliable scripted path: compute the target value, set it through
+  // the native value setter (so framework value trackers notice), and fire
+  // bubbling input/change events, while still running the pointer sequence
+  // so page listeners that watch the drag see a coherent gesture.
+
+  function isRangeInput(el) {
+    return Boolean(el) && (el.tagName || "").toLowerCase() === "input" &&
+      String(el.type || el.getAttribute && el.getAttribute("type") || "").toLowerCase() === "range";
+  }
+
+  function rangeBounds(el) {
+    var min = parseFloat(el.min);
+    var max = parseFloat(el.max);
+    var step = parseFloat(el.step);
+    if (!isFinite(min)) min = 0;
+    if (!isFinite(max) || max <= min) max = min + 100;
+    if (!isFinite(step) || step <= 0) step = 1;
+    return { min: min, max: max, step: step };
+  }
+
+  // Snap to the step grid anchored at min, clamp to [min, max], and trim
+  // float noise (3.5000000001 -> 3.5).
+  function snapRangeValue(value, bounds) {
+    var v = Math.min(bounds.max, Math.max(bounds.min, value));
+    v = bounds.min + Math.round((v - bounds.min) / bounds.step) * bounds.step;
+    v = Math.min(bounds.max, Math.max(bounds.min, v));
+    return Math.round(v * 1e10) / 1e10;
+  }
+
+  // Desired slider value from explicit value, a drop-target position, or a
+  // pixel delta mapped onto the track. Pure math on plain numbers so the
+  // Node harness can test it without a DOM.
+  function rangeTargetValue(spec) {
+    var bounds = { min: spec.min, max: spec.max, step: spec.step };
+    var raw;
+    if (spec.value != null && isFinite(Number(spec.value))) {
+      raw = Number(spec.value);
+    } else if (spec.fraction != null && isFinite(Number(spec.fraction))) {
+      raw = spec.min + Math.min(1, Math.max(0, Number(spec.fraction))) * (spec.max - spec.min);
+    } else {
+      var span = spec.vertical ? spec.trackHeight : spec.trackWidth;
+      var delta = spec.vertical ? -(Number(spec.dy) || 0) : (Number(spec.dx) || 0);
+      var frac = span > 0 ? delta / span : 0;
+      raw = spec.current + frac * (spec.max - spec.min);
+    }
+    return snapRangeValue(raw, bounds);
+  }
+
+  function setRangeValue(el, win, value) {
+    // Native setter bypasses React/Vue value trackers that swallow plain
+    // `el.value = x` assignments.
+    var proto = win.HTMLInputElement && win.HTMLInputElement.prototype;
+    var desc = proto && Object.getOwnPropertyDescriptor(proto, "value");
+    if (desc && desc.set) desc.set.call(el, String(value));
+    else el.value = String(value);
+  }
+
+  function fireValueEvent(el, win, type) {
+    var ev;
+    try { ev = new win.Event(type, { bubbles: true, cancelable: false }); }
+    catch (_e) { ev = { type: type, bubbles: true }; }
+    el.dispatchEvent(ev);
+  }
+
   // Drag via a pointer sequence with intermediate steps (sliders and
   // sortable lists need the moves, not just down/up). Also fires HTML5
-  // drag events when the source is draggable.
+  // drag events when the source is draggable. Native range inputs get the
+  // value-set treatment above, stepped so live readouts update mid-drag.
   function dragElement(el, win, opts) {
     opts = opts || {};
     el.scrollIntoView({ behavior: "instant", block: "center", inline: "center" });
+    if (typeof el.focus === "function") { try { el.focus(); } catch (_e) {} }
+    var rect = el.getBoundingClientRect();
+    var range = isRangeInput(el);
+    var bounds = range ? rangeBounds(el) : null;
+    var valueBefore = range ? parseFloat(el.value) : null;
+    var valueAfter = null;
+    var vertical = range && rect.height > rect.width;
+    if (range) {
+      var spec = {
+        min: bounds.min, max: bounds.max, step: bounds.step,
+        current: isFinite(valueBefore) ? valueBefore : bounds.min,
+        value: opts.value, dx: opts.dx, dy: opts.dy, vertical: vertical,
+        trackWidth: rect.width, trackHeight: rect.height,
+      };
+      if (opts.toEl && opts.value == null) {
+        var tc = centerOf(opts.toEl);
+        spec.fraction = vertical
+          ? 1 - (tc.y - rect.top) / Math.max(1, rect.height)
+          : (tc.x - rect.left) / Math.max(1, rect.width);
+      }
+      valueAfter = rangeTargetValue(spec);
+    }
+    // Start on the thumb (where the value currently sits), not the track
+    // centre, so the gesture reads like a real grab.
     var start = centerOf(el);
+    if (range && bounds.max > bounds.min) {
+      var fracNow = (spec.current - bounds.min) / (bounds.max - bounds.min);
+      if (vertical) start.y = rect.bottom - fracNow * rect.height;
+      else start.x = rect.left + fracNow * rect.width;
+    }
     var endX = start.x + (Number(opts.dx) || 0);
     var endY = start.y + (Number(opts.dy) || 0);
     if (opts.toEl) {
       var t = centerOf(opts.toEl);
       endX = t.x; endY = t.y;
     }
+    if (range && opts.value != null && bounds.max > bounds.min) {
+      var fracEnd = (valueAfter - bounds.min) / (bounds.max - bounds.min);
+      if (vertical) { endY = rect.bottom - fracEnd * rect.height; endX = start.x; }
+      else { endX = rect.left + fracEnd * rect.width; endY = start.y; }
+    }
     var steps = Math.max(5, Math.min(30, Number(opts.steps) || 12));
+    dispatchPointer(el, "pointerover", start.x, start.y, win);
+    dispatchPointer(el, "mouseover", start.x, start.y, win);
     dispatchPointer(el, "pointerdown", start.x, start.y, win);
     dispatchPointer(el, "mousedown", start.x, start.y, win);
+    try { if (el.setPointerCapture) el.setPointerCapture(1); } catch (_e) {}
     var dataTransfer = null;
     if (el.draggable) {
       try {
@@ -255,11 +362,25 @@
         }));
       } catch (_e) {}
     }
+    var doc = el.ownerDocument || win.document;
     for (var i = 1; i <= steps; i++) {
       var x = start.x + ((endX - start.x) * i) / steps;
       var y = start.y + ((endY - start.y) * i) / steps;
       dispatchPointer(el, "pointermove", x, y, win);
       dispatchPointer(el, "mousemove", x, y, win);
+      // Many drag libraries listen on document/window once the drag starts.
+      if (doc) {
+        dispatchPointer(doc, "pointermove", x, y, win);
+        dispatchPointer(doc, "mousemove", x, y, win);
+      }
+      if (range) {
+        var mid = snapRangeValue(
+          spec.current + ((valueAfter - spec.current) * i) / steps, bounds);
+        if (String(mid) !== String(el.value)) {
+          setRangeValue(el, win, mid);
+          fireValueEvent(el, win, "input");
+        }
+      }
       if (dataTransfer && opts.toEl) {
         try {
           opts.toEl.dispatchEvent(new win.DragEvent("dragover", {
@@ -280,11 +401,27 @@
     }
     dispatchPointer(el, "pointerup", endX, endY, win);
     dispatchPointer(el, "mouseup", endX, endY, win);
-    return {
+    if (doc) {
+      dispatchPointer(doc, "pointerup", endX, endY, win);
+      dispatchPointer(doc, "mouseup", endX, endY, win);
+    }
+    try { if (el.releasePointerCapture) el.releasePointerCapture(1); } catch (_e) {}
+    var result = {
       from: { x: Math.round(start.x), y: Math.round(start.y) },
       to: { x: Math.round(endX), y: Math.round(endY) },
       steps: steps,
     };
+    if (range) {
+      if (String(valueAfter) !== String(el.value)) {
+        setRangeValue(el, win, valueAfter);
+        fireValueEvent(el, win, "input");
+      }
+      fireValueEvent(el, win, "change");
+      result.slider = true;
+      result.valueBefore = valueBefore;
+      result.valueAfter = parseFloat(el.value);
+    }
+    return result;
   }
 
   function pageState(doc, win) {
@@ -321,6 +458,9 @@
     collectElements: collectElements,
     clickElement: clickElement,
     dragElement: dragElement,
+    isRangeInput: isRangeInput,
+    rangeTargetValue: rangeTargetValue,
+    snapRangeValue: snapRangeValue,
     pageState: pageState,
     verifyChange: verifyChange,
   };
