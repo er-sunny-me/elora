@@ -2151,6 +2151,9 @@ class RosePcBackend:
                             root = self.workspace_info.get("root") if isinstance(getattr(self, "workspace_info", None), dict) else None
                             append_agent_log_file(e["who"], e["text"], e.get("kind", "chat"), e.get("ts"), root=root)
                         break
+            # A finished voice/text turn must survive an update restart
+            # even if no _append_log/_reset_stream_logs follows it.
+            self._persist_chat_log(force=True)
         self._broadcast({"type": event_type, "entry": target_entry})
 
     def _on_multi_agent_update(self, rec: Dict[str, Any]) -> None:
@@ -2343,11 +2346,17 @@ class RosePcBackend:
                 entries = json.load(fh)
             if not isinstance(entries, list):
                 return
+            restored = 0
             for entry in entries:
                 if isinstance(entry, dict) and entry.get("text") is not None:
                     self._logs.append(entry)
+                    restored += 1
                     if isinstance(entry.get("id"), int):
                         self._log_seq = max(self._log_seq, entry["id"])
+            if restored:
+                # Visible in rose_runtime.log so a missing history can be
+                # diagnosed instead of guessed at (11 Dec 2026).
+                print(f"[chat] restored {restored} dashboard chat entries")
         except Exception:
             pass  # missing/corrupt file = fresh chat, never break boot
 
