@@ -102,6 +102,19 @@ def _now_label() -> str:
     return datetime.now().strftime("%H:%M:%S")
 
 
+def purge_session_log_entries(entries, session_id: str):
+    """Dashboard chat lines that survive deleting ``session_id``.
+
+    Entries stamped with another session stay; unstamped legacy
+    entries belong to "main", so they go only when main is deleted.
+    Pure helper so the delete rule is testable without a backend."""
+    return [
+        e
+        for e in entries
+        if (e.get("sessionId") or DEFAULT_SESSION_ID) != session_id
+    ]
+
+
 def _format_command_preview(name: str, args: Optional[Dict[str, Any]]) -> str:
     """Build a human-readable, secret-safe command/tool preview for logs and Web UI."""
     safe = sanitize_args(name, args or {})
@@ -1841,6 +1854,9 @@ class RosePcBackend:
             from src.core import self_update as _self_update
 
             def _on_update_available(info: Dict[str, Any]) -> None:
+                # Kept for GET /api/update so the dashboard can show
+                # the Settings update dot without re-fetching.
+                self._update_info = info
                 self._append_log(
                     "System",
                     f"Update available: {info.get('behindBy')} new commit(s) on GitHub "
@@ -2390,6 +2406,12 @@ class RosePcBackend:
                 "who": who,
                 "text": text,
                 "kind": kind,
+                # Which conversation this line belongs to, so the
+                # dashboard sidebar can show/delete chats separately
+                # (entries saved before this have no stamp = "main").
+                "sessionId": getattr(
+                    self, "_active_text_session_id", DEFAULT_SESSION_ID
+                ),
             }
             self._logs.append(entry)
         root = self.workspace_info.get("root") if isinstance(getattr(self, "workspace_info", None), dict) else None
@@ -2840,6 +2862,20 @@ class RosePcBackend:
                 return {"ok": False, "error": f"Unknown session {session_id!r}"}
             if store.delete_session(session_id):
                 logger.info("Deleted text session %s", session_id)
+                # The dashboard chat log must forget the deleted
+                # conversation too, or it would keep showing (and
+                # re-persisting) a chat the user just deleted.
+                # Unstamped entries predate per-session stamping and
+                # belong to "main".
+                with self._lock:
+                    self._logs = deque(
+                        purge_session_log_entries(self._logs, session_id),
+                        maxlen=300,
+                    )
+                    remaining = list(self._logs)
+                self._persist_chat_log(force=True)
+                self._broadcast({"type": "logs_reset", "logs": remaining})
+                self._broadcast({"type": "sessions_changed"})
                 return {"ok": True, "sessionId": session_id}
             return {"ok": False, "error": f"Unknown session {session_id!r}"}
         except Exception as exc:
@@ -3779,6 +3815,20 @@ def make_http_handler(backend: RosePcBackend):
                 # Python callers, with the active session flagged.
                 self._send_json(200, backend.list_text_sessions())
                 return
+            if path == "/api/update":
+                # Dashboard Settings → About & Updates + update dot.
+                # version() is instant/offline; updateAvailable comes
+                # from the startup check (absent until it has run, so
+                # the dot only shows when an update is really known).
+                from src.core import self_update as _self_update
+
+                info = dict(_self_update.version())
+                known = getattr(backend, "_update_info", None) or {}
+                info["updateAvailable"] = bool(known.get("updateAvailable"))
+                info["behindBy"] = known.get("behindBy") or 0
+                info["incomingCommits"] = known.get("incomingCommits") or []
+                self._send_json(200, info)
+                return
             if path == "/api/skills":
                 # Run 75 (OpenClaw gateway inventory): the dashboard's
                 # Skills panel reads the installed catalog here — the
@@ -3993,6 +4043,26 @@ def make_http_handler(backend: RosePcBackend):
             if path == "/api/chat":
                 res = backend.send_text(str(body.get("text", "")))
                 self._send_json(200 if res.get("ok") else 400, res)
+                return
+
+            if path == "/api/sessions/new":
+                # Dashboard "+ New Chat": fresh conversation, old one
+                # stays in the sidebar list (nothing deleted).
+                label = str(body.get("label") or "").strip() or None
+                res = backend.new_text_session(label)
+                if res.get("ok"):
+                    backend._broadcast({"type": "sessions_changed"})
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+
+            if path == "/api/sessions/switch":
+                # Dashboard sidebar: open a saved conversation.
+                res = backend.switch_text_session(
+                    str(body.get("sessionId") or "").strip()
+                )
+                if res.get("ok"):
+                    backend._broadcast({"type": "sessions_changed"})
+                self._send_json(200 if res.get("ok") else 404, res)
                 return
 
             if path == "/api/multi-agent/run":
@@ -4517,6 +4587,16 @@ def make_http_handler(backend: RosePcBackend):
             if path == "/api/commands":
                 backend.clear_commands()
                 self._send_json(200, {"ok": True})
+                return
+            if path.startswith("/api/sessions/"):
+                # Dashboard sidebar trash icon: delete one conversation
+                # (session file + its dashboard chat lines).
+                sid = urllib.parse.unquote(path.rsplit("/", 1)[-1]).strip()
+                if not sid:
+                    self._send_json(400, {"ok": False, "error": "session id is required."})
+                    return
+                res = backend.delete_text_session(sid)
+                self._send_json(200 if res.get("ok") else 404, res)
                 return
             if path == "/api/macros" or path.startswith("/api/macros/"):
                 qs = urllib.parse.parse_qs(parsed.query)
