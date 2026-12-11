@@ -18,15 +18,20 @@ def ensure_rose_ico(
     ico_path: str = DEFAULT_ICO_PATH,
     source_image: Optional[str] = None,
 ) -> Optional[str]:
-    """Generate assets/rose.ico from Rose's 2D avatar image if missing."""
-    if os.path.isfile(ico_path) and os.path.getsize(ico_path) > 0:
-        return ico_path
+    """Generate assets/rose.ico from the Rose icon image.
+
+    Regenerates when the source image is newer than the .ico, so an
+    updated icon ships to the tray/shortcut on the next start."""
     candidates = [
         source_image,
+        str(ASSETS_DIR / "rose-icon.png"),
         str(ASSETS_DIR / "rose-avatar.png"),
         str(ASSETS_DIR / "avatar-2d" / "Rose-preview.webp"),
     ]
     src = next((c for c in candidates if c and os.path.isfile(c)), None)
+    if os.path.isfile(ico_path) and os.path.getsize(ico_path) > 0:
+        if not src or os.path.getmtime(ico_path) >= os.path.getmtime(src):
+            return ico_path
     if not src:
         return None
     try:
