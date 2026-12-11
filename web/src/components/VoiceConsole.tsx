@@ -41,6 +41,7 @@ import {
 } from "./AgentSwarmView";
 import { RoseAvatar } from "./RoseAvatar";
 import { JarvisOrb } from "./JarvisOrb";
+import { VoiceWave } from "./VoiceWave";
 
 interface VoiceConsoleProps {
   liveConnected: boolean;
@@ -519,10 +520,8 @@ export function VoiceConsole({
               activeWorkers={activeWorkerCount}
               size={46}
             />
-            <span className={`simple-state-pill state-${state}`}>
-              <span className="simple-state-dot" />
-              {statusText || state}
-            </span>
+            {/* No status pill here: the sidebar carries the one
+                "Online · Ready" line for the whole UI. */}
             {(liveConnected || wakeArmed) && (
               <span className="simple-mic-pill">
                 {activeInput ? activeInput.split("(")[0].trim() : "Mic"} ·{" "}
@@ -610,7 +609,7 @@ export function VoiceConsole({
                 Talk via <strong>Live Voice</strong>, send a chat prompt, or spawn a{" "}
                 <strong>Multi-Agent Team</strong> &amp; watch every worker live.
                 <br />
-                Quick kaam (chat, browser status, screen) turant hoga — bada coding/research kaam auto agents ko jayega.
+                Quick tasks (chat, browser status, screen) happen instantly — bigger coding or research work is handed to agents automatically.
               </p>
               <div className="chip-row" style={{ marginTop: 14 }}>
                 {QUICK_CHIPS.map(({ label, icon: Icon }) => (
@@ -813,7 +812,7 @@ export function VoiceConsole({
               <Swords size={12} />
               Provider Battle
             </button>
-            <span className="composer-mode-hint">Chat/Auto = fast kaam turant, Battle = models race</span>
+            <span className="composer-mode-hint">Chat/Auto = quick tasks instantly, Battle = models race</span>
           </div>
 
           {composerMode === "multi_model" && (
@@ -854,7 +853,7 @@ export function VoiceConsole({
                   ? "Describe goal -> spawns Research, Coding, Testing & Judge agents..."
                   : composerMode === "multi_task"
                   ? "Describe parallel work -> spawns independent workers side-by-side..."
-                  : "Message Rose... quick task turant, bada task auto-delegate hoga"
+                  : "Message Rose… quick tasks instantly, big tasks auto-delegated"
               }
             />
           <div className="composer-actions">
@@ -877,6 +876,13 @@ export function VoiceConsole({
                 <Sparkles size={16} />
               </button>
             )}
+            {/* Small wave right beside the mic button while voice is on. */}
+            <VoiceWave
+              micAmp={micAmp}
+              speakerAmp={speakerAmp}
+              active={liveConnected}
+              muted={muted}
+            />
             <button
               type="button"
               className={`composer-icon-btn ${muted ? "active-red" : ""}`}

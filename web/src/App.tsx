@@ -1,6 +1,8 @@
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   Brain,
+  Check,
+  ChevronLeft,
   Chrome,
   Cpu,
   Crosshair,
@@ -9,7 +11,6 @@ import {
   KeyRound,
   LayoutDashboard,
   ListChecks,
-  MessageSquare,
   Mic,
   PictureInPicture2,
   Settings,
@@ -24,9 +25,15 @@ import { SettingsPanel } from "./components/SettingsPanel";
 import { VoiceConsole } from "./components/VoiceConsole";
 import { TaskPanel } from "./components/TaskPanel";
 import { ProviderSelector } from "./components/ProviderSelector";
+import { McpPanel } from "./components/McpPanel";
+import { Sidebar, sessionTitle, type ShellView } from "./components/Sidebar";
+import { HomePage } from "./components/HomePage";
+import { SettingsHome, type SettingsSection } from "./components/SettingsHome";
+import { SkillsPanel } from "./components/SkillsPanel";
 import { countActiveWorkers } from "./components/AgentSwarmView";
 import { useAgentSocket } from "./hooks/useAgentSocket";
-import type { ActiveTab, UiMode } from "./types";
+import { THEMES, useTheme } from "./theme";
+import type { ActiveTab, SessionInfo, SkillInfo, UiMode, UpdateInfo } from "./types";
 
 export function App() {
   const [mode, setMode] = useState<UiMode>(() => {
@@ -44,6 +51,14 @@ export function App() {
   const [onboardingKey, setOnboardingKey] = useState("");
   const [onboardingBusy, setOnboardingBusy] = useState(false);
   const [onboardingDismissed, setOnboardingDismissed] = useState(false);
+  // Redesigned shell (11 Dec 2026): home / chat / settings + sidebar.
+  const { theme, setTheme, toggleDark } = useTheme();
+  const [view, setView] = useState<ShellView>("home");
+  const [settingsSection, setSettingsSection] = useState<SettingsSection | null>(null);
+  const [sessions, setSessions] = useState<SessionInfo[]>([]);
+  const [activeSessionId, setActiveSessionId] = useState("main");
+  const [skills, setSkills] = useState<SkillInfo[]>([]);
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
 
   const {
     wsConnected,
@@ -102,6 +117,8 @@ export function App() {
     stopLiveSession,
     testBrowserMic,
     logs,
+    sessionsVersion,
+    textSessionId,
     commands,
     tasks,
     telemetry,
@@ -348,6 +365,115 @@ export function App() {
     </div>
   ) : null;
 
+
+  const refreshSessions = useCallback(async () => {
+    try {
+      const data = await api.listSessions();
+      setSessions(data.sessions || []);
+      if (data.activeSessionId) setActiveSessionId(data.activeSessionId);
+    } catch {
+      // Sidebar list is best-effort; chat itself keeps working.
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshSessions();
+  }, [refreshSessions, sessionsVersion]);
+
+  // Coming back home re-reads the list, so a chat started a minute
+  // ago shows with its fresh timestamp.
+  useEffect(() => {
+    if (view === "home") void refreshSessions();
+  }, [view, refreshSessions]);
+
+  useEffect(() => {
+    if (textSessionId) setActiveSessionId(textSessionId);
+  }, [textSessionId]);
+
+  useEffect(() => {
+    api.listSkills().then((d) => setSkills(d.skills || [])).catch(() => {});
+    api.getUpdateInfo().then(setUpdateInfo).catch(() => {});
+  }, []);
+
+  const handleNewChat = async () => {
+    try {
+      const res = await api.newSession();
+      if (!res.ok) throw new Error(res.error || "Could not start a new chat");
+      setActiveSessionId(res.sessionId);
+      await refreshSessions();
+      setView("chat");
+    } catch (e) {
+      pushToast("error", e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handleOpenSession = async (session: SessionInfo) => {
+    try {
+      if (session.sessionId !== activeSessionId) {
+        const res = await api.switchSession(session.sessionId);
+        if (!res.ok) throw new Error(res.error || "Could not open that chat");
+        setActiveSessionId(session.sessionId);
+        await refreshSessions();
+      }
+      setView("chat");
+    } catch (e) {
+      pushToast("error", e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handleDeleteSession = async (session: SessionInfo) => {
+    const res = await api.deleteSession(session.sessionId);
+    if (!res.ok) {
+      pushToast("error", res.error || "Could not delete that chat");
+      throw new Error(res.error || "delete failed");
+    }
+    pushToast("info", `Deleted “${sessionTitle(session)}”.`);
+    await refreshSessions();
+    if (session.sessionId === activeSessionId) setView("home");
+  };
+
+  const handleHomeSend = async (text: string) => {
+    await api.sendChat(text);
+    setView("chat");
+    void refreshSessions();
+  };
+
+  const handleToggleVoice = async () => {
+    try {
+      if (liveConnected) {
+        await stopLiveSession();
+      } else {
+        await startLiveSession();
+        setView("chat");
+      }
+    } catch (e) {
+      pushToast("error", e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handleModelChange = async (modelId: string) => {
+    try {
+      const res = await api.saveSettings({ ...settings, model_id: modelId });
+      setSettings(res.settings);
+      pushToast("info", `Model set to ${modelId}.`);
+    } catch (e) {
+      pushToast("error", e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handleOpenWorkspace = async () => {
+    try {
+      const res = await api.openWorkspaceFolder();
+      if (res.ok) {
+        pushToast("info", `Workspace opened${res.root ? `: ${res.root}` : ""}.`);
+      } else {
+        pushToast("warn", res.error || "Could not open the workspace folder.");
+      }
+    } catch (e) {
+      pushToast("error", e instanceof Error ? e.message : String(e));
+    }
+  };
+
   const mainViews = (
     <>
       {tab === "tasks" && (
@@ -453,186 +579,374 @@ export function App() {
   );
 
   if (mode === "normal") {
-    return (
-      <div className="app-shell mode-normal simple-shell">
-        <aside className="left-rail" aria-label="Primary Navigation">
-          <button
-            type="button"
-            className="rail-logo-btn"
-            onClick={() => setTab("voice")}
-            title={`Rose · ${state}`}
-          >
-            <span
-              className={`rail-ring ${
-                state === "acting" ? "acting" : state !== "idle" && state !== "error" ? "live" : ""
-              }`}
-            />
-          </button>
+    const openSettings = (section: SettingsSection | null) => {
+      setSettingsSection(section);
+      setView("settings");
+    };
 
-          <div className="rail-nav">
-            <button
-              type="button"
-              className={`rail-btn ${tab === "voice" ? "active" : ""}`}
-              onClick={() => setTab("voice")}
-              title="Chat & Voice"
-            >
-              <MessageSquare size={17} />
-              <span className="rail-label">Chat</span>
-            </button>
-            <button
-              type="button"
-              className={`rail-btn ${tab === "tasks" ? "active" : ""}`}
-              onClick={() => setTab("tasks")}
-              title="Spawned Agents & Tasks"
-            >
-              <ListChecks size={17} />
-              <span className="rail-label">Agents</span>
-              {combinedActiveBadge > 0 && (
-                <span className="rail-badge">{combinedActiveBadge}</span>
-              )}
-            </button>
-            <button
-              type="button"
-              className={`rail-btn ${tab === "memory" ? "active" : ""}`}
-              onClick={() => setTab("memory")}
-              title="Memory & Cron"
-            >
-              <Database size={17} />
-              <span className="rail-label">Memory</span>
-            </button>
-            <button
-              type="button"
-              className={`rail-btn ${tab === "intelligence" ? "active" : ""}`}
-              onClick={() => setTab("intelligence")}
-              title="Intelligence & Goals"
-            >
-              <Brain size={17} />
-              <span className="rail-label">Goals</span>
-            </button>
-            <button
-              type="button"
-              className={`rail-btn ${tab === "vault" ? "active" : ""}`}
-              onClick={() => setTab("vault")}
-              title="Password Vault"
-            >
-              <KeyRound size={17} />
-              <span className="rail-label">Vault</span>
-            </button>
-          </div>
+    const settingsPanel = (part: "voice" | "model") => (
+      <SettingsPanel
+        mode={mode}
+        part={part}
+        hideMcp
+        settings={settings}
+        envSources={envSources}
+        providerStatus={providerStatus}
+        onProviderStatus={setProviderStatus}
+        mcpServers={mcpServers}
+        onMcpUpdated={setMcpServers}
+        telegramStatus={telegramStatus}
+        browserMics={browserMics}
+        chromeProfiles={chromeProfiles}
+        pcAgents={pcAgents}
+        onTestMic={testBrowserMic}
+        availableVoices={availableVoices}
+        languageModes={languageModes}
+        discoveredModels={discoveredModels}
+        discoveredInceptionModels={discoveredInceptionModels}
+        onSettingsSaved={setSettings}
+        onDiscoveredModels={setDiscoveredModels}
+        onDiscoveredInceptionModels={setDiscoveredInceptionModels}
+        onToast={pushToast}
+      />
+    );
 
-          <div className="rail-bottom">
-            <button
-              type="button"
-              className="rail-btn"
-              onClick={() => handleModeChange("jarvis")}
-              title="Switch to JARVIS HUD"
-            >
-              <Cpu size={17} />
-              <span className="rail-label">HUD</span>
-            </button>
-            <button
-              type="button"
-              className={`rail-btn ${tab === "settings" ? "active" : ""}`}
-              onClick={() => setTab("settings")}
-              title="Settings"
-            >
-              <Settings size={17} />
-              <span className="rail-label">Settings</span>
-            </button>
-          </div>
-        </aside>
+    const memoryPanel = (
+      <MemoryCronPanel
+        mode={mode}
+        memories={memories}
+        cronJobs={cronJobs}
+        macros={macros}
+        onMacrosChanged={setMacros}
+        ragStatus={ragStatus}
+        onRagStatusChanged={setRagStatus}
+        memoryFiles={memoryFiles}
+        onMemoryFilesChanged={setMemoryFiles}
+        onRefresh={refreshData}
+        onToast={pushToast}
+      />
+    );
 
-        <div className="simple-stage">
-          <header className="simple-topbar">
-            <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
-              <span className="simple-brand">Rose</span>
-              <span className={`simple-status-dot ${wsConnected ? "online" : "offline"}`} title={wsConnected ? "Connected" : "Reconnecting"} />
-              <button
-                type="button"
-                className={`simple-agents-pill ${showProviderDrawer ? "is-live" : ""}`}
-                onClick={() => setShowProviderDrawer((v) => !v)}
-                title="Switch Judge, Coding, Research, Review & Chat providers/models"
-              >
-                <SlidersHorizontal size={12} />
-                <span>{settings.model_id} · {activeJudgeLabel}</span>
-              </button>
-              <span
-                className={`simple-model-pill ${liveConnected ? "is-live-pill" : ""}`}
-                title={liveConnected ? "Gemini Live voice ON — fast tasks answered here" : wakeArmed ? "Wake word armed — bolo 'Hey Rose'" : "Live voice off — Chat/Auto se message bhejo"}
-              >
-                {liveConnected ? "● Live" : wakeArmed ? "Wake ON" : "Live OFF"}
-              </span>
-              <button
-                type="button"
-                className={`simple-agents-pill ${activeAgentCount > 0 ? "is-live" : ""}`}
-                onClick={() => setTab("tasks")}
-                title="View spawned agents & DAG tasks"
-              >
-                <span className={`swarm-pulse-dot ${activeAgentCount > 0 ? "live" : "done"}`} />
-                {activeAgentCount > 0
-                  ? `${activeAgentCount} agents running`
-                  : `${multiAgent?.runs?.length || 0} swarms`}
-              </button>
-            </div>
-            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-              {chromeControls}
-              <button
-                type="button"
-                className="btn btn-ghost"
-                style={{ padding: "5px 9px", fontSize: 12 }}
-                onClick={() => handleModeChange("jarvis")}
-                title="Switch to 3-column JARVIS HUD"
-              >
-                <Cpu size={13} />
-                JARVIS
-              </button>
-            </div>
-          </header>
-
-          {showProviderDrawer && (
-            <div className="provider-drawer">
-              <div className="provider-drawer-top">
-                <span>Quick Provider &amp; Model Switcher (auto-saves instantly)</span>
-                <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                  <button
-                    type="button"
+    const renderSettingsSection = () => {
+      switch (settingsSection) {
+        case "voice":
+          return settingsPanel("voice");
+        case "model":
+          return (
+            <>
+              <div className="panel" style={{ marginBottom: 14 }}>
+                <div className="panel-header">
+                  <div className="panel-title">
+                    <SlidersHorizontal size={14} />
+                    Quick Provider &amp; Model Switcher (auto-saves instantly)
+                  </div>
+                </div>
+                <ProviderSelector
+                  settings={settings}
+                  providerStatus={providerStatus}
+                  discoveredModels={discoveredModels}
+                  discoveredInceptionModels={discoveredInceptionModels}
+                  onSettingsSaved={setSettings}
+                  onProviderStatus={setProviderStatus}
+                  onToast={pushToast}
+                />
+              </div>
+              {settingsPanel("model")}
+            </>
+          );
+        case "skills":
+          return <SkillsPanel onToast={pushToast} onSkillsLoaded={setSkills} />;
+        case "tools":
+          return (
+            <div className="settings-section-body">
+              <div className="settings-group glass">
+                <div className="settings-row">
+                  <div className="settings-row-text">
+                    <span className="settings-row-label">Browser &amp; desktop</span>
+                    <span className="settings-row-sub">
+                      Chrome profile, click ring, floating Rose HUD, extension link
+                    </span>
+                  </div>
+                </div>
+                <div className="tools-controls">{chromeControls}</div>
+                <div className="tools-controls">
+                  <a
+                    href={browserDashboardUrl}
+                    target="_blank"
+                    rel="noreferrer"
                     className="btn btn-ghost"
-                    style={{ padding: "3px 8px", fontSize: 11 }}
-                    onClick={() => {
-                      setShowProviderDrawer(false);
-                      setTab("settings");
-                    }}
+                    style={{ padding: "6px 10px", fontSize: 12, textDecoration: "none" }}
+                    title="Open agent-browser live observability dashboard"
                   >
-                    API Keys &amp; Settings
+                    <ExternalLink size={13} />
+                    Browser HUD
+                  </a>
+                </div>
+              </div>
+              <McpPanel
+                mcpServers={mcpServers}
+                onMcpUpdated={setMcpServers}
+                onToast={pushToast}
+              />
+            </div>
+          );
+        case "memory":
+        case "schedules":
+          return memoryPanel;
+        case "appearance":
+          return (
+            <div className="settings-section-body">
+              <div className="settings-group-label">Theme</div>
+              <div className="settings-group glass">
+                {THEMES.map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    className="settings-row settings-row-btn"
+                    onClick={() => setTheme(t.id)}
+                  >
+                    <span
+                      className="theme-swatch"
+                      style={{ background: t.swatch }}
+                      aria-hidden="true"
+                    />
+                    <span className="settings-row-text">
+                      <span className="settings-row-label">
+                        {t.label}
+                        {t.id === "dark" ? " (default)" : ""}
+                      </span>
+                      <span className="settings-row-sub">{t.description}</span>
+                    </span>
+                    {theme === t.id && <Check size={16} className="theme-check" />}
                   </button>
+                ))}
+              </div>
+              <div className="settings-group-label">Interface style</div>
+              <div className="settings-group glass">
+                <div className="settings-row">
+                  <div className="settings-row-text">
+                    <span className="settings-row-label">JARVIS HUD</span>
+                    <span className="settings-row-sub">
+                      The old 3-column command-center layout
+                    </span>
+                  </div>
                   <button
                     type="button"
                     className="btn btn-ghost"
-                    style={{ padding: "3px 6px" }}
-                    onClick={() => setShowProviderDrawer(false)}
-                    title="Close"
+                    onClick={() => handleModeChange("jarvis")}
                   >
-                    <X size={13} />
+                    <Cpu size={14} /> Open
                   </button>
                 </div>
               </div>
-              <ProviderSelector
-                settings={settings}
-                providerStatus={providerStatus}
-                discoveredModels={discoveredModels}
-                discoveredInceptionModels={discoveredInceptionModels}
-                onSettingsSaved={setSettings}
-                onProviderStatus={setProviderStatus}
+            </div>
+          );
+        case "logs":
+          return (
+            <div className="settings-section-body">
+              <div className="settings-group glass logs-list">
+                {logs.length === 0 ? (
+                  <div className="settings-row">
+                    <span className="settings-row-label">No activity yet</span>
+                  </div>
+                ) : (
+                  [...logs].reverse().slice(0, 120).map((entry) => (
+                    <div key={entry.id} className="settings-row log-row">
+                      <div className="settings-row-text">
+                        <span className="settings-row-label">
+                          {entry.who} · {entry.kind}
+                        </span>
+                        <span className="settings-row-sub">{entry.text}</span>
+                      </div>
+                      <span className="settings-row-value">{entry.ts}</span>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          );
+        case "about":
+          return (
+            <div className="settings-section-body">
+              <div className="settings-group glass">
+                <div className="settings-row">
+                  <div className="settings-row-text">
+                    <span className="settings-row-label">Rose PC</span>
+                    <span className="settings-row-sub">
+                      {updateInfo
+                        ? `Version ${updateInfo.currentCommit}${updateInfo.subject ? ` — ${updateInfo.subject}` : ""}`
+                        : "Checking version…"}
+                    </span>
+                  </div>
+                </div>
+                <div className="settings-row">
+                  <div className="settings-row-text">
+                    <span className="settings-row-label">Updates</span>
+                    <span className="settings-row-sub">
+                      {updateInfo?.updateAvailable
+                        ? `${updateInfo.behindBy} new update${updateInfo.behindBy === 1 ? "" : "s"} available. Say “update karo” in chat and Rose will update and restart herself.`
+                        : "You are on the latest version Rose knows about. Updates are checked at startup."}
+                    </span>
+                  </div>
+                  {updateInfo?.updateAvailable && <span className="update-dot" />}
+                </div>
+                {(updateInfo?.incomingCommits || []).slice(0, 5).map((subject) => (
+                  <div key={subject} className="settings-row">
+                    <span className="settings-row-sub">• {subject}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          );
+        case "agents":
+          return (
+            <TaskPanel
+              mode={mode}
+              tasks={tasks}
+              multiAgent={multiAgent}
+              pcAgents={pcAgents}
+              settings={settings}
+              providerStatus={providerStatus}
+              discoveredModels={discoveredModels}
+              discoveredInceptionModels={discoveredInceptionModels}
+              onProviderStatus={setProviderStatus}
+              onSettingsSaved={setSettings}
+              onToast={pushToast}
+            />
+          );
+        case "goals":
+          return (
+            <IntelligencePanel
+              mode={mode}
+              overview={intelligenceOverview}
+              workspaceRoot={workspaceRoot}
+              goalPlans={goalPlans}
+              onRefreshGoalPlans={refreshGoalPlans}
+              onRefresh={refreshIntelligence}
+              onToast={pushToast}
+            />
+          );
+        case "vault":
+          return (
+            <VaultPanel
+              mode={mode}
+              entries={vaultEntries}
+              onRefresh={refreshVault}
+              onToast={pushToast}
+            />
+          );
+        default:
+          return null;
+      }
+    };
+
+    const activeSession = sessions.find((s) => s.sessionId === activeSessionId);
+    const chatLogs = logs.filter(
+      (entry) => (entry.sessionId ?? "main") === activeSessionId
+    );
+
+    return (
+      <div className="app-shell shell">
+        <Sidebar
+          view={view}
+          state={state}
+          speakerAmp={speakerAmp}
+          activeWorkers={activeAgentCount}
+          wsConnected={wsConnected}
+          theme={theme}
+          updateAvailable={Boolean(updateInfo?.updateAvailable)}
+          sessions={sessions}
+          activeSessionId={activeSessionId}
+          onNewChat={() => void handleNewChat()}
+          onOpenSession={(session) => void handleOpenSession(session)}
+          onDeleteSession={handleDeleteSession}
+          onCustomize={() => openSettings("appearance")}
+          onAutomate={() => openSettings("schedules")}
+          onSettings={() => openSettings(null)}
+          onToggleDark={toggleDark}
+        />
+
+        <main className="shell-main">
+          {onboardingBanner}
+          {view === "home" && (
+            <HomePage
+              liveConnected={liveConnected}
+              muted={muted}
+              micAmp={micAmp}
+              speakerAmp={speakerAmp}
+              modelId={settings.model_id}
+              discoveredModels={discoveredModels}
+              cronJobs={cronJobs}
+              multiAgent={multiAgent}
+              skills={skills}
+              onSend={handleHomeSend}
+              onToggleVoice={handleToggleVoice}
+              onModelChange={handleModelChange}
+              onOpenWorkspace={handleOpenWorkspace}
+              onOpenSkills={() => openSettings("skills")}
+              onOpenTools={() => openSettings("tools")}
+              onOpenSchedules={() => openSettings("schedules")}
+              onToast={pushToast}
+            />
+          )}
+
+          {view === "chat" && (
+            <div className="chat-page">
+              <div className="chat-header">
+                <button type="button" className="chat-home-btn glass" onClick={() => setView("home")}>
+                  <ChevronLeft size={15} /> Home
+                </button>
+                <span className="chat-title">
+                  {activeSession ? sessionTitle(activeSession) : "Chat"}
+                </span>
+                {combinedActiveBadge > 0 && (
+                  <button
+                    type="button"
+                    className="chat-agents-pill"
+                    onClick={() => openSettings("agents")}
+                    title="View running agents and tasks"
+                  >
+                    {combinedActiveBadge} running
+                  </button>
+                )}
+              </div>
+              <VoiceConsole
+                mode={mode}
+                liveConnected={liveConnected}
+                state={state}
+                statusText={statusText}
+                muted={muted}
+                micAmp={micAmp}
+                speakerAmp={speakerAmp}
+                activeInput={activeInput}
+                wakeAvailable={wakeAvailable}
+                wakeArmed={wakeArmed}
+                wakeBanner={wakeBanner}
+                liveVision={liveVision}
+                onToggleWake={toggleWakeArmed}
+                onStartLive={startLiveSession}
+                onStopLive={stopLiveSession}
+                logs={chatLogs}
+                commands={commands}
+                telemetry={telemetry}
+                multiAgent={multiAgent}
+                pcAgents={pcAgents}
+                onOpenTasks={() => openSettings("agents")}
                 onToast={pushToast}
               />
             </div>
           )}
 
-          <main className="simple-main">
-            {onboardingBanner}
-            {mainViews}
-          </main>
-        </div>
+          {view === "settings" && (
+            <SettingsHome
+              section={settingsSection}
+              updateAvailable={Boolean(updateInfo?.updateAvailable)}
+              onOpenSection={setSettingsSection}
+            >
+              {renderSettingsSection()}
+            </SettingsHome>
+          )}
+        </main>
 
         {toasts.length > 0 && (
           <div className="toast-stack" aria-live="polite">

@@ -332,6 +332,58 @@ export interface LogEntry {
   who: string;
   text: string;
   kind: "chat" | "action" | "system" | "error" | "reminder";
+  /** Conversation this line belongs to; absent on legacy lines = "main". */
+  sessionId?: string;
+}
+
+/** One saved conversation in the sidebar (GET /api/sessions). */
+export interface SessionInfo {
+  sessionId: string;
+  label: string | null;
+  createdAt: number | null;
+  updatedAt: number | null;
+  messages: number;
+  compactions: number;
+  hasSummary: boolean;
+  active?: boolean;
+}
+
+export interface SessionsOverview {
+  ok: boolean;
+  activeSessionId: string;
+  sessions: SessionInfo[];
+}
+
+/** One installed skill (GET /api/skills). */
+export interface SkillInfo {
+  name: string;
+  description: string;
+  source: string;
+  eligible: boolean;
+  ineligibleReason?: string | null;
+  userInvocable: boolean;
+  allowedTools: string[];
+  version?: string | null;
+  usage?: { activations?: number; successes?: number; failures?: number };
+}
+
+export interface SkillsOverview {
+  ok: boolean;
+  skills: SkillInfo[];
+  errors: Record<string, string>;
+  collisions: string[][];
+  stats: Record<string, unknown>;
+}
+
+/** Running version + known update state (GET /api/update). */
+export interface UpdateInfo {
+  ok: boolean;
+  currentCommit: string;
+  subject?: string;
+  commitDate?: string;
+  updateAvailable: boolean;
+  behindBy: number;
+  incomingCommits: string[];
 }
 
 export interface TelemetryData {
@@ -676,6 +728,7 @@ export interface SnapshotPayload {
   activeOutput?: string;
   logs: LogEntry[];
   commands?: CommandEntry[];
+  textSession?: { sessionId: string; messages: number };
   telemetry: TelemetryData;
   memories: MemoryItem[];
   cronJobs: CronJobItem[];

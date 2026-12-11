@@ -16,6 +16,11 @@ import type {
 
 interface SettingsPanelProps {
   mode: UiMode;
+  /** Which half to show: the redesigned Settings page routes Voice
+   * and Model & API to separate sections of this same form. */
+  part?: "all" | "voice" | "model";
+  /** MCP lives in Settings → Tools & MCP now; hide the embedded copy. */
+  hideMcp?: boolean;
   settings: PcSettings;
   envSources: EnvSources;
   providerStatus?: ProviderModelsStatus | null;
@@ -39,6 +44,8 @@ interface SettingsPanelProps {
 
 export function SettingsPanel({
   mode,
+  part = "all",
+  hideMcp = false,
   settings,
   envSources,
   providerStatus,
@@ -199,9 +206,23 @@ export function SettingsPanel({
     ])
   ).filter(Boolean);
 
+  const saveButton = (
+    <button
+      type="button"
+      className="btn btn-cyan"
+      style={{ marginTop: 14, width: "100%", padding: "10px 16px" }}
+      disabled={saving}
+      onClick={() => void handleSave()}
+    >
+      <Save size={15} />
+      {saving ? "Saving..." : "Save Settings"}
+    </button>
+  );
+
   return (
-    <div className="grid-2">
+    <div className={part === "all" ? "grid-2" : "settings-form-single"}>
       {/* Gemini Live & Voice */}
+      {part !== "model" && (
       <div className={hudClass}>
         <div className="panel-header">
           <div className="panel-title">
@@ -514,9 +535,12 @@ export function SettingsPanel({
               : "Volume, media, scrolling and saved notes run directly."}</small>
           </label>
         </div>
+        {part === "voice" && saveButton}
       </div>
+      )}
 
       {/* Inception Mercury & Search */}
+      {part !== "voice" && (
       <div className={hudClass} style={{ display: "flex", flexDirection: "column" }}>
         <div className="panel-header">
           <div className="panel-title">
@@ -920,11 +944,13 @@ export function SettingsPanel({
           </div>
         </div>
 
-        <McpPanel
-          mcpServers={mcpServers}
-          onMcpUpdated={onMcpUpdated || (() => {})}
-          onToast={onToast}
-        />
+        {!hideMcp && (
+          <McpPanel
+            mcpServers={mcpServers}
+            onMcpUpdated={onMcpUpdated || (() => {})}
+            onToast={onToast}
+          />
+        )}
 
         {/* Telegram Remote PC Bridge */}
         <div
@@ -1025,6 +1051,7 @@ export function SettingsPanel({
           {saving ? "Saving..." : "Save Settings"}
         </button>
       </div>
+      )}
     </div>
   );
 }

@@ -114,6 +114,33 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ text }),
     }),
+  // Conversations (sidebar): list / new / open / delete.
+  listSessions: () =>
+    requestJson<import("./types").SessionsOverview>("/api/sessions"),
+  newSession: (label?: string) =>
+    requestJson<{ ok: boolean; sessionId: string; error?: string }>(
+      "/api/sessions/new",
+      { method: "POST", body: JSON.stringify(label ? { label } : {}) }
+    ),
+  switchSession: (sessionId: string) =>
+    requestJson<{ ok: boolean; sessionId: string; messages?: number; error?: string }>(
+      "/api/sessions/switch",
+      { method: "POST", body: JSON.stringify({ sessionId }) }
+    ),
+  deleteSession: (sessionId: string) =>
+    requestJson<{ ok: boolean; sessionId: string; error?: string }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}`,
+      { method: "DELETE" }
+    ),
+  getUpdateInfo: () =>
+    requestJson<import("./types").UpdateInfo>("/api/update"),
+  listSkills: () =>
+    requestJson<import("./types").SkillsOverview>("/api/skills"),
+  refreshSkills: () =>
+    requestJson<import("./types").SkillsOverview>("/api/skills/refresh", {
+      method: "POST",
+      body: "{}",
+    }),
   getMemories: (q = "") =>
     requestJson<{ items: MemoryItem[] }>(
       `/api/memories${q.trim() ? `?q=${encodeURIComponent(q.trim())}` : ""}`

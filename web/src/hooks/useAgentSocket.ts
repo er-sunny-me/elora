@@ -166,6 +166,10 @@ export function useAgentSocket() {
   } | null>(null);
 
   const [logs, setLogs] = useState<LogEntry[]>([]);
+  // Bumped whenever the conversation list changes server-side
+  // (new / switch / delete) so the sidebar re-reads /api/sessions.
+  const [sessionsVersion, setSessionsVersion] = useState(0);
+  const [textSessionId, setTextSessionId] = useState("main");
   const [commands, setCommands] = useState<CommandEntry[]>([]);
   const [tasks, setTasks] = useState<TaskRun[]>([]);
   const [telemetry, setTelemetry] = useState<TelemetryData>(DEFAULT_TELEMETRY);
@@ -243,6 +247,7 @@ export function useAgentSocket() {
     if (snap.activeInput) setActiveInput(snap.activeInput);
     if (snap.activeOutput) setActiveOutput(snap.activeOutput);
     setLogs(snap.logs);
+    if (snap.textSession?.sessionId) setTextSessionId(snap.textSession.sessionId);
     setCommands(snap.commands || []);
     setTasks(snap.tasks || []);
     setTelemetry(snap.telemetry);
@@ -673,6 +678,14 @@ export function useAgentSocket() {
             case "commands_cleared":
               setCommands([]);
               break;
+            case "logs_reset":
+              // A conversation was deleted; the server sends the
+              // surviving chat lines so every open tab agrees.
+              setLogs((msg.logs as LogEntry[]) || []);
+              break;
+            case "sessions_changed":
+              setSessionsVersion((v) => v + 1);
+              break;
             case "multi_agent_update": {
               const run = msg.run as import("../types").MultiAgentRun;
               if (run && run.runId) {
@@ -871,6 +884,8 @@ export function useAgentSocket() {
     stopLiveSession,
     testBrowserMic,
     logs,
+    sessionsVersion,
+    textSessionId,
     commands,
     tasks,
     telemetry,
