@@ -174,5 +174,25 @@ class TestChromeExtensionBridgeRpc(unittest.TestCase):
                 stop_flag["loop"].call_soon_threadsafe(stop_flag["ev"].set)
 
 
+class DragRoutingTests(unittest.TestCase):
+    def test_drag_routes_through_call_with_value(self):
+        # Regression: drag() once called a non-existent self._command and
+        # crashed live with AttributeError before reaching the extension.
+        bridge = ChromeExtensionBridge()
+        seen = {}
+
+        def fake_call(command, args=None, timeout=16.0):
+            seen["command"] = command
+            seen["args"] = args
+            return {"ok": True}
+
+        bridge.call = fake_call
+        res = bridge.drag("@e3", value=3.5)
+        self.assertTrue(res["ok"])
+        self.assertEqual(seen["command"], "drag")
+        self.assertEqual(seen["args"]["target"], "@e3")
+        self.assertEqual(seen["args"]["value"], 3.5)
+
+
 if __name__ == "__main__":
     unittest.main()

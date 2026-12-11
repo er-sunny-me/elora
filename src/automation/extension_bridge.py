@@ -171,7 +171,7 @@ class ChromeExtensionBridge:
         tab_id: Optional[int] = None,
         value: Optional[float] = None,
     ) -> Dict[str, Any]:
-        return self._command(
+        return self.call(
             "drag",
             {"target": target, "toTarget": to_target, "dx": int(dx), "dy": int(dy),
              "tabId": tab_id, "value": value},
