@@ -508,6 +508,11 @@ class RosePcBackend:
         self._notified_ma_runs: Set[str] = set()
         self._log_seq = 0
         self._logs: Deque[Dict[str, Any]] = deque(maxlen=300)
+        # Dashboard chat survives restart: entries are persisted to disk
+        # on append and reloaded here, so an update restart does not
+        # wipe the conversation from the website (asked 11 Dec 2026).
+        self._chat_log_saved_at = 0.0
+        self._restore_chat_log()
         self._command_seq = 0
         self._commands: Deque[Dict[str, Any]] = deque(maxlen=120)
         self._active_in_log_id: Optional[int] = None
@@ -2087,6 +2092,8 @@ class RosePcBackend:
         root = self.workspace_info.get("root") if isinstance(getattr(self, "workspace_info", None), dict) else None
         for item in flushed:
             append_agent_log_file(item["who"], item["text"], item.get("kind", "chat"), item.get("ts"), root=root)
+        # Streamed text just finalized — save it now, not on the throttle.
+        self._persist_chat_log(force=True)
 
     def _upsert_stream_log(
         self,
@@ -2326,6 +2333,44 @@ class RosePcBackend:
             self._commands.clear()
         self._broadcast({"type": "commands_cleared"})
 
+    # -- Dashboard chat persistence -------------------------------------
+    def _chat_log_path(self) -> str:
+        return os.path.join(get_workspace_paths()["config_dir"], "dashboard_chat.json")
+
+    def _restore_chat_log(self) -> None:
+        try:
+            with open(self._chat_log_path(), encoding="utf-8") as fh:
+                entries = json.load(fh)
+            if not isinstance(entries, list):
+                return
+            for entry in entries:
+                if isinstance(entry, dict) and entry.get("text") is not None:
+                    self._logs.append(entry)
+                    if isinstance(entry.get("id"), int):
+                        self._log_seq = max(self._log_seq, entry["id"])
+        except Exception:
+            pass  # missing/corrupt file = fresh chat, never break boot
+
+    def _persist_chat_log(self, force: bool = False) -> None:
+        now = time.time()
+        if not force and now - self._chat_log_saved_at < 1.0:
+            return
+        self._chat_log_saved_at = now
+        try:
+            with self._lock:
+                entries = [
+                    {k: v for k, v in e.items() if not k.startswith("_")}
+                    for e in self._logs
+                ]
+            path = self._chat_log_path()
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(entries, fh, ensure_ascii=False)
+            os.replace(tmp, path)
+        except Exception:
+            pass  # best-effort; chat must never break on a save fault
+
     def _append_log(self, who: str, text: str, kind: str = "chat") -> None:
         with self._lock:
             self._log_seq += 1
@@ -2341,6 +2386,7 @@ class RosePcBackend:
         root = self.workspace_info.get("root") if isinstance(getattr(self, "workspace_info", None), dict) else None
         append_agent_log_file(who, text, kind, entry["ts"], root=root)
         self._broadcast({"type": "log", "entry": entry})
+        self._persist_chat_log()
 
     def get_snapshot(self) -> Dict[str, Any]:
         self._refresh_env_settings()
@@ -2885,8 +2931,18 @@ class RosePcBackend:
             return
 
         def _resume() -> None:
-            time.sleep(3.0)
-            if self.state not in ("idle", "error"):
+            # Wait for boot to settle instead of one 3s guess — a state
+            # that is not idle yet must not silently drop the resume.
+            for _ in range(15):
+                time.sleep(1.0)
+                if self.state in ("idle", "error"):
+                    break
+            else:
+                self._append_log(
+                    "System",
+                    "Voice auto-resume skipped: agent not idle after boot.",
+                    kind="error",
+                )
                 return
             self._append_log(
                 "System",
@@ -2898,7 +2954,12 @@ class RosePcBackend:
                 self.settings.local_speaker_playback = True
             result = self.start_session(allow_pc_audio=True)
             if not result.get("ok"):
-                # Do not retry forever on every boot (e.g. missing key).
+                # One retry: mic/speaker can still be busy right after
+                # boot. Only then give up so a missing key does not
+                # retry forever on every boot.
+                time.sleep(5.0)
+                result = self.start_session(allow_pc_audio=True)
+            if not result.get("ok"):
                 self._set_voice_resume(False)
                 self._append_log(
                     "System",
