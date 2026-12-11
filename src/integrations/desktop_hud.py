@@ -34,6 +34,56 @@ def _clamp(v: float, lo: float = 0.0, hi: float = 1.0) -> float:
     return lo if v < lo else (hi if v > hi else v)
 
 
+def hud_watchdog_decision(
+    first_pid: Optional[int],
+    health_pid: Optional[int],
+    seconds_since_ok: float,
+    grace_seconds: float = 25.0,
+) -> str:
+    """What a HUD widget should do given the backend health probe.
+
+    The widget is a child of the backend; when the backend restarts
+    (self-update), the old widget is orphaned and the new backend spawns
+    its own — two Roses on screen (seen live 11 Dec 2026). So: adopt the
+    first backend pid seen, exit when a DIFFERENT pid takes over, and
+    exit when the backend has been unreachable past the grace window
+    (covers both a dead backend and a never-reachable orphan).
+    Returns "adopt", "stay", or "exit".
+    """
+    if health_pid is not None:
+        if first_pid is None:
+            return "adopt"
+        return "stay" if health_pid == first_pid else "exit"
+    return "exit" if seconds_since_ok > grace_seconds else "stay"
+
+
+def kill_orphan_hud_widgets(keep_pid: Optional[int] = None) -> int:
+    """Kill leftover HUD widget processes from a previous backend.
+
+    Widgets spawned before the watchdog existed never exit on their own,
+    so a fresh backend sweeps them before showing its own. Returns how
+    many were killed."""
+    killed = 0
+    try:
+        import psutil
+    except Exception:
+        return 0
+    me = os.getpid()
+    for proc in psutil.process_iter(["pid", "cmdline"]):
+        try:
+            pid = proc.info.get("pid")
+            if not pid or pid in (me, keep_pid):
+                continue
+            cmdline = proc.info.get("cmdline") or []
+            joined = " ".join(str(part) for part in cmdline)
+            if "src.integrations.desktop_hud" in joined and "--widget" in joined:
+                proc.kill()
+                killed += 1
+        except Exception:
+            continue
+    return killed
+
+
 def _smooth(t: float) -> float:
     return t * t * (3.0 - 2.0 * t)
 
@@ -470,6 +520,39 @@ def run_standalone_widget(http_port: int, ws_port: int, inp_path: str) -> None:
 
     threading.Thread(target=ws_reader, daemon=True, name="RoseHudWsSync").start()
 
+    def backend_watchdog() -> None:
+        """Exit when our backend dies or a new one takes over, so a
+        restart never leaves two Roses floating (11 Dec 2026)."""
+        import urllib.request
+
+        first_pid: Optional[int] = None
+        last_ok = time.time()
+        while not shared["stop"]:
+            time.sleep(2.0)
+            health_pid: Optional[int] = None
+            try:
+                with urllib.request.urlopen(
+                    f"http://127.0.0.1:{http_port}/api/health", timeout=1.0
+                ) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    pid = data.get("pid") if isinstance(data, dict) else None
+                    health_pid = pid if isinstance(pid, int) else None
+            except Exception:
+                health_pid = None
+            decision = hud_watchdog_decision(
+                first_pid, health_pid, time.time() - last_ok
+            )
+            if decision == "adopt":
+                first_pid = health_pid
+                last_ok = time.time()
+            elif decision == "stay" and health_pid is not None:
+                last_ok = time.time()
+            elif decision == "exit":
+                shared["stop"] = True
+                os._exit(0)
+
+    threading.Thread(target=backend_watchdog, daemon=True, name="RoseHudWatchdog").start()
+
     def post_api(path: str, payload: Optional[Dict[str, Any]] = None) -> None:
         def _job() -> None:
             try:
@@ -785,6 +868,9 @@ class DesktopHudController:
             self._last_error = ""
             if self._proc is not None and self._proc.poll() is None:
                 return {"ok": True, "open": True, "alreadyOpen": True, "url": url}
+            # A previous backend's widget may still be floating (it was
+            # orphaned by the restart); sweep it so only one Rose shows.
+            kill_orphan_hud_widgets()
             from src.core.paths import REPO_ROOT
 
             cmd = [
