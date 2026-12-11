@@ -107,6 +107,25 @@ def normalize_domain(site_url: str) -> str:
         return raw[:120]
 
 
+def mask_username(username: str) -> str:
+    """Mask a login id for display in the save-password popup.
+
+    Keeps just enough for the human to recognise the account
+    (``a•••@gmail.com`` / ``h•••9``); the full value never reaches the
+    dashboard, broadcasts, or logs.
+    """
+    clean = str(username or "").strip()
+    if not clean:
+        return ""
+    if "@" in clean:
+        local, _, domain = clean.partition("@")
+        head = local[:1]
+        return f"{head}•••@{domain}" if domain else f"{head}•••"
+    if len(clean) <= 2:
+        return clean[:1] + "•••"
+    return f"{clean[:1]}•••{clean[-1:]}"
+
+
 def _paste_secret_blind(secret: str) -> None:
     """Copy a secret to clipboard temporarily, paste via Ctrl+V, and wipe clipboard immediately."""
     if not secret:
@@ -277,6 +296,114 @@ class BlindPasswordVault:
             )
             row = conn.execute("SELECT * FROM vault_credentials WHERE id=?", (cur.lastrowid,)).fetchone()
             return {"ok": True, "entry": self._to_blind_meta(row)}
+
+    # ---- Save-password prompt support (browser sign-in detection) ----
+
+    def find_login_match(self, domain: str, username: str, password: str) -> Dict[str, Any]:
+        """Classify a just-submitted login against saved entries.
+
+        Decryption happens only inside this process; the result carries
+        no secret material — just ``identical`` (same domain + login id
+        + password already saved), ``update`` (same domain + login id,
+        different password), or ``new``.
+        """
+        dom = normalize_domain(domain)
+        user = str(username or "").strip().lower()
+        if not dom or not password:
+            return {"status": "new", "entryId": None}
+        with self.store._lock, self.store._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM vault_credentials WHERE user_id=? AND domain=? "
+                "ORDER BY COALESCE(last_used_at, updated_at) DESC",
+                (self.user_id, dom),
+            ).fetchall()
+        for row in rows:
+            saved_ids = {
+                _unprotect_secret(row["username_enc"]).strip().lower(),
+                _unprotect_secret(row["email_enc"]).strip().lower(),
+            }
+            saved_ids.discard("")
+            # A saved entry with no login id, or a submission with no
+            # login id, can only be matched on the password itself.
+            id_matches = (not user) or (not saved_ids) or (user in saved_ids)
+            if not id_matches:
+                continue
+            if _unprotect_secret(row["password_enc"]) == password:
+                return {"status": "identical", "entryId": int(row["id"])}
+            if user and user in saved_ids:
+                return {"status": "update", "entryId": int(row["id"])}
+        return {"status": "new", "entryId": None}
+
+    def update_password(self, entry_id: int, password: str) -> Dict[str, Any]:
+        """Replace only the password of an existing entry (label, URL,
+        login id and notes are preserved)."""
+        if not password:
+            return {"ok": False, "error": "Password is empty."}
+        p_enc = _protect_secret(password)
+        now = now_utc_ms()
+        with self.store._lock, self.store._connect() as conn:
+            cur = conn.execute(
+                "UPDATE vault_credentials SET password_enc=?, updated_at=? "
+                "WHERE user_id=? AND id=?",
+                (p_enc, now, self.user_id, int(entry_id)),
+            )
+            if cur.rowcount == 0:
+                return {"ok": False, "error": f"Vault entry #{entry_id} not found."}
+            row = conn.execute(
+                "SELECT * FROM vault_credentials WHERE id=?", (int(entry_id),)
+            ).fetchone()
+        return {"ok": True, "entry": self._to_blind_meta(row)}
+
+    def _ensure_never_table(self, conn) -> None:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS vault_never_sites (
+                user_id TEXT NOT NULL DEFAULT 'local_user',
+                domain TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (user_id, domain)
+            )
+            """
+        )
+
+    def list_never_sites(self) -> List[str]:
+        """Domains where the user chose "Never for this site"."""
+        with self.store._lock, self.store._connect() as conn:
+            self._ensure_never_table(conn)
+            rows = conn.execute(
+                "SELECT domain FROM vault_never_sites WHERE user_id=? ORDER BY domain",
+                (self.user_id,),
+            ).fetchall()
+        return [str(r["domain"]) for r in rows]
+
+    def is_never_site(self, domain: str) -> bool:
+        dom = normalize_domain(domain)
+        if not dom:
+            return False
+        return dom in self.list_never_sites()
+
+    def add_never_site(self, domain: str) -> List[str]:
+        dom = normalize_domain(domain)
+        if dom:
+            with self.store._lock, self.store._connect() as conn:
+                self._ensure_never_table(conn)
+                conn.execute(
+                    "INSERT OR IGNORE INTO vault_never_sites(user_id, domain, created_at) "
+                    "VALUES (?, ?, ?)",
+                    (self.user_id, dom, now_utc_ms()),
+                )
+        return self.list_never_sites()
+
+    def remove_never_site(self, domain: str) -> List[str]:
+        dom = normalize_domain(domain)
+        if dom:
+            with self.store._lock, self.store._connect() as conn:
+                self._ensure_never_table(conn)
+                conn.execute(
+                    "DELETE FROM vault_never_sites WHERE user_id=? AND domain=?",
+                    (self.user_id, dom),
+                )
+        return self.list_never_sites()
 
     def delete_entry(self, entry_id: int) -> bool:
         with self.store._lock, self.store._connect() as conn:

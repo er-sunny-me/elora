@@ -147,6 +147,8 @@ export function useAgentSocket() {
   const [memoryFiles, setMemoryFiles] = useState<import("../types").MemoryFilesOverview | null>(null);
   const [goalPlans, setGoalPlans] = useState<import("../types").GoalPlan[]>([]);
   const [vaultEntries, setVaultEntries] = useState<import("../types").VaultEntryMeta[]>([]);
+  // Blind "Save password?" prompts from browser sign-ins (queue).
+  const [vaultSavePrompts, setVaultSavePrompts] = useState<import("../types").VaultSavePrompt[]>([]);
   const [liveVision, setLiveVision] = useState<{
     imageBase64: string;
     activeWindow: string;
@@ -782,6 +784,33 @@ export function useAgentSocket() {
             case "vault_changed":
               void refreshVault();
               break;
+            case "vault_save_prompt": {
+              const promptId = String(msg.promptId || "");
+              if (promptId) {
+                setVaultSavePrompts((prev) =>
+                  prev.some((p) => p.promptId === promptId)
+                    ? prev
+                    : [
+                        ...prev,
+                        {
+                          promptId,
+                          domain: String(msg.domain || ""),
+                          siteUrl: String(msg.siteUrl || ""),
+                          usernameMasked: String(msg.usernameMasked || ""),
+                          isUpdate: Boolean(msg.isUpdate),
+                          expiresInSec: Number(msg.expiresInSec) || 120,
+                          receivedAt: Date.now(),
+                        },
+                      ]
+                );
+              }
+              break;
+            }
+            case "vault_save_prompt_closed": {
+              const promptId = String(msg.promptId || "");
+              setVaultSavePrompts((prev) => prev.filter((p) => p.promptId !== promptId));
+              break;
+            }
             case "toast":
               pushToast(
                 (msg.level as ToastItem["level"]) || "info",
@@ -858,6 +887,8 @@ export function useAgentSocket() {
     refreshGoalPlans,
     vaultEntries,
     refreshVault,
+    vaultSavePrompts,
+    setVaultSavePrompts,
     setCdpChromeConnected,
     liveVision,
     toggleWakeArmed,

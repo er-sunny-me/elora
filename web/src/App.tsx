@@ -14,6 +14,7 @@ import { api } from "./api";
 import { IntelligencePanel } from "./components/IntelligencePanel";
 import { MemoryCronPanel } from "./components/MemoryCronPanel";
 import { VaultPanel } from "./components/VaultPanel";
+import { VaultSavePromptPopup } from "./components/VaultSavePromptPopup";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { VoiceConsole } from "./components/VoiceConsole";
 import { TaskPanel } from "./components/TaskPanel";
@@ -89,6 +90,8 @@ export function App() {
     refreshGoalPlans,
     vaultEntries,
     refreshVault,
+    vaultSavePrompts,
+    setVaultSavePrompts,
     setCdpChromeConnected,
     liveVision,
     toggleWakeArmed,
@@ -778,6 +781,14 @@ export function App() {
           </SettingsHome>
         )}
       </main>
+
+      <VaultSavePromptPopup
+        prompts={vaultSavePrompts}
+        onClose={(promptId) =>
+          setVaultSavePrompts((prev) => prev.filter((p) => p.promptId !== promptId))
+        }
+        onToast={pushToast}
+      />
 
       {toasts.length > 0 && (
         <div className="toast-stack" aria-live="polite">

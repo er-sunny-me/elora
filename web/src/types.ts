@@ -649,6 +649,18 @@ export interface GoalPlan {
   skippedMoves?: GoalPlanMove[];
 }
 
+/** Blind save-password prompt from a browser sign-in. Never carries the
+ * password or the full username — domain + masked login id only. */
+export interface VaultSavePrompt {
+  promptId: string;
+  domain: string;
+  siteUrl: string;
+  usernameMasked: string;
+  isUpdate: boolean;
+  expiresInSec: number;
+  receivedAt: number;
+}
+
 export interface VaultEntryMeta {
   id: number;
   label: string;

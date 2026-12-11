@@ -210,8 +210,61 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     releaseAllTabs().then((res) => sendResponse(res));
     return true;
   }
+  if (msg.type === "rose_vault_save_candidate") {
+    // Detected sign-in from a content script. Forward ONLY to the local
+    // Rose backend; never log the payload. Saving still needs the user
+    // to click Save in the dashboard popup.
+    forwardVaultSaveCandidate(msg);
+    sendResponse({ ok: true });
+    return true;
+  }
   return false;
 });
+
+// origin + username -> timestamp; one prompt per login per 30s even if
+// several tabs/frames report the same submission.
+const vaultCandidateRecent = new Map();
+let vaultBadgeTimer = null;
+
+function forwardVaultSaveCandidate(msg) {
+  const siteUrl = String(msg.siteUrl || "");
+  const username = String(msg.username || "");
+  if (!siteUrl || !msg.password) return;
+  let origin = siteUrl;
+  try {
+    origin = new URL(siteUrl).origin;
+  } catch (_e) {}
+  const key = `${origin}|${username.toLowerCase()}`;
+  const now = Date.now();
+  if (now - (vaultCandidateRecent.get(key) || 0) < 30000) return;
+  vaultCandidateRecent.set(key, now);
+  fetch("http://127.0.0.1:8765/api/vault/save-prompt", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ siteUrl, username, password: msg.password }),
+  })
+    .then((resp) => resp.json())
+    .then((data) => {
+      if (data && data.prompted) {
+        // Dashboard popup is the real prompt; the badge just hints that
+        // one is waiting if the dashboard tab is closed. It carries no
+        // site or account information and clears when the prompt expires.
+        try {
+          chrome.action.setBadgeText({ text: "1" });
+          chrome.action.setBadgeBackgroundColor({ color: "#b91c1c" });
+        } catch (_e) {}
+        if (vaultBadgeTimer) clearTimeout(vaultBadgeTimer);
+        vaultBadgeTimer = setTimeout(() => {
+          try {
+            chrome.action.setBadgeText({ text: "" });
+          } catch (_e) {}
+        }, 120000);
+      }
+    })
+    .catch(() => {
+      // Backend offline: drop silently, never retry with credentials.
+    });
+}
 
 async function pushBadgeToTab(tabId, statusText = "Active", working = false) {
   if (!tabId) return;

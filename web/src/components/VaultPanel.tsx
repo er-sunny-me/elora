@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { ClipboardCopy, Eye, EyeOff, KeyRound, Lock, Plus, ShieldCheck, Trash2 } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import { Ban, ClipboardCopy, Eye, EyeOff, KeyRound, Lock, Plus, ShieldCheck, Trash2, X } from "lucide-react";
 import { api } from "../api";
 import type { VaultEntryMeta } from "../types";
 
@@ -20,6 +20,20 @@ export function VaultPanel({ entries, onRefresh, onToast }: VaultPanelProps) {
   const [revealed, setRevealed] = useState<
     Record<number, { username: string; email: string; password: string; notes: string }>
   >({});
+  const [neverSites, setNeverSites] = useState<string[]>([]);
+
+  const loadNeverSites = useCallback(async () => {
+    try {
+      const res = await api.getVaultEntries();
+      setNeverSites(res.neverSites || []);
+    } catch {
+      // ignore transient failures
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadNeverSites();
+  }, [loadNeverSites, entries.length]);
 
   const handleSave = async () => {
     if (!siteUrl.trim() && !label.trim()) {
@@ -42,7 +56,7 @@ export function VaultPanel({ entries, onRefresh, onToast }: VaultPanelProps) {
       setPassword("");
       setNotes("");
       await onRefresh();
-      onToast("info", "Credential encrypted (DPAPI) & saved to Blind Vault.");
+      onToast("info", "Saved to Password Vault (encrypted).");
     } catch (e) {
       onToast("error", e instanceof Error ? e.message : String(e));
     }
@@ -85,10 +99,12 @@ export function VaultPanel({ entries, onRefresh, onToast }: VaultPanelProps) {
       >
         <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
           <ShieldCheck size={16} color="#34d399" />
-          <strong style={{ fontSize: 13, color: "#6ee7b7" }}>Zero-Eyes Blind Password Manager Active</strong>
+          <strong style={{ fontSize: 13, color: "#6ee7b7" }}>Password Vault</strong>
           <span className="pill-badge" style={{ fontSize: 11 }}>Windows DPAPI Encrypted</span>
           <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-            Rose AI never sees your password, username, or email — on login, Python decrypts and copy-pastes/fills directly, then clears the clipboard.
+            Sign in anywhere in Chrome and Rose will ask "Save password?" — nothing is saved
+            until you click Save. Rose AI never sees your password, username, or email; on
+            login, Python decrypts and fills directly, then clears the clipboard.
           </span>
         </div>
       </div>
@@ -180,7 +196,7 @@ export function VaultPanel({ entries, onRefresh, onToast }: VaultPanelProps) {
           </div>
 
           <button type="button" className="btn btn-cyan" style={{ width: "100%" }} onClick={() => void handleSave()}>
-            <Plus size={14} /> Save to Blind Vault
+            <Plus size={14} /> Save to Password Vault
           </button>
         </div>
 
@@ -280,6 +296,42 @@ export function VaultPanel({ entries, onRefresh, onToast }: VaultPanelProps) {
             )}
           </div>
         </div>
+      </div>
+
+      {/* Sites where the user chose "Never for this site" */}
+      <div className="panel">
+        <div className="panel-header">
+          <div className="panel-title">
+            <Ban size={14} /> Never ask to save ({neverSites.length})
+          </div>
+        </div>
+        {neverSites.length === 0 ? (
+          <div style={{ fontSize: 13, color: "var(--text-muted)" }}>
+            No sites blocked. When the "Save password?" popup appears, choose
+            "Never for this site" and it will be listed here.
+          </div>
+        ) : (
+          <div className="list-stack">
+            {neverSites.map((domain) => (
+              <div key={domain} className="list-card" style={{ alignItems: "center" }}>
+                <div style={{ flex: 1, fontSize: 13 }}>{domain}</div>
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  style={{ padding: "5px 8px", fontSize: 11 }}
+                  onClick={async () => {
+                    const res = await api.removeVaultNeverSite(domain);
+                    setNeverSites(res.neverSites || []);
+                    onToast("info", `Rose will ask to save logins for ${domain} again.`);
+                  }}
+                  title="Ask again for this site"
+                >
+                  <X size={12} /> Ask again
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
     </div>
   );

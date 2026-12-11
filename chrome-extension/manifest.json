@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Rose AI Browser Bridge",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Connects your real Chrome directly to Rose AI Agent with live 'Controlled by Agent' indicators, dedicated Tab Groups, and background tab automation.",
   "permissions": [
     "tabs",

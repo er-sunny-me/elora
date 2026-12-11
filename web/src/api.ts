@@ -351,7 +351,24 @@ export const api = {
   deleteProject: (id: number) =>
     requestJson<{ ok: boolean }>(`/api/projects/${id}`, { method: "DELETE" }),
   getVaultEntries: (q = "") =>
-    requestJson<{ entries: import("./types").VaultEntryMeta[] }>(`/api/vault?q=${encodeURIComponent(q)}`),
+    requestJson<{ entries: import("./types").VaultEntryMeta[]; neverSites?: string[] }>(
+      `/api/vault?q=${encodeURIComponent(q)}`
+    ),
+  acceptVaultSavePrompt: (promptId: string) =>
+    requestJson<{ ok: boolean; error?: string }>("/api/vault/save-prompt/accept", {
+      method: "POST",
+      body: JSON.stringify({ promptId }),
+    }),
+  dismissVaultSavePrompt: (promptId: string, never: boolean) =>
+    requestJson<{ ok: boolean; error?: string }>("/api/vault/save-prompt/dismiss", {
+      method: "POST",
+      body: JSON.stringify({ promptId, never }),
+    }),
+  removeVaultNeverSite: (domain: string) =>
+    requestJson<{ ok: boolean; neverSites?: string[] }>(
+      `/api/vault/never/${encodeURIComponent(domain)}`,
+      { method: "DELETE" }
+    ),
   saveVaultEntry: (payload: {
     id?: number;
     label: string;

@@ -64,6 +64,7 @@ from src.memory.memory_store import MemoryVectorStore
 from src.automation.pc_controller import PcController
 from src.integrations.telegram_bridge import TelegramRemoteBridge
 from src.core.vault_manager import BlindPasswordVault, decrypt_secret_at_rest, encrypt_secret_at_rest
+from src.core.vault_save_prompts import VaultSavePromptManager
 from src.memory.workspace_rag import WorkspaceRagIndex
 from src.voice.wake_word import WakeWordDetector
 from src.core.workspace_manager import (
@@ -625,6 +626,9 @@ class RosePcBackend:
             on_update=self._on_multi_agent_update,
         )
         self.vault = BlindPasswordVault(self.memory_store)
+        # Browser sign-in "Save password?" prompts: credentials wait in
+        # memory only until the human approves in the dashboard.
+        self.vault_prompts = VaultSavePromptManager(self.vault, self._broadcast)
         self.rag_index = WorkspaceRagIndex()
         self.click_overlay = ClickHighlightOverlay(
             enabled_getter=lambda: getattr(self.settings, "click_overlay_enabled", True),
@@ -3584,9 +3588,23 @@ def make_http_handler(backend: RosePcBackend):
                 return False
             hosts = {f"{host}:{backend.http_port}" for host in ("127.0.0.1", "localhost")}
             origin = self.headers.get("Origin")
+            # One narrow exception: the Rose Chrome extension's service
+            # worker POSTs detected sign-ins to the save-prompt endpoint
+            # (Origin: chrome-extension://<id>). A website cannot forge
+            # that Origin, the Host must still be loopback, and saving
+            # still needs the human to click Save in the dashboard.
+            extension_save_prompt = (
+                self.command == "POST"
+                and urllib.parse.urlparse(self.path).path == "/api/vault/save-prompt"
+                and str(origin or "").startswith("chrome-extension://")
+            )
             if self.headers.get("Host") not in hosts or (
-                origin is not None and origin not in dashboard_origins(backend.http_port)
-            ) or self.headers.get("Sec-Fetch-Site") == "cross-site" and origin not in dashboard_origins(backend.http_port):
+                not extension_save_prompt
+                and (
+                    (origin is not None and origin not in dashboard_origins(backend.http_port))
+                    or self.headers.get("Sec-Fetch-Site") == "cross-site" and origin not in dashboard_origins(backend.http_port)
+                )
+            ):
                 self.send_error(403)
                 return False
             return True
@@ -3772,7 +3790,13 @@ def make_http_handler(backend: RosePcBackend):
             if path == "/api/vault":
                 qs = urllib.parse.parse_qs(parsed.query)
                 q = (qs.get("q") or [""])[0]
-                self._send_json(200, {"entries": backend.vault.list_entries_blind(q)})
+                self._send_json(
+                    200,
+                    {
+                        "entries": backend.vault.list_entries_blind(q),
+                        "neverSites": backend.vault.list_never_sites(),
+                    },
+                )
                 return
             if path == "/api/commands":
                 backend._ensure_commands()
@@ -4505,6 +4529,31 @@ def make_http_handler(backend: RosePcBackend):
                 self._send_json(200 if res.get("ok") else 404, res)
                 return
 
+            if path == "/api/vault/save-prompt":
+                # Extension-detected sign-in. Credentials go into the
+                # in-memory pending prompt only — never logged, never
+                # broadcast, never saved without dashboard approval.
+                res = backend.vault_prompts.submit(
+                    site_url=str(body.get("siteUrl", "") or body.get("url", "") or ""),
+                    username=str(body.get("username", "") or ""),
+                    password=str(body.get("password", "") or ""),
+                )
+                self._send_json(200, res)
+                return
+
+            if path == "/api/vault/save-prompt/accept":
+                res = backend.vault_prompts.accept(str(body.get("promptId", "") or ""))
+                self._send_json(200 if res.get("ok") else 404, res)
+                return
+
+            if path == "/api/vault/save-prompt/dismiss":
+                res = backend.vault_prompts.dismiss(
+                    str(body.get("promptId", "") or ""),
+                    never=bool(body.get("never", False)),
+                )
+                self._send_json(200 if res.get("ok") else 404, res)
+                return
+
             if path == "/api/extension/release":
                 res = backend.extension_bridge.release_tabs()
                 self._send_json(200 if res.get("ok") else 400, res)
@@ -4676,6 +4725,16 @@ def make_http_handler(backend: RosePcBackend):
                 if ok:
                     backend._broadcast({"type": "intelligence_changed"})
                 self._send_json(200, {"ok": ok})
+                return
+
+            if path.startswith("/api/vault/never/"):
+                domain = urllib.parse.unquote(path[len("/api/vault/never/"):]).strip()
+                if not domain:
+                    self._send_json(400, {"ok": False, "error": "Domain is required."})
+                    return
+                never_sites = backend.vault.remove_never_site(domain)
+                backend._broadcast({"type": "vault_changed"})
+                self._send_json(200, {"ok": True, "neverSites": never_sites})
                 return
 
             if path.startswith("/api/vault/"):

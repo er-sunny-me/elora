@@ -44,6 +44,7 @@ const MAIN_SECTIONS: SectionDef[] = [
   { id: "memory", label: "Memory", sub: "Notes, files and search index", icon: Database },
   { id: "schedules", label: "Schedules", sub: "Automations that run on time", icon: CalendarClock },
   { id: "model", label: "Model & API", sub: "Providers, models and API keys", icon: Cpu },
+  { id: "vault", label: "Password Vault", sub: "Saved logins & autofill", icon: KeyRound },
   { id: "appearance", label: "Appearance", sub: "Theme and interface style", icon: Palette },
   { id: "logs", label: "Logs", sub: "What Rose has been doing", icon: ScrollText },
   { id: "about", label: "About & Updates", sub: "Version and update status", icon: Info },
@@ -52,7 +53,6 @@ const MAIN_SECTIONS: SectionDef[] = [
 const WORKSPACE_SECTIONS: SectionDef[] = [
   { id: "agents", label: "Agents & Tasks", sub: "Spawned workers and task runs", icon: ListChecks },
   { id: "goals", label: "Goals & Intelligence", sub: "Plans, goals and what Rose learned", icon: Brain },
-  { id: "vault", label: "Vault", sub: "Saved logins for autofill", icon: KeyRound },
 ];
 
 export const SECTION_LABELS: Record<SettingsSection, string> = Object.fromEntries(

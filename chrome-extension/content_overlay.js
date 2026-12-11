@@ -146,3 +146,123 @@
     });
   } catch (_err) {}
 })();
+
+// ---------------------------------------------------------------------------
+// Save-password detection: when a login is submitted on a page, send the
+// credentials to the Rose background worker, which forwards them ONLY to
+// the local Rose backend (127.0.0.1). Nothing is logged, nothing is sent
+// anywhere else, and nothing is saved until the user clicks Save in the
+// Rose dashboard popup.
+// ---------------------------------------------------------------------------
+(() => {
+  if (window.__ROSE_VAULT_DETECT_INSTALLED__) return;
+  window.__ROSE_VAULT_DETECT_INSTALLED__ = true;
+
+  // Never offer to save logins for local pages (the Rose dashboard's own
+  // API-key fields are password inputs too).
+  const host = String(location.hostname || "").toLowerCase();
+  if (host === "127.0.0.1" || host === "localhost" || host === "::1" || host.endsWith(".local")) {
+    return;
+  }
+
+  const recent = new Map(); // origin + username -> timestamp (30s dedupe)
+
+  function isVisible(el) {
+    if (!el) return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  }
+
+  function passwordFieldIn(scope) {
+    const fields = Array.from(scope.querySelectorAll('input[type="password"]'));
+    return (
+      fields.find((f) => {
+        const ac = String(f.getAttribute("autocomplete") || "").toLowerCase();
+        return f.value && !ac.includes("one-time-code") && isVisible(f);
+      }) || null
+    );
+  }
+
+  function usernameFieldIn(scope, passField) {
+    const candidates = Array.from(
+      scope.querySelectorAll(
+        'input[type="email"], input[type="text"], input[type="tel"], input:not([type])'
+      )
+    ).filter((f) => f.value && f !== passField && isVisible(f));
+    if (!candidates.length) return null;
+    const scored = candidates.map((f) => {
+      const ac = String(f.getAttribute("autocomplete") || "").toLowerCase();
+      const hint = `${f.name || ""} ${f.id || ""} ${f.placeholder || ""}`.toLowerCase();
+      let score = 0;
+      if (ac.includes("username") || ac.includes("email")) score += 4;
+      if (f.type === "email") score += 3;
+      if (/user|email|login|account|phone|mobile/.test(hint)) score += 2;
+      // The login id almost always sits just before the password field.
+      if (passField && f.compareDocumentPosition(passField) & Node.DOCUMENT_POSITION_FOLLOWING) {
+        score += 1;
+      }
+      return { f, score };
+    });
+    scored.sort((a, b) => b.score - a.score);
+    return scored[0].f;
+  }
+
+  function capture(scope) {
+    try {
+      const passField = passwordFieldIn(scope || document);
+      if (!passField || !passField.value) return;
+      const form = passField.form || scope || document;
+      const userField = usernameFieldIn(form, passField) || usernameFieldIn(document, passField);
+      const username = userField ? String(userField.value || "").trim() : "";
+      const key = `${location.origin}|${username.toLowerCase()}`;
+      const now = Date.now();
+      if (now - (recent.get(key) || 0) < 30000) return;
+      recent.set(key, now);
+      chrome.runtime.sendMessage(
+        {
+          type: "rose_vault_save_candidate",
+          // Origin + path only: query strings can carry tokens.
+          siteUrl: location.origin + location.pathname,
+          username,
+          password: passField.value,
+        },
+        () => {
+          void chrome.runtime.lastError;
+        }
+      );
+    } catch (_err) {
+      // Detection must never break the page.
+    }
+  }
+
+  // Classic form submission (Enter key or submit button).
+  document.addEventListener(
+    "submit",
+    (event) => {
+      capture(event.target instanceof HTMLFormElement ? event.target : document);
+    },
+    true
+  );
+
+  // SPA logins often submit via a plain button click with no form submit.
+  document.addEventListener(
+    "click",
+    (event) => {
+      const target = event.target instanceof Element ? event.target : null;
+      if (!target) return;
+      const button = target.closest(
+        'button, input[type="submit"], input[type="button"], [role="button"]'
+      );
+      if (!button) return;
+      const label = `${button.textContent || ""} ${button.value || ""} ${
+        button.getAttribute("aria-label") || ""
+      }`.toLowerCase();
+      const isSubmit = button.type === "submit";
+      const looksLikeLogin =
+        /sign\s*in|log\s*in|login|continue|next|submit/.test(label);
+      if (!isSubmit && !looksLikeLogin) return;
+      capture(button.form || document);
+    },
+    true
+  );
+})();

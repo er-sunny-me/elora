@@ -2787,3 +2787,73 @@ button.home-card:hover {
   .shell-main {
     padding: 16px 14px 32px;
   }}
+/* ---- Save-password prompt (browser sign-in) ---- */
+.vault-prompt-stack {
+  position: fixed;
+  top: 18px;
+  right: 18px;
+  z-index: 210;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: min(360px, calc(100vw - 36px));
+}
+.vault-prompt {
+  border-radius: 18px;
+  padding: 16px 16px 12px;
+  background: var(--bg-elevated);
+  animation: msgIn 0.2s ease-out;
+}
+.vault-prompt-head {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+}
+.vault-prompt-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  flex-shrink: 0;
+  color: var(--accent-cyan);
+  background: var(--glass-bg);
+  border: 1px solid var(--glass-border);
+}
+.vault-prompt-title {
+  font-size: 14.5px;
+  font-weight: 650;
+  color: var(--text-primary);
+  line-height: 1.35;
+  word-break: break-word;
+}
+.vault-prompt-sub {
+  margin-top: 3px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+.vault-prompt-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 14px;
+}
+.vault-prompt-never {
+  margin-left: auto;
+  color: var(--text-muted);
+}
+.vault-prompt-countdown {
+  margin-top: 12px;
+  height: 3px;
+  border-radius: 999px;
+  background: var(--glass-border);
+  overflow: hidden;
+}
+.vault-prompt-countdown > div {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent-cyan);
+  transition: width 1s linear;
+}

@@ -389,6 +389,13 @@ def ensure_intelligence_schema(conn: sqlite3.Connection) -> None:
             last_used_at INTEGER
         );
         CREATE INDEX IF NOT EXISTS idx_vault_domain ON vault_credentials(user_id, domain);
+
+        CREATE TABLE IF NOT EXISTS vault_never_sites (
+            user_id TEXT NOT NULL DEFAULT 'local_user',
+            domain TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (user_id, domain)
+        );
         """
     )
     now = now_utc_ms()
