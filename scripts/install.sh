@@ -123,7 +123,7 @@ main() {
         step "Created .env template (add GEMINI_API_KEY in Settings on first launch)."
     fi
 
-    warn "Note: desktop control, OCR and the DPAPI vault are Windows-only for now; dashboard/chat run here."
+    warn "Note: desktop control, OCR and the password vault do not work on Linux/macOS yet - they are planned for a future update. Dashboard/chat run here."
     printf '\033[32mRose AI is installed at: %s\033[0m\n' "$TARGET"
 
     if [ "${ROSE_NO_LAUNCH:-0}" != "1" ]; then

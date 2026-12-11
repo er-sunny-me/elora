@@ -32,7 +32,7 @@ Run **one command** in a terminal (auto-provisions a compatible Python 3.12 side
 curl -fsSL https://raw.githubusercontent.com/er-sunny-me/rose-pc/main/scripts/install.sh | bash
 ```
 
-> Honest scope: desktop control, WinRT OCR and the DPAPI vault are Windows-only for now. On Linux/macOS the dashboard/chat install and run; those Windows features stay unavailable until ported.
+> **Coming soon on Linux/macOS:** the installer, dashboard and chat already work here. Desktop control, OCR and the password vault do not work on Linux/macOS **yet** — they are planned for a future update and will be enabled as they are ported. (On Windows everything works today.)
 
 ### Option C: Manual Developer Setup
 
