@@ -1829,6 +1829,24 @@ class RosePcBackend:
         threading.Thread(target=self._vision_loop, daemon=True, name="RoseVisionLoop").start()
         threading.Thread(target=self._start_browser_dashboard_bg, daemon=True, name="RoseBrowserDash").start()
         threading.Thread(target=self.mcp_manager.connect_enabled, daemon=True, name="RoseMcpConnect").start()
+        # Update awareness: check GitHub shortly after startup and say so
+        # in the log if a newer version exists — the user should never
+        # have to guess whether Rose is up to date.
+        try:
+            from src.core import self_update as _self_update
+
+            def _on_update_available(info: Dict[str, Any]) -> None:
+                self._append_log(
+                    "System",
+                    f"Update available: {info.get('behindBy')} new commit(s) on GitHub "
+                    f"(running {info.get('currentCommit')}). Bolo 'update karo' — "
+                    "main khud update + restart kar lungi.",
+                    kind="system",
+                )
+
+            _self_update.startup_check_async(_on_update_available)
+        except Exception:
+            pass
         threading.Thread(target=self.rag_index.index_roots, daemon=True, name="RoseRagIndex").start()
         self.telegram_bridge.sync_with_settings()
         if getattr(self.settings, "floating_hud_on_start", False):

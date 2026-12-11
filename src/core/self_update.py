@@ -50,6 +50,48 @@ def _dirty_files(repo: Path) -> List[str]:
     return [line[3:].strip() for line in r.stdout.splitlines() if line.strip()]
 
 
+_version_cache: Dict[str, Any] = {}
+
+
+def version(repo: Optional[Path] = None) -> Dict[str, Any]:
+    """What code is running right now — commit, subject, date. No fetch,
+    so it answers instantly and offline. Cached: HEAD cannot change
+    without a restart."""
+    if _version_cache:
+        return dict(_version_cache)
+    repo = repo or repo_root()
+    info: Dict[str, Any] = {"ok": True, "currentCommit": _head(repo)}
+    r = _git(repo, "log", "-1", "--format=%s%n%ci")
+    if r.returncode == 0:
+        lines = r.stdout.strip().splitlines()
+        if lines:
+            info["subject"] = lines[0]
+        if len(lines) > 1:
+            info["commitDate"] = lines[1]
+    _version_cache.update(info)
+    return dict(info)
+
+
+def startup_check_async(on_update, delay_seconds: float = 20.0) -> None:
+    """Background update check shortly after startup.
+
+    The user should not have to guess whether an update exists — if
+    origin/main is ahead, ``on_update(info)`` fires once so the app can
+    surface it. Offline or any failure stays silent.
+    """
+
+    def _run() -> None:
+        try:
+            time.sleep(delay_seconds)
+            info = check()
+            if info.get("ok") and info.get("updateAvailable"):
+                on_update(info)
+        except Exception:
+            pass
+
+    threading.Thread(target=_run, daemon=True, name="RoseUpdateCheck").start()
+
+
 def check(repo: Optional[Path] = None) -> Dict[str, Any]:
     """Fetch and report update availability without changing code."""
     repo = repo or repo_root()

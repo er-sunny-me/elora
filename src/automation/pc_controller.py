@@ -1099,11 +1099,11 @@ PC_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "self_update",
-        "description": "Update Rose herself to the latest code from GitHub. action='check' reports how many commits behind origin/main this install is (no changes made). action='update' fast-forward pulls, reinstalls Python dependencies if requirements.txt changed, then restarts Rose automatically — tell the user BEFORE calling update that Rose will restart and be back in a few seconds. Refuses if local files were modified, so nothing is ever overwritten.",
+        "description": "Update Rose herself to the latest code from GitHub. action='version' reports the exact commit running right now (instant, offline). action='check' reports how many commits behind origin/main this install is (no changes made). action='update' fast-forward pulls, reinstalls Python dependencies if requirements.txt changed, then restarts Rose automatically — tell the user BEFORE calling update that Rose will restart and be back in a few seconds. Refuses if local files were modified, so nothing is ever overwritten.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
-                "action": {"type": "STRING", "description": "check or update"},
+                "action": {"type": "STRING", "description": "version, check or update"},
             },
             "required": ["action"],
         },
@@ -4142,6 +4142,8 @@ class PcController:
         from src.core import self_update
 
         action = str(args.get("action") or "check").strip().lower()
+        if action == "version":
+            return self_update.version()
         if action == "check":
             return self_update.check()
         if action == "update":
