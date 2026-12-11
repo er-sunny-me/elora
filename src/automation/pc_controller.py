@@ -1060,7 +1060,7 @@ PC_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "manage_mcp_plugins",
-        "description": "Inspect MCP plugin templates (filesystem, github, playwright, fetch, memory), list installed MCP servers, install/configure a template or custom MCP server, connect/disconnect, or remove one.",
+        "description": "Inspect MCP plugin templates (filesystem, github remote, playwright, fetch, memory), list installed MCP servers with health/protocol info, install/configure a template or custom MCP server (stdio or http, headers for Authorization), connect/disconnect, or remove one.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
@@ -1079,6 +1079,61 @@ PC_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
                 "connect": {"type": "BOOLEAN", "description": "Connect immediately after install (default true)"},
             },
             "required": ["action"],
+        },
+    },
+    {
+        "name": "mcp_search_tools",
+        "description": "Search connected MCP servers for tools by keyword and activate matches so they become callable. Use when a needed capability might come from an MCP plugin but no mcp__ tool is visible.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "query": {"type": "STRING", "description": "Keywords, e.g. 'github issue' or 'read file'"},
+                "limit": {"type": "INTEGER", "description": "Max matches (default 10)"},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "mcp_list_resources",
+        "description": "List resources (data/context URIs) offered by a connected MCP server.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"server": {"type": "STRING", "description": "MCP server ID"}},
+            "required": ["server"],
+        },
+    },
+    {
+        "name": "mcp_read_resource",
+        "description": "Read one MCP resource by URI from a connected MCP server.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "server": {"type": "STRING", "description": "MCP server ID"},
+                "uri": {"type": "STRING", "description": "Resource URI from mcp_list_resources"},
+            },
+            "required": ["server", "uri"],
+        },
+    },
+    {
+        "name": "mcp_list_prompts",
+        "description": "List prompt templates offered by a connected MCP server.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"server": {"type": "STRING", "description": "MCP server ID"}},
+            "required": ["server"],
+        },
+    },
+    {
+        "name": "mcp_get_prompt",
+        "description": "Get one MCP prompt template (rendered messages) from a connected MCP server.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "server": {"type": "STRING", "description": "MCP server ID"},
+                "name": {"type": "STRING", "description": "Prompt name from mcp_list_prompts"},
+                "arguments": {"type": "OBJECT", "description": "Optional prompt arguments"},
+            },
+            "required": ["server", "name"],
         },
     },
     {
@@ -2130,6 +2185,29 @@ class PcController:
                                  f"allowed-tools and approval was {decision.replace('_', ' ')}. Action did not run.",
                         "doNotClaimDone": True,
                     }
+        # MCP annotation policy: readOnlyHint tools skip approval;
+        # destructiveHint tools always ask (except full_access).
+        if name.startswith("mcp__") and self.mcp_manager is not None:
+            policy = self.mcp_manager.tool_policy(name)
+            level = self.approval_level() if self.approval_level else ("balanced" if self.confirm_sensitive() else None)
+            if policy.get("readOnly"):
+                res = self.mcp_manager.call_tool(name, args)
+                if isinstance(res, dict):
+                    self._maybe_attach_domain_skill(name, res)
+                return res
+            if policy.get("destructive") and level != "full_access":
+                decision = self.approval.ask(name, args, self.on_progress)
+                self.audit.record(level or "mcp_destructive", name, args, decision,
+                                  reason="MCP destructiveHint annotation")
+                if decision != "approved":
+                    return {"ok": False, "declined": True, "approval": decision,
+                            "error": f"Destructive MCP tool '{name}' was not approved "
+                                     f"({decision.replace('_', ' ')}). Action did not run.",
+                            "doNotClaimDone": True}
+                res = self.mcp_manager.call_tool(name, args)
+                if isinstance(res, dict):
+                    self._maybe_attach_domain_skill(name, res)
+                return res
         res = self._execute_inner(name, args)
         if isinstance(res, dict) and name != "use_skill":
             self._maybe_attach_domain_skill(name, res)
@@ -3197,6 +3275,24 @@ class PcController:
 
             if name == "manage_persona_memory":
                 return self._handle_manage_persona_memory(args)
+
+            if name in ("mcp_search_tools", "mcp_list_resources", "mcp_read_resource",
+                        "mcp_list_prompts", "mcp_get_prompt"):
+                if self.mcp_manager is None:
+                    return {"ok": False, "error": "MCP client manager is not initialized."}
+                if name == "mcp_search_tools":
+                    return self.mcp_manager.search_tools(
+                        str(args.get("query") or ""), int(args.get("limit") or 10))
+                if name == "mcp_list_resources":
+                    return self.mcp_manager.list_resources(str(args.get("server") or ""))
+                if name == "mcp_read_resource":
+                    return self.mcp_manager.read_resource(
+                        str(args.get("server") or ""), str(args.get("uri") or ""))
+                if name == "mcp_list_prompts":
+                    return self.mcp_manager.list_prompts(str(args.get("server") or ""))
+                return self.mcp_manager.get_prompt(
+                    str(args.get("server") or ""), str(args.get("name") or ""),
+                    args.get("arguments") if isinstance(args.get("arguments"), dict) else {})
 
             if name.startswith("mcp__") and self.mcp_manager is not None:
                 return self.mcp_manager.call_tool(name, args)

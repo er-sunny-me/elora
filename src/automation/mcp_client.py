@@ -1,4 +1,16 @@
-"""Generic Model Context Protocol (MCP) client supporting Stdio and HTTP/SSE servers."""
+"""Generic Model Context Protocol (MCP) client — MCP v2.
+
+Transports: stdio (legacy initialize handshake, newest mutually
+supported version) and Streamable HTTP. HTTP first probes the
+2026-07-28 stateless revision (``server/discover``, per-request
+``_meta``, ``Mcp-Method``/``Mcp-Name`` headers) and falls back to the
+legacy initialize handshake (2025-11-25 and earlier) when the server
+does not speak it. Tools, resources, and prompts are supported;
+sampling/roots/logging are deprecated upstream and intentionally not
+implemented. Remote OAuth is not built in: configure an
+``Authorization`` header (``Bearer ${TOKEN}``) per server — a 401
+surfaces with instructions instead of failing silently.
+"""
 import json
 import logging
 import os
@@ -13,27 +25,34 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 logger = logging.getLogger("rose.mcp")
 
-MCP_PROTOCOL_VERSION = "2024-11-05"
+#: Newest legacy (initialize-handshake) revision we offer first.
+MCP_PROTOCOL_VERSION = "2025-11-25"
+#: Legacy revisions, newest first, for negotiation fallback.
+MCP_LEGACY_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+#: Stateless revision (no initialize, per-request _meta + headers).
+MCP_STATELESS_VERSION = "2026-07-28"
+CLIENT_INFO = {"name": "rose-pc-agent", "version": "2.0.0"}
+CLIENT_CAPABILITIES: Dict[str, Any] = {"elicitation": {}}
 
 MCP_TEMPLATES: List[Dict[str, Any]] = [
     {
         "id": "filesystem",
         "name": "Filesystem MCP",
-        "description": "Safe directory & file tools via official MCP Filesystem server.",
+        "description": "Directory & file tools scoped to ONE folder you choose. Set ROSE_MCP_FILESYSTEM_DIR to that folder (never your whole drive) before connecting.",
         "transport": "stdio",
         "command": "npx",
-        "args": ["-y", "@modelcontextprotocol/server-filesystem", "."],
+        "args": ["-y", "@modelcontextprotocol/server-filesystem", "${ROSE_MCP_FILESYSTEM_DIR}"],
         "env": {},
-        "auto_connect": True,
+        "auto_connect": False,
     },
     {
         "id": "github",
-        "name": "GitHub MCP",
-        "description": "Repos, issues, PRs, and code search via GitHub MCP server.",
-        "transport": "stdio",
-        "command": "npx",
-        "args": ["-y", "@modelcontextprotocol/server-github"],
-        "env": {"GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_PERSONAL_ACCESS_TOKEN}"},
+        "name": "GitHub MCP (remote)",
+        "description": "Repos, issues, PRs, and code search via GitHub's official remote MCP server. Needs a GitHub token in GITHUB_PERSONAL_ACCESS_TOKEN.",
+        "transport": "http",
+        "url": "https://api.githubcopilot.com/mcp/",
+        "headers": {"Authorization": "Bearer ${GITHUB_PERSONAL_ACCESS_TOKEN}"},
+        "env": {},
         "auto_connect": False,
     },
     {
@@ -59,7 +78,7 @@ MCP_TEMPLATES: List[Dict[str, Any]] = [
     {
         "id": "memory",
         "name": "Memory Graph MCP",
-        "description": "Official MCP persistent entity/relation knowledge memory.",
+        "description": "Official MCP persistent entity/relation knowledge memory. Note: Rose already has built-in long-term memory; enable only if you specifically want the MCP graph too.",
         "transport": "stdio",
         "command": "npx",
         "args": ["-y", "@modelcontextprotocol/server-memory"],
@@ -81,10 +100,11 @@ def _mcp_tool_key(sid: str, orig_name: str) -> str:
 
 def _expand_vars(text: str) -> str:
     def repl(m: re.Match) -> str:
-        key = m.group(1)
-        return os.environ.get(key, "")
+        key, default = m.group(1), m.group(2)
+        value = os.environ.get(key, "")
+        return value if value else (default or "")
 
-    return re.sub(r"\$\{([A-Za-z0-9_]+)\}", repl, str(text or ""))
+    return re.sub(r"\$\{([A-Za-z0-9_]+)(?::-([^}]*))?\}", repl, str(text or ""))
 
 
 def _to_gemini_schema(schema: Any, depth: int = 0) -> Dict[str, Any]:
@@ -116,7 +136,53 @@ def _to_gemini_schema(schema: Any, depth: int = 0) -> Dict[str, Any]:
     return out
 
 
-class _StdioMcpSession:
+
+class _McpSessionBase:
+    """Shared tools/resources/prompts surface for both transports."""
+
+    protocol_version: str = ""
+    mode: str = "legacy"  # or "stateless" (2026-07-28 HTTP)
+    server_info: Dict[str, Any] = {}
+    capabilities: Dict[str, Any] = {}
+
+    def request(self, method: str, params: Optional[Dict[str, Any]] = None, timeout: float = 25.0) -> Any:
+        raise NotImplementedError
+
+    def _paginated(self, method: str, key: str) -> List[Dict[str, Any]]:
+        items: List[Dict[str, Any]] = []
+        cursor: Optional[str] = None
+        for _ in range(10):
+            params = {"cursor": cursor} if cursor else {}
+            res = self.request(method, params, timeout=20.0) or {}
+            items.extend([i for i in (res.get(key) or []) if isinstance(i, dict)])
+            cursor = res.get("nextCursor")
+            if not cursor:
+                break
+        return items
+
+    def list_tools(self) -> List[Dict[str, Any]]:
+        return self._paginated("tools/list", "tools")
+
+    def call_tool(self, name: str, arguments: Optional[Dict[str, Any]] = None, timeout: float = 35.0) -> Dict[str, Any]:
+        return self.request("tools/call", {"name": name, "arguments": arguments or {}}, timeout=timeout) or {}
+
+    def list_resources(self) -> List[Dict[str, Any]]:
+        return self._paginated("resources/list", "resources")
+
+    def list_resource_templates(self) -> List[Dict[str, Any]]:
+        return self._paginated("resources/templates/list", "resourceTemplates")
+
+    def read_resource(self, uri: str) -> Dict[str, Any]:
+        return self.request("resources/read", {"uri": uri}, timeout=30.0) or {}
+
+    def list_prompts(self) -> List[Dict[str, Any]]:
+        return self._paginated("prompts/list", "prompts")
+
+    def get_prompt(self, name: str, arguments: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        return self.request("prompts/get", {"name": name, "arguments": arguments or {}}, timeout=30.0) or {}
+
+
+class _StdioMcpSession(_McpSessionBase):
     """Line-delimited JSON-RPC 2.0 client over stdio pipes."""
 
     def __init__(self, command: str, args: List[str], env: Optional[Dict[str, str]] = None, cwd: Optional[str] = None):
@@ -161,15 +227,33 @@ class _StdioMcpSession:
         )
         self._reader_thread = threading.Thread(target=self._read_loop, daemon=True, name="RoseMcpStdioRead")
         self._reader_thread.start()
-        self.request(
-            "initialize",
-            {
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": {"name": "rose-pc-agent", "version": "1.0.0"},
-            },
-            timeout=timeout,
-        )
+        # Negotiate newest-first; a server that rejects a version gets
+        # the next legacy revision offered on the same process.
+        last_error: Optional[Exception] = None
+        for version in MCP_LEGACY_VERSIONS:
+            try:
+                result = self.request(
+                    "initialize",
+                    {
+                        "protocolVersion": version,
+                        "capabilities": CLIENT_CAPABILITIES,
+                        "clientInfo": CLIENT_INFO,
+                    },
+                    timeout=timeout,
+                ) or {}
+                self.protocol_version = str(result.get("protocolVersion") or version)
+                self.server_info = result.get("serverInfo") or {}
+                self.capabilities = result.get("capabilities") or {}
+                self.mode = "legacy"
+                break
+            except Exception as exc:
+                last_error = exc
+                if self._proc is None or self._proc.poll() is not None:
+                    break
+        else:
+            raise RuntimeError(f"MCP initialize failed for all protocol versions: {last_error}")
+        if last_error is not None and not self.protocol_version:
+            raise RuntimeError(f"MCP initialize failed: {last_error}")
         self.notify("notifications/initialized", {})
 
     def _read_loop(self) -> None:
@@ -250,25 +334,6 @@ class _StdioMcpSession:
             with self._lock:
                 self._pending.pop(rid, None)
 
-    def list_tools(self) -> List[Dict[str, Any]]:
-        tools: List[Dict[str, Any]] = []
-        cursor: Optional[str] = None
-        for _ in range(10):
-            params = {"cursor": cursor} if cursor else {}
-            res = self.request("tools/list", params, timeout=20.0) or {}
-            tools.extend([t for t in (res.get("tools") or []) if isinstance(t, dict)])
-            cursor = res.get("nextCursor")
-            if not cursor:
-                break
-        return tools
-
-    def call_tool(self, name: str, arguments: Optional[Dict[str, Any]] = None, timeout: float = 35.0) -> Dict[str, Any]:
-        return self.request(
-            "tools/call",
-            {"name": name, "arguments": arguments or {}},
-            timeout=timeout,
-        ) or {}
-
     def close(self) -> None:
         self._closed = True
         proc = self._proc
@@ -284,8 +349,8 @@ class _StdioMcpSession:
                     pass
 
 
-class _HttpMcpSession:
-    """Streamable HTTP / JSON-RPC client for remote or local HTTP MCP servers."""
+class _HttpMcpSession(_McpSessionBase):
+    """Streamable HTTP MCP client: 2026-07-28 stateless with legacy fallback."""
 
     def __init__(self, url: str, headers: Optional[Dict[str, str]] = None):
         self.url = url.strip()
@@ -293,45 +358,86 @@ class _HttpMcpSession:
         self._seq = 0
         self._session_id: Optional[str] = None
         self._lock = threading.Lock()
+        self.protocol_version = ""
+        self.mode = "legacy"
+        self.server_info: Dict[str, Any] = {}
+        self.capabilities: Dict[str, Any] = {}
+
+    def _meta(self) -> Dict[str, Any]:
+        return {
+            "io.modelcontextprotocol/protocolVersion": MCP_STATELESS_VERSION,
+            "io.modelcontextprotocol/clientInfo": CLIENT_INFO,
+            "io.modelcontextprotocol/clientCapabilities": CLIENT_CAPABILITIES,
+        }
 
     def start(self, timeout: float = 15.0) -> None:
-        self.request(
-            "initialize",
-            {
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": {"name": "rose-pc-agent", "version": "1.0.0"},
-            },
-            timeout=timeout,
-        )
+        # 1) Probe the stateless revision first.
+        try:
+            result = self._request_stateless("server/discover", {}, timeout=timeout) or {}
+            self.mode = "stateless"
+            self.protocol_version = MCP_STATELESS_VERSION
+            self.server_info = result.get("serverInfo") or {}
+            self.capabilities = result.get("capabilities") or {}
+            return
+        except Exception:
+            pass  # legacy server: fall through to initialize handshake
+        # 2) Legacy initialize, newest version first.
+        last_error: Optional[Exception] = None
+        for version in MCP_LEGACY_VERSIONS:
+            try:
+                result = self._request_legacy(
+                    "initialize",
+                    {"protocolVersion": version, "capabilities": CLIENT_CAPABILITIES,
+                     "clientInfo": CLIENT_INFO},
+                    timeout=timeout,
+                ) or {}
+                self.mode = "legacy"
+                self.protocol_version = str(result.get("protocolVersion") or version)
+                self.server_info = result.get("serverInfo") or {}
+                self.capabilities = result.get("capabilities") or {}
+                try:
+                    self._request_legacy("notifications/initialized", {}, timeout=5.0, notification=True)
+                except Exception:
+                    pass
+                return
+            except Exception as exc:
+                last_error = exc
+                if "401" in str(exc) or "403" in str(exc):
+                    raise  # auth problem: version fallback will not fix it
+        raise RuntimeError(f"MCP HTTP initialize failed for all protocol versions: {last_error}")
 
     def request(self, method: str, params: Optional[Dict[str, Any]] = None, timeout: float = 25.0) -> Any:
-        with self._lock:
-            self._seq += 1
-            rid = self._seq
-        payload: Dict[str, Any] = {"jsonrpc": "2.0", "id": rid, "method": method}
-        if params is not None:
-            payload["params"] = params
-        hdrs = {
-            "Content-Type": "application/json",
-            "Accept": "application/json, text/event-stream",
-        }
+        if self.mode == "stateless":
+            return self._request_stateless(method, params or {}, timeout=timeout)
+        return self._request_legacy(method, params or {}, timeout=timeout)
+
+    def _post(self, payload: Dict[str, Any], extra_headers: Dict[str, str], timeout: float) -> Any:
+        hdrs = {"Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream"}
         for k, v in self.headers.items():
             hdrs[str(k)] = _expand_vars(v)
-        if self._session_id:
-            hdrs["Mcp-Session-Id"] = self._session_id
+        hdrs.update(extra_headers)
         req = urllib.request.Request(
             self.url,
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers=hdrs,
-            method="POST",
+            headers=hdrs, method="POST",
         )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            sid = resp.headers.get("Mcp-Session-Id")
-            if sid:
-                self._session_id = sid.strip()
-            ctype = (resp.headers.get("Content-Type") or "").lower()
-            raw = resp.read().decode("utf-8", errors="replace").strip()
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                sid = resp.headers.get("Mcp-Session-Id")
+                if sid:
+                    self._session_id = sid.strip()
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                raw = resp.read().decode("utf-8", errors="replace").strip()
+        except urllib.error.HTTPError as exc:
+            if exc.code in (401, 403):
+                raise RuntimeError(
+                    f"MCP server returned HTTP {exc.code} (unauthorized). Rose does not run a "
+                    "browser OAuth flow for MCP yet — add an Authorization header for this "
+                    "server, e.g. headers={\"Authorization\": \"Bearer ${YOUR_TOKEN}\"} via "
+                    "manage_mcp_plugins install, with the token in your environment."
+                ) from exc
+            raise RuntimeError(f"MCP HTTP {exc.code} from {self.url}: {exc.reason}") from exc
         if "text/event-stream" in ctype or raw.startswith("data:") or raw.startswith("event:"):
             parsed = None
             for line in raw.splitlines():
@@ -352,12 +458,33 @@ class _HttpMcpSession:
             raise RuntimeError(str(err.get("message") if isinstance(err, dict) else err))
         return msg.get("result") if isinstance(msg, dict) else {}
 
-    def list_tools(self) -> List[Dict[str, Any]]:
-        res = self.request("tools/list", {}, timeout=20.0) or {}
-        return [t for t in (res.get("tools") or []) if isinstance(t, dict)]
+    def _next_id(self) -> int:
+        with self._lock:
+            self._seq += 1
+            return self._seq
 
-    def call_tool(self, name: str, arguments: Optional[Dict[str, Any]] = None, timeout: float = 35.0) -> Dict[str, Any]:
-        return self.request("tools/call", {"name": name, "arguments": arguments or {}}, timeout=timeout) or {}
+    def _request_stateless(self, method: str, params: Dict[str, Any], timeout: float = 25.0) -> Any:
+        body_params = dict(params)
+        body_params["_meta"] = self._meta()
+        headers = {"Mcp-Method": method, "MCP-Protocol-Version": MCP_STATELESS_VERSION}
+        if method in ("tools/call", "prompts/get"):
+            headers["Mcp-Name"] = str(params.get("name") or "")
+        elif method == "resources/read":
+            headers["Mcp-Name"] = str(params.get("uri") or "")
+        payload = {"jsonrpc": "2.0", "id": self._next_id(), "method": method, "params": body_params}
+        return self._post(payload, headers, timeout)
+
+    def _request_legacy(self, method: str, params: Dict[str, Any], timeout: float = 25.0,
+                        notification: bool = False) -> Any:
+        payload: Dict[str, Any] = {"jsonrpc": "2.0", "method": method, "params": params}
+        if not notification:
+            payload["id"] = self._next_id()
+        headers: Dict[str, str] = {}
+        if self._session_id:
+            headers["Mcp-Session-Id"] = self._session_id
+        if self.protocol_version:
+            headers["MCP-Protocol-Version"] = self.protocol_version
+        return self._post(payload, headers, timeout)
 
     def close(self) -> None:
         return None
@@ -366,7 +493,12 @@ class _HttpMcpSession:
 class McpClientManager:
     """Manages configured MCP servers, tool discovery, and runtime invocation."""
 
-    def __init__(self, config_path: Optional[str] = None, on_change: Optional[Callable[[], None]] = None):
+    #: Servers with at most this many tools are always fully declared;
+    #: bigger servers load lazily via search_tools (context protection).
+    SMALL_SERVER_TOOLS = 8
+
+    def __init__(self, config_path: Optional[str] = None, on_change: Optional[Callable[[], None]] = None,
+                 declaration_limit: Optional[int] = None, reconnect_backoff: float = 0.5):
         if config_path:
             self.config_path = config_path
         else:
@@ -379,6 +511,14 @@ class McpClientManager:
         self._states: Dict[str, Dict[str, Any]] = {}
         self._tools_by_server: Dict[str, List[Dict[str, Any]]] = {}
         self._tool_lookup: Dict[str, Tuple[str, str]] = {}
+        self._activated_tools: set = set()
+        if declaration_limit is None:
+            try:
+                declaration_limit = int(os.environ.get("ROSE_MCP_TOOL_DECL_LIMIT", "40"))
+            except ValueError:
+                declaration_limit = 40
+        self.declaration_limit = max(1, declaration_limit)
+        self.reconnect_backoff = max(0.0, reconnect_backoff)
         self._load_config()
 
     def _notify(self) -> None:
@@ -444,27 +584,156 @@ class McpClientManager:
                     lookup[_mcp_tool_key(sid, orig)] = (sid, orig)
         self._tool_lookup = lookup
 
-    def get_tool_declarations(self) -> List[Dict[str, Any]]:
-        decls: List[Dict[str, Any]] = []
+    def _tool_annotations(self, sid: str, orig_name: str) -> Dict[str, Any]:
+        for tool in self._tools_by_server.get(sid, []):
+            if str(tool.get("name") or "") == orig_name:
+                ann = tool.get("annotations")
+                return ann if isinstance(ann, dict) else {}
+        return {}
+
+    def tool_policy(self, full_name: str) -> Dict[str, Any]:
+        """Approval policy from MCP tool annotations.
+
+        readOnlyHint=true -> no approval; destructiveHint=true -> always
+        approval (except full_access). Unknown annotations are treated
+        as a write (safe default: normal approval rules apply).
+        """
+        with self._lock:
+            target = self._tool_lookup.get(full_name)
+            ann = self._tool_annotations(*target) if target else {}
+        return {
+            "readOnly": ann.get("readOnlyHint") is True,
+            "destructive": ann.get("destructiveHint") is True,
+            "idempotent": ann.get("idempotentHint") is True,
+            "openWorld": ann.get("openWorldHint") is True,
+            "annotated": bool(ann),
+        }
+
+    def search_tools(self, query: str, limit: int = 10) -> Dict[str, Any]:
+        """Find MCP tools by keyword and activate them for declaration."""
+        tokens = [tok for tok in re.findall(r"[a-z0-9]+", (query or "").lower()) if len(tok) > 2]
+        scored: List[Tuple[int, str, str, str]] = []
         with self._lock:
             for sid, tools in self._tools_by_server.items():
                 if not self._servers.get(sid, {}).get("enabled", True):
                     continue
-                for t in tools:
-                    orig = str(t.get("name") or "").strip()
+                for tool in tools:
+                    orig = str(tool.get("name") or "")
+                    haystack = f"{sid} {orig} {tool.get('description') or ''}".lower()
+                    score = sum(3 if tok in orig.lower() else 1 for tok in tokens if tok in haystack)
+                    if score:
+                        scored.append((score, sid, orig, str(tool.get("description") or "")[:160]))
+            scored.sort(key=lambda item: (-item[0], item[1], item[2]))
+            hits = scored[: max(1, limit)]
+            for _score, sid, orig, _desc in hits:
+                self._activated_tools.add(_mcp_tool_key(sid, orig))
+        if hits:
+            self._notify()
+        return {
+            "ok": True,
+            "query": query,
+            "tools": [
+                {"name": _mcp_tool_key(sid, orig), "server": sid, "tool": orig,
+                 "description": desc, "policy": self.tool_policy(_mcp_tool_key(sid, orig))}
+                for _score, sid, orig, desc in hits
+            ],
+            "note": "Matching tools are now activated and callable by their full mcp__ name.",
+        }
+
+    def get_tool_declarations(self) -> List[Dict[str, Any]]:
+        """Declarations sent to the model, lazily capped.
+
+        Small servers (<= SMALL_SERVER_TOOLS) are always fully declared.
+        Tools from big servers appear only after search_tools activates
+        them, and the total never exceeds declaration_limit + activated.
+        """
+        decls: List[Dict[str, Any]] = []
+        with self._lock:
+            total = sum(len(v) for v in self._tools_by_server.values())
+            lazy = total > self.declaration_limit
+            for sid, tools in self._tools_by_server.items():
+                if not self._servers.get(sid, {}).get("enabled", True):
+                    continue
+                small = len(tools) <= self.SMALL_SERVER_TOOLS
+                for tool in tools:
+                    orig = str(tool.get("name") or "").strip()
                     if not orig:
                         continue
                     key = _mcp_tool_key(sid, orig)
-                    desc = str(t.get("description") or f"MCP tool {orig} from {sid}")[:240]
-                    schema = _to_gemini_schema(t.get("inputSchema"))
-                    decls.append(
-                        {
-                            "name": key,
-                            "description": f"[MCP:{sid}] {desc}",
-                            "parameters": schema,
-                        }
-                    )
+                    if lazy and not small and key not in self._activated_tools:
+                        continue
+                    if len(decls) >= self.declaration_limit and key not in self._activated_tools:
+                        continue
+                    desc = str(tool.get("description") or f"MCP tool {orig} from {sid}")[:240]
+                    decls.append({
+                        "name": key,
+                        "description": f"[MCP:{sid}] {desc}",
+                        "parameters": _to_gemini_schema(tool.get("inputSchema")),
+                    })
         return decls
+
+    # ---- resources / prompts ----
+
+    def _session_for(self, server_id: str):
+        sid = _safe_id(server_id)
+        with self._lock:
+            sess = self._sessions.get(sid)
+        return sid, sess
+
+    def list_resources(self, server_id: str) -> Dict[str, Any]:
+        sid, sess = self._session_for(server_id)
+        if sess is None:
+            return {"ok": False, "error": f"MCP server '{sid}' is not connected."}
+        try:
+            resources = sess.list_resources()
+            templates = []
+            try:
+                templates = sess.list_resource_templates()
+            except Exception:
+                pass
+            return {"ok": True, "server": sid, "resources": resources, "templates": templates}
+        except Exception as exc:
+            return {"ok": False, "server": sid, "error": str(exc)}
+
+    def read_resource(self, server_id: str, uri: str) -> Dict[str, Any]:
+        sid, sess = self._session_for(server_id)
+        if sess is None:
+            return {"ok": False, "error": f"MCP server '{sid}' is not connected."}
+        try:
+            res = sess.read_resource(uri)
+            parts = []
+            for item in res.get("contents") or []:
+                if isinstance(item, dict) and item.get("text") is not None:
+                    parts.append(str(item["text"]))
+                elif isinstance(item, dict):
+                    parts.append(json.dumps({k: v for k, v in item.items() if k != "blob"},
+                                            ensure_ascii=False))
+            return {"ok": True, "server": sid, "uri": uri,
+                    "output": ("\n".join(parts) or json.dumps(res, ensure_ascii=False))[:12000]}
+        except Exception as exc:
+            return {"ok": False, "server": sid, "error": str(exc)}
+
+    def list_prompts(self, server_id: str) -> Dict[str, Any]:
+        sid, sess = self._session_for(server_id)
+        if sess is None:
+            return {"ok": False, "error": f"MCP server '{sid}' is not connected."}
+        try:
+            return {"ok": True, "server": sid, "prompts": sess.list_prompts()}
+        except Exception as exc:
+            return {"ok": False, "server": sid, "error": str(exc)}
+
+    def get_prompt(self, server_id: str, name: str,
+                   arguments: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        sid, sess = self._session_for(server_id)
+        if sess is None:
+            return {"ok": False, "error": f"MCP server '{sid}' is not connected."}
+        try:
+            res = sess.get_prompt(name, arguments or {})
+            return {"ok": True, "server": sid, "name": name,
+                    "description": res.get("description", ""),
+                    "messages": res.get("messages") or []}
+        except Exception as exc:
+            return {"ok": False, "server": sid, "error": str(exc)}
 
     def list_servers(self) -> Dict[str, Any]:
         with self._lock:
@@ -540,7 +809,9 @@ class McpClientManager:
             if cfg is None:
                 return {"ok": False, "error": f"Unknown MCP server: {sid}"}
             old = self._sessions.pop(sid, None)
-            self._states[sid] = {"status": "connecting", "error": "", "toolCount": 0}
+            prev_attempts = int(self._states.get(sid, {}).get("reconnectAttempts", 0))
+            self._states[sid] = {"status": "connecting", "error": "", "toolCount": 0,
+                                 "reconnectAttempts": prev_attempts}
         if old is not None:
             try:
                 old.close()
@@ -566,7 +837,16 @@ class McpClientManager:
             with self._lock:
                 self._sessions[sid] = sess
                 self._tools_by_server[sid] = tools
-                self._states[sid] = {"status": "connected", "error": "", "toolCount": len(tools)}
+                self._states[sid] = {
+                    "status": "connected", "error": "", "toolCount": len(tools),
+                    "protocolVersion": getattr(sess, "protocol_version", ""),
+                    "mode": getattr(sess, "mode", "legacy"),
+                    "serverInfo": getattr(sess, "server_info", {}),
+                    "capabilities": sorted((getattr(sess, "capabilities", {}) or {}).keys()),
+                    "lastConnectedAt": int(time.time()),
+                    "lastError": "",
+                    "reconnectAttempts": int(self._states.get(sid, {}).get("reconnectAttempts", 0)),
+                }
                 self._rebuild_tool_lookup()
             self._notify()
             ov = self.list_servers()
@@ -582,7 +862,11 @@ class McpClientManager:
         except Exception as exc:
             with self._lock:
                 self._tools_by_server.pop(sid, None)
-                self._states[sid] = {"status": "error", "error": str(exc)[:260], "toolCount": 0}
+                prev = self._states.get(sid, {})
+                self._states[sid] = {"status": "error", "error": str(exc)[:260], "toolCount": 0,
+                                     "lastError": str(exc)[:260],
+                                     "lastConnectedAt": prev.get("lastConnectedAt"),
+                                     "reconnectAttempts": int(prev.get("reconnectAttempts", 0))}
                 self._rebuild_tool_lookup()
             self._notify()
             ov = self.list_servers()
@@ -614,29 +898,64 @@ class McpClientManager:
         with self._lock:
             target = self._tool_lookup.get(full_name)
             sess = self._sessions.get(target[0]) if target else None
-        if target is None or sess is None:
-            return {"ok": False, "error": f"MCP tool '{full_name}' is not connected."}
+        if target is None:
+            return {"ok": False, "error": f"MCP tool '{full_name}' is not connected. "
+                    "Use mcp_search_tools to find available MCP tools."}
         sid, orig_name = target
-        try:
-            res = sess.call_tool(orig_name, arguments or {}, timeout=45.0)
-            is_err = bool(res.get("isError", False))
-            blocks = res.get("content") if isinstance(res.get("content"), list) else []
-            text_parts = []
-            for b in blocks:
-                if isinstance(b, dict) and b.get("text") is not None:
-                    text_parts.append(str(b["text"]))
-                elif isinstance(b, dict):
-                    text_parts.append(json.dumps(b, ensure_ascii=False))
-            output_text = "\n".join(text_parts).strip() or json.dumps(res, ensure_ascii=False)
-            return {
-                "ok": not is_err,
-                "provider": f"mcp:{sid}",
-                "tool": orig_name,
-                "output": output_text[:12000],
-                "error": output_text[:400] if is_err else "",
-            }
-        except Exception as exc:
-            return {"ok": False, "provider": f"mcp:{sid}", "tool": orig_name, "error": str(exc)}
+        last_exc: Optional[Exception] = None
+        for attempt in range(2):
+            if sess is None:
+                # Bounded auto-reconnect with backoff, then retry once.
+                with self._lock:
+                    st = self._states.setdefault(sid, {})
+                    st["reconnectAttempts"] = int(st.get("reconnectAttempts", 0)) + 1
+                if self.reconnect_backoff:
+                    time.sleep(self.reconnect_backoff * (attempt + 1))
+                reconnected = self.connect_server(sid)
+                if not reconnected.get("ok"):
+                    return {"ok": False, "provider": f"mcp:{sid}", "tool": orig_name,
+                            "error": f"MCP server '{sid}' disconnected and reconnect failed: "
+                                     f"{reconnected.get('error', 'unknown error')}",
+                            "doNotClaimDone": True}
+                with self._lock:
+                    sess = self._sessions.get(sid)
+                if sess is None:
+                    break
+            try:
+                res = sess.call_tool(orig_name, arguments or {}, timeout=45.0)
+                # 2026-07-28 MRTR: server needs user input mid-call.
+                if isinstance(res, dict) and (res.get("resultType") == "input_required"
+                                              or res.get("inputRequests")):
+                    return {"ok": False, "provider": f"mcp:{sid}", "tool": orig_name,
+                            "needsInput": True,
+                            "inputRequests": res.get("inputRequests") or [],
+                            "error": "MCP server needs additional user input to finish this call "
+                                     "(elicitation). Ask the user, then retry with the answer.",
+                            "doNotClaimDone": True}
+                is_err = bool(res.get("isError", False))
+                blocks = res.get("content") if isinstance(res.get("content"), list) else []
+                text_parts = []
+                for b in blocks:
+                    if isinstance(b, dict) and b.get("text") is not None:
+                        text_parts.append(str(b["text"]))
+                    elif isinstance(b, dict):
+                        text_parts.append(json.dumps(b, ensure_ascii=False))
+                output_text = "\n".join(text_parts).strip() or json.dumps(res, ensure_ascii=False)
+                return {
+                    "ok": not is_err,
+                    "provider": f"mcp:{sid}",
+                    "tool": orig_name,
+                    "output": output_text[:12000],
+                    "error": output_text[:400] if is_err else "",
+                }
+            except Exception as exc:
+                last_exc = exc
+                sess = None  # force reconnect path on next attempt
+                with self._lock:
+                    self._states.setdefault(sid, {})["lastError"] = str(exc)[:260]
+        return {"ok": False, "provider": f"mcp:{sid}", "tool": orig_name,
+                "error": str(last_exc) if last_exc else "MCP call failed.",
+                "doNotClaimDone": True}
 
     def close_all(self) -> None:
         with self._lock:
