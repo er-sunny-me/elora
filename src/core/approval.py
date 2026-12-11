@@ -104,6 +104,13 @@ def needs_approval(level, name, args):
     # still run unattended only in full_access (handled above).
     if name == "get_clipboard":
         return True
+    # Installing a skill downloads third-party instructions/scripts, and
+    # running a skill script is command execution: both always ask,
+    # except full_access (handled above).
+    if name == "run_skill_script":
+        return True
+    if name == "manage_skills" and str((args or {}).get("action", "")).strip().lower() == "install":
+        return True
     if name == "read_file" and is_sensitive_read_path((args or {}).get("path", "")):
         return True
     if name in READ_ONLY or (name == "browser_tabs" and args.get("action", "list") == "list"):

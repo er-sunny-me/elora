@@ -264,11 +264,14 @@ class TestDiscovery(unittest.TestCase):
             [
                 "browser-automation",
                 "compare-two-things",
+                "github-workflow",
                 "organise-folder",
                 "pc-agents-orchestration",
                 "research-topic",
                 "vault-memory-cron",
                 "windows-desktop-control",
+                "windows-troubleshoot",
+                "youtube-studio-upload",
             ],
         )
         for skill in reg.skills.values():
@@ -671,15 +674,18 @@ class TestEngineWiring(unittest.TestCase):
                     [
                         "browser-automation",
                         "compare-two-things",
+                        "github-workflow",
                         "organise-folder",
                         "pc-agents-orchestration",
                         "research-topic",
                         "vault-memory-cron",
                         "windows-desktop-control",
+                        "windows-troubleshoot",
+                        "youtube-studio-upload",
                     ],
                 )
                 self.assertEqual(catalog["errors"], {})
-                self.assertEqual(catalog["stats"]["skills"], 7)
+                self.assertEqual(catalog["stats"]["skills"], 10)
 
                 from tests.test_step_handlers import _canned_search, _CANNED_QC
 

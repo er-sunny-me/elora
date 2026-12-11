@@ -59,9 +59,16 @@ import logging
 import os
 import re
 import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -371,6 +378,44 @@ def _as_str_list(value: Any) -> List[str]:
     return []
 
 
+def _parse_allowed_tools(value: Any) -> List[str]:
+    """Agent Skills ``allowed-tools``: YAML list, or space/comma string.
+
+    Tool names keep their original case (Rose tool names are snake_case,
+    MCP tools are ``mcp__server__tool``); duplicates collapse, order kept.
+    """
+    raw: List[str] = []
+    if isinstance(value, list):
+        raw = [str(v) for v in value]
+    elif isinstance(value, str):
+        raw = re.split(r"[\s,]+", value)
+    out: List[str] = []
+    for item in raw:
+        name = item.strip().strip("'\"")
+        if name and name not in out:
+            out.append(name)
+    return out
+
+
+#: Companion resource folders in the Agent Skills standard.
+_RESOURCE_DIRS = ("scripts", "references", "assets")
+_MAX_RESOURCE_FILES = 100
+#: Install safety caps (a skill is instructions + small helpers, not a repo).
+_MAX_INSTALL_BYTES = 10 * 1024 * 1024
+_MAX_INSTALL_FILES = 200
+_SECRET_BASENAMES = frozenset({
+    ".env", "credentials", "credentials.json", "service-account.json",
+    "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", ".netrc", ".credentials",
+})
+_SECRET_SUFFIXES = (".pem", ".key", ".pfx", ".p12", ".kdbx")
+_SCRIPT_INTERPRETERS = {
+    ".py": lambda: [sys.executable],
+    ".js": lambda: ["node"],
+    ".sh": lambda: ["bash"],
+    ".ps1": lambda: ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"],
+}
+
+
 @dataclass
 class Skill:
     """One discovered skill: its parsed frontmatter plus its body.
@@ -392,6 +437,33 @@ class Skill:
     metadata: Dict[str, Any] = field(default_factory=dict)
     eligible: bool = True
     ineligible_reason: str = ""
+    #: Agent Skills standard fields (Skills v2). Empty allowed_tools means
+    #: unrestricted (backward compatible with every pre-v2 skill).
+    allowed_tools: List[str] = field(default_factory=list)
+    license: str = ""
+    compatibility: str = ""
+    version: str = ""
+
+    def resources(self) -> Dict[str, List[str]]:
+        """Companion files under scripts/ references/ assets/ (relative
+        POSIX paths, capped). Progressive disclosure stage 3 inventory."""
+        out: Dict[str, List[str]] = {}
+        base = Path(self.skill_dir)
+        for kind in _RESOURCE_DIRS:
+            folder = base / kind
+            files: List[str] = []
+            if folder.is_dir():
+                for dirpath, dirnames, filenames in os.walk(folder):
+                    dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+                    for fn in sorted(filenames):
+                        rel = Path(dirpath, fn).relative_to(base).as_posix()
+                        files.append(rel)
+                        if len(files) >= _MAX_RESOURCE_FILES:
+                            break
+                    if len(files) >= _MAX_RESOURCE_FILES:
+                        break
+            out[kind] = files
+        return out
 
     def summary(self) -> Dict[str, Any]:
         """The listing shape: name + description (capped, OpenClaw's 512)
@@ -403,6 +475,11 @@ class Skill:
             "eligible": self.eligible,
             "ineligibleReason": self.ineligible_reason or None,
             "userInvocable": self.user_invocable,
+            "allowedTools": list(self.allowed_tools),
+            "license": self.license or None,
+            "compatibility": self.compatibility or None,
+            "version": self.version or None,
+            "resources": self.resources(),
         }
 
     def match_summary(self, score: float) -> Dict[str, Any]:
@@ -492,6 +569,79 @@ def _default_skill_dirs() -> List[str]:
     return dirs
 
 
+class SkillUsageStore:
+    """Per-skill activation/outcome counters, persisted as one JSON file.
+
+    Best-effort by design: a broken/unwritable stats file never blocks a
+    skill from running — counters just stay in memory for the session.
+    """
+
+    def __init__(self, path: Optional[str] = None):
+        self.path = path
+        self._lock = threading.Lock()
+        self._data: Dict[str, Dict[str, Any]] = {}
+        if path:
+            try:
+                raw = json.loads(Path(path).read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    self._data = {str(k): dict(v) for k, v in raw.items() if isinstance(v, dict)}
+            except Exception:
+                self._data = {}
+
+    def _save(self) -> None:
+        if not self.path:
+            return
+        try:
+            target = Path(self.path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = target.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self._data, indent=1, sort_keys=True), encoding="utf-8")
+            os.replace(tmp, target)
+        except Exception:
+            pass
+
+    def record_activation(self, name: str) -> Dict[str, Any]:
+        with self._lock:
+            entry = self._data.setdefault(name, {"activations": 0, "successes": 0, "failures": 0})
+            entry["activations"] = int(entry.get("activations", 0)) + 1
+            entry["lastUsedAt"] = int(time.time())
+            self._save()
+            return dict(entry)
+
+    def record_outcome(self, name: str, success: bool) -> Dict[str, Any]:
+        with self._lock:
+            entry = self._data.setdefault(name, {"activations": 0, "successes": 0, "failures": 0})
+            key = "successes" if success else "failures"
+            entry[key] = int(entry.get(key, 0)) + 1
+            entry["lastUsedAt"] = int(time.time())
+            self._save()
+            return dict(entry)
+
+    def usage(self, name: str) -> Dict[str, Any]:
+        with self._lock:
+            entry = dict(self._data.get(name) or {})
+        activations = int(entry.get("activations", 0))
+        successes = int(entry.get("successes", 0))
+        failures = int(entry.get("failures", 0))
+        decided = successes + failures
+        return {
+            "activations": activations,
+            "successes": successes,
+            "failures": failures,
+            "successRate": round(successes / decided, 3) if decided else None,
+            "lastUsedAt": entry.get("lastUsedAt"),
+        }
+
+
+def _default_usage_path() -> Optional[str]:
+    try:
+        from src.core.workspace_manager import get_workspace_paths
+
+        return os.path.join(get_workspace_paths()["db_dir"], "skill_usage.json")
+    except Exception:
+        return None
+
+
 class SkillRegistry:
     """Discovers SKILL.md files under ordered roots and matches goals.
 
@@ -504,9 +654,15 @@ class SkillRegistry:
     accident.
     """
 
-    def __init__(self, dirs: Optional[List[str]] = None):
+    def __init__(self, dirs: Optional[List[str]] = None, stats_path: Optional[str] = None):
         self._use_default_dirs: bool = dirs is None
         self.dirs: List[str] = list(dirs) if dirs is not None else _default_skill_dirs()
+        # Explicit dirs (tests, custom roots) stay disk-light: no stats
+        # file unless the caller names one. Default registry persists
+        # usage counters in the workspace DB folder.
+        if stats_path is None and dirs is None:
+            stats_path = _default_usage_path()
+        self.usage_store = SkillUsageStore(stats_path)
         self.skills: Dict[str, Skill] = {}
         #: name -> reason, for files that failed to parse or validate.
         self.errors: Dict[str, str] = {}
@@ -591,6 +747,8 @@ class SkillRegistry:
             self.errors[label] = "'metadata' must be a mapping"
             return
         eligible, reason = _check_eligibility({"metadata": metadata or {}})
+        meta = metadata if isinstance(metadata, dict) else {}
+        version = frontmatter.get("version", meta.get("version", ""))
         skill = Skill(
             name=name,
             description=description.strip(),
@@ -600,9 +758,13 @@ class SkillRegistry:
             source=source,
             user_invocable=_as_bool(frontmatter.get("user-invocable", True)),
             disable_model_invocation=_as_bool(frontmatter.get("disable-model-invocation", False), False),
-            metadata=metadata if isinstance(metadata, dict) else {},
+            metadata=meta,
             eligible=eligible,
             ineligible_reason=reason,
+            allowed_tools=_parse_allowed_tools(frontmatter.get("allowed-tools")),
+            license=str(frontmatter.get("license") or "").strip(),
+            compatibility=str(frontmatter.get("compatibility") or "").strip(),
+            version=str(version or "").strip(),
         )
         if name in self.skills:
             self.collisions.append((name, self.skills[name].source, source))
@@ -616,12 +778,19 @@ class SkillRegistry:
         (inventory) unless the caller asks only for usable ones."""
         if not self._discovered:
             self.discover()
-        out = [
-            s.summary()
-            for s in sorted(self.skills.values(), key=lambda s: s.name)
-            if include_ineligible or s.eligible
-        ]
+        out = []
+        for s in sorted(self.skills.values(), key=lambda s: s.name):
+            if include_ineligible or s.eligible:
+                item = s.summary()
+                item["usage"] = self.usage_store.usage(s.name)
+                out.append(item)
         return out
+
+    def record_activation(self, name: str) -> Dict[str, Any]:
+        return self.usage_store.record_activation(name)
+
+    def record_outcome(self, name: str, success: bool) -> Dict[str, Any]:
+        return self.usage_store.record_outcome(name, success)
 
     def get(self, name: str) -> Optional[Skill]:
         """One skill by exact name, or None."""
@@ -708,7 +877,13 @@ class SkillRegistry:
                 continue
             score = self._score(goal, skill)
             if score >= _MATCH_THRESHOLD:
-                scored.append((skill, score))
+                # Usage is only a tie-breaker (max +0.02): a skill with a
+                # proven record edges out an equal lexical match, but can
+                # never outrank a clearly better textual match.
+                usage = self.usage_store.usage(skill.name)
+                decided = usage["successes"] + usage["failures"]
+                bonus = 0.02 * usage["successRate"] if decided >= 3 and usage["successRate"] is not None else 0.0
+                scored.append((skill, score + bonus))
         scored.sort(key=lambda item: (-item[1], item[0].name))
         return scored[: max(0, limit)]
 
@@ -753,6 +928,10 @@ def save_skill_markdown(
     metadata: Optional[Dict[str, Any]] = None,
     *,
     overwrite: bool = True,
+    allowed_tools: Optional[List[str]] = None,
+    license: str = "",
+    compatibility: str = "",
+    version: str = "",
 ) -> Dict[str, Any]:
     """Validate, atomically write `<target_dir>/<slug>/SKILL.md`, and parse-check it."""
     clean_slug = validate_skill_slug(slug)
@@ -768,6 +947,15 @@ def save_skill_markdown(
         f"name: {clean_slug}",
         f"description: {_render_yaml_scalar(desc)}",
     ]
+    tools = _parse_allowed_tools(allowed_tools or [])
+    if tools:
+        fm_lines.append(f"allowed-tools: [{', '.join(_render_yaml_scalar(t) for t in tools)}]")
+    if str(license or "").strip():
+        fm_lines.append(f"license: {_render_yaml_scalar(str(license).strip())}")
+    if str(compatibility or "").strip():
+        fm_lines.append(f"compatibility: {_render_yaml_scalar(str(compatibility).strip())}")
+    if str(version or "").strip():
+        fm_lines.append(f"version: {_render_yaml_scalar(str(version).strip())}")
     if isinstance(metadata, dict) and metadata:
         fm_lines.append("metadata:")
         oc = metadata.get("openclaw") if isinstance(metadata.get("openclaw"), dict) else metadata
@@ -827,3 +1015,281 @@ def delete_skill_dir(target_dir: str, slug: str) -> Dict[str, Any]:
         return {"ok": False, "error": f"Workspace skill '{clean_slug}' not found."}
     shutil.rmtree(skill_dir)
     return {"ok": True, "deleted": clean_slug}
+
+
+# ---------------------------------------------------------------------------
+# Skills v2: validation, install, script execution
+# ---------------------------------------------------------------------------
+
+
+def _is_secret_file(path: Path) -> bool:
+    base = path.name.lower()
+    return base in _SECRET_BASENAMES or base.startswith(".env") or base.endswith(_SECRET_SUFFIXES)
+
+
+def validate_skill_dir(skill_dir: str) -> Dict[str, Any]:
+    """Validate one skill folder against the Agent Skills standard.
+
+    Returns ``{ok, name, errors, warnings, files, bytes}`` — every problem
+    is named plainly so an install failure is explainable to the user.
+    """
+    errors: List[str] = []
+    warnings: List[str] = []
+    root = Path(skill_dir)
+    if not root.is_dir():
+        return {"ok": False, "name": None, "errors": [f"not a directory: {skill_dir}"], "warnings": [], "files": 0, "bytes": 0}
+    skill_md = root / "SKILL.md"
+    if not skill_md.is_file():
+        return {"ok": False, "name": None, "errors": ["SKILL.md missing"], "warnings": [], "files": 0, "bytes": 0}
+
+    total_bytes = 0
+    file_count = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        for d in list(dirnames):
+            if (Path(dirpath) / d).is_symlink():
+                errors.append(f"symlinked directory not allowed: {Path(dirpath, d).relative_to(root).as_posix()}")
+                dirnames.remove(d)
+        for fn in filenames:
+            p = Path(dirpath) / fn
+            file_count += 1
+            if p.is_symlink():
+                errors.append(f"symlink not allowed: {p.relative_to(root).as_posix()}")
+                continue
+            if _is_secret_file(p):
+                errors.append(f"secret-like file must not ship in a skill: {p.relative_to(root).as_posix()}")
+            try:
+                total_bytes += p.stat().st_size
+            except OSError:
+                errors.append(f"unreadable file: {p.relative_to(root).as_posix()}")
+    if file_count > _MAX_INSTALL_FILES:
+        errors.append(f"too many files: {file_count} (max {_MAX_INSTALL_FILES})")
+    if total_bytes > _MAX_INSTALL_BYTES:
+        errors.append(f"skill too large: {total_bytes} bytes (max {_MAX_INSTALL_BYTES})")
+
+    name = None
+    try:
+        raw = skill_md.read_bytes()
+        if len(raw) > _MAX_SKILL_BYTES:
+            errors.append(f"SKILL.md is {len(raw)} bytes (max {_MAX_SKILL_BYTES})")
+        frontmatter, body = parse_frontmatter(raw.decode("utf-8"))
+    except Exception as e:
+        errors.append(f"invalid SKILL.md: {e}")
+        return {"ok": False, "name": None, "errors": errors, "warnings": warnings,
+                "files": file_count, "bytes": total_bytes}
+    name = frontmatter.get("name")
+    if not isinstance(name, str) or not _NAME_RE.match(name or "") or len(name or "") > _MAX_NAME_LEN:
+        errors.append(f"invalid or missing skill name {name!r} (lowercase slug, max {_MAX_NAME_LEN} chars)")
+        name = None
+    elif name != root.name:
+        errors.append(f"skill name {name!r} must match its folder name {root.name!r}")
+    description = frontmatter.get("description")
+    if not isinstance(description, str) or not description.strip():
+        errors.append("missing or empty 'description' (it is the activation trigger)")
+    elif len(description) > 1024:
+        errors.append(f"description is {len(description)} chars (max 1024)")
+    if not body.strip():
+        errors.append("SKILL.md body is empty")
+    elif len(body.splitlines()) > 500:
+        warnings.append("body over 500 lines; move detail into references/")
+    tools = frontmatter.get("allowed-tools")
+    if tools is not None and not isinstance(tools, (str, list)):
+        errors.append("'allowed-tools' must be a list or space-separated string")
+    return {"ok": not errors, "name": name, "errors": errors, "warnings": warnings,
+            "files": file_count, "bytes": total_bytes}
+
+
+def _find_skill_root(base: Path) -> Optional[Path]:
+    """Locate the folder containing SKILL.md inside an extracted tree."""
+    if (base / "SKILL.md").is_file():
+        return base
+    candidates = []
+    for dirpath, dirnames, filenames in os.walk(base):
+        dirnames[:] = [d for d in dirnames if not d.startswith(".") and d != "node_modules"]
+        if "SKILL.md" in filenames:
+            candidates.append(Path(dirpath))
+    if len(candidates) == 1:
+        return candidates[0]
+    return None
+
+
+def _safe_extract_zip(zip_path: Path, dest: Path) -> None:
+    with zipfile.ZipFile(zip_path) as zf:
+        infos = zf.infolist()
+        if len(infos) > _MAX_INSTALL_FILES * 4:
+            raise ValueError(f"archive has too many entries ({len(infos)})")
+        total = sum(i.file_size for i in infos)
+        if total > _MAX_INSTALL_BYTES * 2:
+            raise ValueError(f"archive too large when extracted ({total} bytes)")
+        dest_resolved = dest.resolve()
+        for info in infos:
+            # Reject symlinks (unix mode symlink bit) and traversal.
+            if (info.external_attr >> 16) & 0o170000 == 0o120000:
+                raise ValueError(f"archive contains a symlink: {info.filename}")
+            target = (dest / info.filename).resolve()
+            if dest_resolved not in target.parents and target != dest_resolved:
+                raise ValueError(f"archive entry escapes destination: {info.filename}")
+        zf.extractall(dest)
+
+
+_GITHUB_URL_RE = re.compile(
+    r"^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?"
+    r"(?:/tree/([^/]+)(?:/(.*))?)?/?$"
+)
+
+
+def _download_github_skill(url: str, dest: Path, fetcher: Optional[Callable[[str], bytes]] = None) -> Path:
+    m = _GITHUB_URL_RE.match(url.strip())
+    if not m:
+        raise ValueError("expected a https://github.com/<owner>/<repo>[/tree/<branch>/<path>] URL")
+    owner, repo, branch, subpath = m.group(1), m.group(2), m.group(3), (m.group(4) or "").strip("/")
+    branches = [branch] if branch else ["main", "master"]
+    last_error: Optional[Exception] = None
+    for br in branches:
+        zip_url = f"https://codeload.github.com/{owner}/{repo}/zip/refs/heads/{br}"
+        try:
+            if fetcher is not None:
+                data = fetcher(zip_url)
+            else:
+                req = urllib.request.Request(zip_url, headers={"User-Agent": "Rose-PC skill installer"})
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    data = resp.read(_MAX_INSTALL_BYTES * 2 + 1)
+            if len(data) > _MAX_INSTALL_BYTES * 2:
+                raise ValueError("downloaded archive too large")
+            zip_path = dest / "skill.zip"
+            zip_path.write_bytes(data)
+            extract_dir = dest / "extracted"
+            extract_dir.mkdir()
+            _safe_extract_zip(zip_path, extract_dir)
+            roots = [p for p in extract_dir.iterdir() if p.is_dir()]
+            repo_root = roots[0] if len(roots) == 1 else extract_dir
+            return (repo_root / subpath) if subpath else repo_root
+        except Exception as e:  # try next default branch
+            last_error = e
+    raise ValueError(f"could not download skill from GitHub: {last_error}")
+
+
+def install_skill(
+    source: str,
+    target_dir: str,
+    *,
+    overwrite: bool = False,
+    fetcher: Optional[Callable[[str], bytes]] = None,
+) -> Dict[str, Any]:
+    """Install a skill from a local folder, local .zip, or GitHub URL.
+
+    The skill is validated (name/folder match, description, size caps,
+    no symlinks, no secret-like files) before anything lands in
+    ``target_dir/<name>``. ``fetcher`` is injectable for tests.
+    """
+    src = str(source or "").strip()
+    if not src:
+        return {"ok": False, "error": "install source is required (folder, .zip, or GitHub URL)."}
+    with tempfile.TemporaryDirectory(prefix="rose-skill-") as tmp:
+        tmp_path = Path(tmp)
+        try:
+            if src.startswith("https://github.com/"):
+                candidate = _download_github_skill(src, tmp_path, fetcher=fetcher)
+            elif src.lower().endswith(".zip") and Path(src).is_file():
+                extract_dir = tmp_path / "extracted"
+                extract_dir.mkdir()
+                _safe_extract_zip(Path(src), extract_dir)
+                candidate = extract_dir
+            elif Path(src).is_dir():
+                candidate = Path(src)
+            else:
+                return {"ok": False, "error": f"source not found or unsupported: {src!r} "
+                        "(expected a local folder, a .zip file, or a https://github.com/... URL)"}
+        except ValueError as e:
+            return {"ok": False, "error": str(e)}
+        root = _find_skill_root(candidate)
+        if root is None:
+            return {"ok": False, "error": "no single SKILL.md found in the source; "
+                    "point at the skill folder itself (or its GitHub tree path)."}
+        # Validate under the skill's real name: stage into <tmp>/<name>.
+        try:
+            frontmatter, _ = parse_frontmatter((root / "SKILL.md").read_text(encoding="utf-8"))
+        except Exception as e:
+            return {"ok": False, "error": f"invalid SKILL.md: {e}"}
+        name = frontmatter.get("name")
+        if not isinstance(name, str) or not _NAME_RE.match(name or ""):
+            return {"ok": False, "error": f"invalid or missing skill name {name!r}"}
+        staged = tmp_path / "staged" / name
+        staged.parent.mkdir(parents=True, exist_ok=True)
+        if root.resolve() == staged.resolve():
+            staged = root
+        else:
+            shutil.copytree(root, staged, symlinks=True)
+        report = validate_skill_dir(str(staged))
+        if not report["ok"]:
+            return {"ok": False, "error": "skill failed validation", "validation": report}
+        base = Path(target_dir).resolve()
+        dest = (base / name).resolve()
+        if base not in dest.parents:
+            return {"ok": False, "error": "install path escapes skills directory."}
+        if dest.exists():
+            if not overwrite:
+                return {"ok": False, "error": f"skill '{name}' already installed; pass overwrite to replace it.",
+                        "validation": report}
+            shutil.rmtree(dest)
+        base.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(staged, dest)
+        return {"ok": True, "installed": name, "path": str(dest), "validation": report}
+
+
+def run_skill_script(
+    skill: Skill,
+    script: str,
+    args: Optional[List[str]] = None,
+    *,
+    timeout: float = 30.0,
+) -> Dict[str, Any]:
+    """Run one script from a skill's ``scripts/`` folder — nothing else.
+
+    Path-traversal-proof, extension-allowlisted, timeout- and
+    output-capped. Approval gating is the caller's job (pc_controller
+    treats this like other command execution).
+    """
+    rel = str(script or "").strip().replace("\\", "/")
+    if not rel:
+        return {"ok": False, "error": "script path is required (e.g. 'scripts/check.py').", "doNotClaimDone": True}
+    if not rel.startswith("scripts/"):
+        rel = "scripts/" + rel.lstrip("/")
+    base = Path(skill.skill_dir).resolve()
+    target = (base / rel).resolve()
+    scripts_root = (base / "scripts").resolve()
+    if scripts_root not in target.parents:
+        return {"ok": False, "error": f"script {script!r} escapes the skill's scripts/ folder.",
+                "doNotClaimDone": True}
+    if not target.is_file() or target.is_symlink():
+        return {"ok": False, "error": f"no such script {rel!r} in skill {skill.name!r}.",
+                "available": skill.resources().get("scripts", []), "doNotClaimDone": True}
+    ext = target.suffix.lower()
+    if ext in (".bat", ".cmd"):
+        cmd = [str(target)]
+    elif ext in _SCRIPT_INTERPRETERS:
+        cmd = _SCRIPT_INTERPRETERS[ext]() + [str(target)]
+    else:
+        return {"ok": False, "error": f"script type {ext or '(none)'} is not runnable "
+                f"(allowed: {sorted(_SCRIPT_INTERPRETERS) + ['.bat', '.cmd']}).", "doNotClaimDone": True}
+    clean_args = [str(a) for a in (args or [])][:20]
+    bounded_timeout = max(1.0, min(float(timeout or 30.0), 120.0))
+    try:
+        proc = subprocess.run(
+            cmd + clean_args, capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=bounded_timeout, cwd=str(base),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": f"script timed out after {bounded_timeout:.0f}s.", "doNotClaimDone": True}
+    except OSError as e:
+        return {"ok": False, "error": f"could not run script: {e}", "doNotClaimDone": True}
+    cap = 8000
+    return {
+        "ok": proc.returncode == 0,
+        "exitCode": proc.returncode,
+        "script": rel,
+        "skill": skill.name,
+        "stdout": (proc.stdout or "")[:cap],
+        "stderr": (proc.stderr or "")[:cap],
+        "truncated": len(proc.stdout or "") > cap or len(proc.stderr or "") > cap,
+    }

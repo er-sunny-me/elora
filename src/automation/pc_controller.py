@@ -1025,17 +1025,37 @@ PC_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "manage_skills",
-        "description": "List, read, create, update, delete, or refresh Rose's SKILL.md workflow skills inside Rose_AI_Workspace/skills (automatically hot-reloaded for GoalDecomposer and TaskPlanner).",
+        "description": "List, read, create, update, delete, install, or refresh Rose's SKILL.md workflow skills inside Rose_AI_Workspace/skills (automatically hot-reloaded for GoalDecomposer and TaskPlanner). Install takes a local folder, a .zip path, or a https://github.com/<owner>/<repo>[/tree/<branch>/<path>] URL and validates before installing.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
-                "action": {"type": "STRING", "description": "list, get, create, update, delete, or refresh"},
+                "action": {"type": "STRING", "description": "list, get, create, update, delete, install, or refresh"},
                 "slug": {"type": "STRING", "description": "Lowercase hyphenated skill name (e.g. 'daily-standup')"},
                 "description": {"type": "STRING", "description": "When & why this skill triggers (<=512 chars)"},
                 "body": {"type": "STRING", "description": "Markdown instructions/workflow steps for the skill"},
                 "metadata": {"type": "OBJECT", "description": "Optional OpenClaw gating metadata ({os, requires: {bins, env}, always})"},
+                "allowedTools": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Optional allowed-tools: tools this skill may use without extra approval once activated"},
+                "license": {"type": "STRING"},
+                "compatibility": {"type": "STRING"},
+                "version": {"type": "STRING"},
+                "source": {"type": "STRING", "description": "For action='install': local folder, .zip path, or GitHub URL"},
+                "overwrite": {"type": "BOOLEAN", "description": "For install/create: replace an existing skill with the same name"},
             },
             "required": ["action"],
+        },
+    },
+    {
+        "name": "run_skill_script",
+        "description": "Run one helper script from an installed skill's scripts/ folder (e.g. slug='github-workflow', script='scripts/check.py'). Only files inside that skill's scripts/ directory can run; approval-gated like other command execution.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "slug": {"type": "STRING", "description": "Skill slug that owns the script"},
+                "script": {"type": "STRING", "description": "Script path inside the skill, e.g. 'scripts/check.py'"},
+                "args": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Optional script arguments"},
+                "timeout": {"type": "NUMBER", "description": "Seconds, capped at 120 (default 30)"},
+            },
+            "required": ["slug", "script"],
         },
     },
     {
@@ -1158,6 +1178,10 @@ class PcController:
         self._ocr_lock = threading.Lock()
         self._ocr_proc: Optional[subprocess.Popen] = None
         self._activated_skills: set[str] = set()
+        # Skills v2 allowed-tools scope: set only by explicit use_skill.
+        # None = unrestricted (no active skill, or skill declares no list).
+        self._active_skill_name: Optional[str] = None
+        self._active_skill_allowed: Optional[set[str]] = None
         self._skill_reg_fallback = None
         w0, h0 = pyautogui.size()
         self._last_screenshot_size: Tuple[int, int] = (min(1600, max(1, int(w0))), max(1, int(h0 * min(1.0, 1600.0 / max(1, w0)))))
@@ -1927,6 +1951,8 @@ class PcController:
 
     def reset_active_skills(self) -> None:
         self._activated_skills.clear()
+        self._active_skill_name = None
+        self._active_skill_allowed = None
 
     def _get_skill_registry(self):
         if self.intelligence is not None and getattr(self.intelligence, "skills", None) is not None:
@@ -1957,13 +1983,42 @@ class PcController:
                 "available": [s.get("name") for s in reg.list(include_ineligible=False)],
             }
         self._activated_skills.add(skill.name)
+        # Allowed-tools enforcement scope (Skills v2): an explicitly
+        # activated skill that declares allowed-tools pre-approves those
+        # tools; anything else needs user approval (see execute()).
+        # Skills without the list stay unrestricted. Domain auto-load
+        # (_maybe_attach_domain_skill) deliberately does NOT set this —
+        # it only attaches instructions after a tool already ran.
+        self._active_skill_name = skill.name
+        self._active_skill_allowed = set(skill.allowed_tools) if skill.allowed_tools else None
+        try:
+            reg.record_activation(skill.name)
+        except Exception:
+            pass
         return {
             "ok": True,
             "activated": True,
             "slug": skill.name,
             "description": skill.description,
+            "allowedTools": list(skill.allowed_tools),
+            "resources": skill.resources(),
             "instructions": reg.read(skill.name),
         }
+
+    def _handle_run_skill_script(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        from src.intelligence.skills import run_skill_script
+
+        slug = str(args.get("slug") or "").strip().lower()
+        reg = self._get_skill_registry()
+        skill = reg.get(slug)
+        if skill is None:
+            return {"ok": False, "error": f"Skill '{slug}' not found.", "doNotClaimDone": True}
+        return run_skill_script(
+            skill,
+            str(args.get("script") or ""),
+            args.get("args") if isinstance(args.get("args"), list) else [],
+            timeout=float(args.get("timeout") or 30.0),
+        )
 
     def _maybe_attach_domain_skill(self, tool_name: str, res: Dict[str, Any]) -> Dict[str, Any]:
         slug = self._TOOL_DOMAIN_SKILL_MAP.get(tool_name)
@@ -2046,10 +2101,46 @@ class PcController:
                 pass
         return out
 
+    # Tools that stay available inside any skill scope: switching skills
+    # and inspecting configuration must never lock the agent out.
+    _SKILL_SCOPE_EXEMPT = frozenset({"use_skill", "get_agent_configuration"})
+
     def execute(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        # Skills v2 allowed-tools gate: inside an explicitly activated
+        # skill scope, tools outside allowed-tools need user approval
+        # (any level except full_access, where the user chose no popups).
+        if (
+            self._active_skill_allowed is not None
+            and name not in self._active_skill_allowed
+            and name not in self._SKILL_SCOPE_EXEMPT
+        ):
+            level = self.approval_level() if self.approval_level else ("balanced" if self.confirm_sensitive() else None)
+            if level != "full_access":
+                decision = self.approval.ask(name, args, self.on_progress)
+                self.audit.record(level or "skill_scope", name, args, decision,
+                                  reason=f"outside allowed-tools of skill {self._active_skill_name}")
+                if decision != "approved":
+                    return {
+                        "ok": False,
+                        "declined": True,
+                        "approval": decision,
+                        "skillScope": self._active_skill_name,
+                        "allowedTools": sorted(self._active_skill_allowed),
+                        "error": f"Tool '{name}' is outside skill '{self._active_skill_name}' "
+                                 f"allowed-tools and approval was {decision.replace('_', ' ')}. Action did not run.",
+                        "doNotClaimDone": True,
+                    }
         res = self._execute_inner(name, args)
         if isinstance(res, dict) and name != "use_skill":
             self._maybe_attach_domain_skill(name, res)
+            # Usage feedback: outcomes inside an active skill scope feed
+            # the matcher's small tie-breaker.
+            if self._active_skill_name and name not in self._SKILL_SCOPE_EXEMPT:
+                try:
+                    self._get_skill_registry().record_outcome(
+                        self._active_skill_name, bool(res.get("ok")))
+                except Exception:
+                    pass
         return res
 
     def _execute_inner(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -3098,6 +3189,9 @@ class PcController:
             if name == "manage_skills":
                 return self._handle_manage_skills(args)
 
+            if name == "run_skill_script":
+                return self._handle_run_skill_script(args)
+
             if name == "manage_mcp_plugins":
                 return self._handle_manage_mcp_plugins(args)
 
@@ -3771,6 +3865,7 @@ class PcController:
         from src.intelligence.skills import (
             SkillRegistry,
             delete_skill_dir,
+            install_skill,
             save_skill_markdown,
             validate_skill_slug,
         )
@@ -3833,12 +3928,28 @@ class PcController:
                 body,
                 metadata=meta,
                 overwrite=(action == "update" or bool(args.get("overwrite", True))),
+                allowed_tools=args.get("allowedTools") if isinstance(args.get("allowedTools"), list) else None,
+                license=str(args.get("license") or ""),
+                compatibility=str(args.get("compatibility") or ""),
+                version=str(args.get("version") or ""),
             )
             reg.refresh()
             cb = self._get_bridge("on_skills_changed")
             if callable(cb):
                 cb()
             return {**res, "verified": reg.get(clean_slug) is not None, "stats": reg.get_stats()}
+
+        if action == "install":
+            source = str(args.get("source") or args.get("url") or args.get("path") or "").strip()
+            res = install_skill(source, ws_skills_dir, overwrite=bool(args.get("overwrite", False)))
+            if res.get("ok"):
+                reg.refresh()
+                cb = self._get_bridge("on_skills_changed")
+                if callable(cb):
+                    cb()
+                res["verified"] = reg.get(res.get("installed", "")) is not None
+                res["stats"] = reg.get_stats()
+            return res
 
         if action == "delete":
             raw_slug = str(args.get("slug") or "").strip()

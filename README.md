@@ -36,6 +36,7 @@ flowchart LR
 - **Long-Term Memory & User Intelligence** — SQLite vector memory (local 256-dim + optional Gemini embeddings), knowledge graph, user model, temporal pattern tracking, and multi-step Goal Planner.
 - **Zero-Eyes DPAPI Password Vault** — encrypts credentials via Windows DPAPI; the AI can blind-autofill logins without ever reading raw passwords/emails.
 - **Simple Chat-First UI + JARVIS HUD** — clean minimalist chat layout with inline command output cards (inspired by modern chat apps), plus a toggleable 3-column Sci-Fi JARVIS HUD.
+- **Skills v2 (Agent Skills standard)** — 10 bundled `SKILL.md` playbooks with `allowed-tools` scoping (tools outside a skill's list need approval), `scripts/`/`references/`/`assets/` resources, install from a local folder, `.zip`, or GitHub URL with validation (no symlinks, no secret files, size caps), approval-gated `run_skill_script`, and per-skill usage stats that tie-break matching. Ask Rose to "install this skill" with a GitHub link, or drop a folder into `Rose_AI_Workspace/skills/`.
 
 ---
 
