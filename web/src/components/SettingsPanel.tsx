@@ -11,11 +11,9 @@ import type {
   PcSettings,
   ProviderModelsStatus,
   TelegramStatus,
-  UiMode,
-} from "../types";
+  } from "../types";
 
 interface SettingsPanelProps {
-  mode: UiMode;
   /** Which half to show: the redesigned Settings page routes Voice
    * and Model & API to separate sections of this same form. */
   part?: "all" | "voice" | "model";
@@ -43,7 +41,6 @@ interface SettingsPanelProps {
 }
 
 export function SettingsPanel({
-  mode,
   part = "all",
   hideMcp = false,
   settings,
@@ -78,8 +75,6 @@ export function SettingsPanel({
   useEffect(() => {
     setDraft(settings);
   }, [settings]);
-
-  const hudClass = mode === "jarvis" ? "panel hud-corners" : "panel";
 
   const handleSave = async () => {
     setSaving(true);
@@ -223,7 +218,7 @@ export function SettingsPanel({
     <div className={part === "all" ? "grid-2" : "settings-form-single"}>
       {/* Gemini Live & Voice */}
       {part !== "model" && (
-      <div className={hudClass}>
+      <div className="panel">
         <div className="panel-header">
           <div className="panel-title">
             <Sliders size={14} />
@@ -541,7 +536,7 @@ export function SettingsPanel({
 
       {/* Inception Mercury & Search */}
       {part !== "voice" && (
-      <div className={hudClass} style={{ display: "flex", flexDirection: "column" }}>
+      <div className="panel" style={{ display: "flex", flexDirection: "column" }}>
         <div className="panel-header">
           <div className="panel-title">
             <Shield size={14} />
@@ -657,7 +652,7 @@ export function SettingsPanel({
           }}
         >
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-            <div style={{ fontSize: 12.5, fontWeight: 700, color: "#f1f5f9" }}>
+            <div style={{ fontSize: 12.5, fontWeight: 700, color: "var(--text-primary)" }}>
               External Providers, CLI Auth &amp; Judge Routing
             </div>
             <button

@@ -6,8 +6,6 @@ export type AgentState =
   | "acting"
   | "error";
 
-export type UiMode = "normal" | "jarvis";
-export type ActiveTab = "voice" | "tasks" | "memory" | "intelligence" | "vault" | "settings";
 
 export interface TaskStep {
   tool: string;

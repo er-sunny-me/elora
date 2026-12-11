@@ -11,11 +11,9 @@ import type {
   PcSettings,
   ProviderModelsStatus,
   TaskRun,
-  UiMode,
-} from "../types";
+  } from "../types";
 
 interface TaskPanelProps {
-  mode: UiMode;
   tasks: TaskRun[];
   multiAgent?: MultiAgentOverview | null;
   pcAgents?: PcAgentInfo[];
@@ -38,7 +36,6 @@ const STATE_BADGE_STYLE: Record<TaskRun["state"], { border: string; color: strin
 };
 
 export function TaskPanel({
-  mode,
   tasks,
   multiAgent,
   pcAgents,
@@ -62,8 +59,6 @@ export function TaskPanel({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
   const [confirmClear, setConfirmClear] = useState(false);
-
-  const hudClass = mode === "jarvis" ? "panel hud-corners" : "panel";
   const hasFinished = tasks.some((t) => t.state !== "running" && t.state !== "queued");
   const maCfg = multiAgent?.config;
   const maRuns = multiAgent?.runs || [];
@@ -136,7 +131,7 @@ export function TaskPanel({
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
     <ExecutionPanel />
-    <section className={hudClass} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+    <section className="panel" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       <div className="panel-header" style={{ marginBottom: 0 }}>
         <div className="panel-title">
           <Cpu size={14} />
@@ -303,7 +298,7 @@ export function TaskPanel({
         </div>
       )}
     </section>
-    <section className={hudClass} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+    <section className="panel" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       <div className="panel-header" style={{ marginBottom: 0 }}>
         <div className="panel-title">
           <ListChecks size={14} />
@@ -385,7 +380,7 @@ export function TaskPanel({
                     >
                       {t.state}
                     </span>
-                    <strong style={{ fontSize: 13, color: "#f1f5f9" }}>{t.title}</strong>
+                    <strong style={{ fontSize: 13, color: "var(--text-primary)" }}>{t.title}</strong>
                   </div>
 
                   <div style={{ fontSize: 11, color: "var(--text-muted)", fontFamily: "var(--font-mono)", marginBottom: 6 }}>
@@ -427,7 +422,7 @@ export function TaskPanel({
                                       ? "#6ee7b7"
                                       : s.outcome === "failed"
                                       ? "#fca5a5"
-                                      : "#cbd5e1",
+                                      : "var(--text-secondary)",
                                 }}
                               >
                                 {s.outcome}
@@ -463,7 +458,7 @@ export function TaskPanel({
                         margin: 0,
                         fontSize: 13,
                         lineHeight: 1.45,
-                        color: "#cbd5e1",
+                        color: "var(--text-secondary)",
                         whiteSpace: "pre-wrap",
                       }}
                     >

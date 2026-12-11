@@ -4,12 +4,12 @@ import { api } from "../api";
 import { QUEUE_BADGE_POLL_MS, mergeQueueBadges, queueBadgeText } from "../cronQueue";
 import { createStaggerMs, formatStaggerLabel, parseStaggerMinutes, staggerInputValue } from "../cronStagger";
 import { createMaxRuns, formatMaxRunsLabel, maxRunsInputValue, parseMaxRuns } from "../cronMaxRuns";
-import type { CronJobItem, CronManualQueue, MacrosOverview, MemoryFilesOverview, MemoryItem, RagHit, RagStatus, UiMode } from "../types";
+import type { CronJobItem, CronManualQueue, MacrosOverview, MemoryFilesOverview, MemoryItem, RagHit, RagStatus } from "../types";
 
 type MemoryFileTab = "identity" | "memory" | "soul";
 
 interface MemoryCronPanelProps {
-  mode: UiMode;
+  part: "memory" | "schedules";
   memories: MemoryItem[];
   cronJobs: CronJobItem[];
   macros?: MacrosOverview | null;
@@ -23,7 +23,7 @@ interface MemoryCronPanelProps {
 }
 
 export function MemoryCronPanel({
-  mode,
+  part,
   memories,
   cronJobs,
   macros,
@@ -88,8 +88,6 @@ export function MemoryCronPanel({
         // ignore if backend not ready yet
       });
   }, [memoryFiles, onMemoryFilesChanged]);
-
-  const hudClass = mode === "jarvis" ? "panel hud-corners" : "panel";
 
   const handleSearch = async () => {
     await onRefresh(memInput);
@@ -610,8 +608,10 @@ export function MemoryCronPanel({
 
   return (
     <div className="grid-2">
+      {part === "memory" && (
+        <>
       {/* Persona & Compressed Memory (IDENTITY.md / MEMORY.md / SOUL.md) */}
-      <div className={hudClass} style={{ gridColumn: "1 / -1" }}>
+      <div className="panel" style={{ gridColumn: "1 / -1" }}>
         <div className="panel-header" style={{ flexWrap: "wrap", gap: 8 }}>
           <div className="panel-title">
             <FileText size={14} />
@@ -693,8 +693,12 @@ export function MemoryCronPanel({
         />
       </div>
 
+        </>
+      )}
+      {part === "memory" && (
+        <>
       {/* Vector Memory */}
-      <div className={hudClass}>
+      <div className="panel">
         <div className="panel-header">
           <div className="panel-title">
             <Database size={14} />
@@ -733,7 +737,7 @@ export function MemoryCronPanel({
                   <div style={{ fontSize: 11, color: "#38bdf8", fontFamily: "var(--font-mono)", marginBottom: 3 }}>
                     #{m.id} · [{m.category}]
                   </div>
-                  <div style={{ fontSize: 13, color: "#e2e8f0" }}>{m.content}</div>
+                  <div style={{ fontSize: 13, color: "var(--text-primary)" }}>{m.content}</div>
                 </div>
                 <button
                   type="button"
@@ -750,8 +754,12 @@ export function MemoryCronPanel({
         </div>
       </div>
 
+        </>
+      )}
+      {part === "schedules" && (
+        <>
       {/* Reminders & Cron */}
-      <div className={hudClass}>
+      <div className="panel">
         <div className="panel-header">
           <div className="panel-title">
             <Clock size={14} />
@@ -1081,8 +1089,12 @@ export function MemoryCronPanel({
         </div>
       </div>
 
+        </>
+      )}
+      {part === "schedules" && (
+        <>
       {/* Watch Me Once Macro Recorder -> Cron Skill */}
-      <div className={hudClass}>
+      <div className="panel">
         <div className="panel-header">
           <div className="panel-title">
             <CircleDot size={14} />
@@ -1164,8 +1176,12 @@ export function MemoryCronPanel({
         </div>
       </div>
 
+        </>
+      )}
+      {part === "memory" && (
+        <>
       {/* Instant Local Workspace RAG Search */}
-      <div className={hudClass}>
+      <div className="panel">
         <div className="panel-header">
           <div className="panel-title">
             <FolderSearch size={14} />
@@ -1237,13 +1253,15 @@ export function MemoryCronPanel({
                 <span>{h.relPath}:{h.startLine}-{h.endLine}</span>
                 {h.symbolHint && <span>{h.symbolHint}</span>}
               </div>
-              <pre style={{ margin: 0, fontSize: 11, whiteSpace: "pre-wrap", color: "#cbd5e1", maxHeight: 80, overflow: "hidden" }}>
+              <pre style={{ margin: 0, fontSize: 11, whiteSpace: "pre-wrap", color: "var(--text-secondary)", maxHeight: 80, overflow: "hidden" }}>
                 {h.snippet}
               </pre>
             </div>
           ))}
         </div>
       </div>
+        </>
+      )}
     </div>
   );
 }

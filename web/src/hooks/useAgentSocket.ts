@@ -16,7 +16,6 @@ import type {
   MemoryItem,
   PcSettings,
   SnapshotPayload,
-  TelemetryData,
   ToastItem,
   TaskRun,
 } from "../types";
@@ -67,17 +66,6 @@ const DEFAULT_SETTINGS: PcSettings = {
   floating_hud_on_start: true,
 };
 
-const DEFAULT_TELEMETRY: TelemetryData = {
-  cpuPercent: 0,
-  ramPercent: 0,
-  ramUsedGB: 0,
-  ramTotalGB: 0,
-  batteryPercent: null,
-  powerPlugged: null,
-  screenWidth: 0,
-  screenHeight: 0,
-  activeWindow: "Desktop",
-};
 
 export function useAgentSocket() {
   const [wsConnected, setWsConnected] = useState(false);
@@ -172,7 +160,6 @@ export function useAgentSocket() {
   const [textSessionId, setTextSessionId] = useState("main");
   const [commands, setCommands] = useState<CommandEntry[]>([]);
   const [tasks, setTasks] = useState<TaskRun[]>([]);
-  const [telemetry, setTelemetry] = useState<TelemetryData>(DEFAULT_TELEMETRY);
   const [memories, setMemories] = useState<MemoryItem[]>([]);
   const [cronJobs, setCronJobs] = useState<CronJobItem[]>([]);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -250,7 +237,6 @@ export function useAgentSocket() {
     if (snap.textSession?.sessionId) setTextSessionId(snap.textSession.sessionId);
     setCommands(snap.commands || []);
     setTasks(snap.tasks || []);
-    setTelemetry(snap.telemetry);
     setMemories(snap.memories);
     setCronJobs(snap.cronJobs);
   }, []);
@@ -637,9 +623,6 @@ export function useAgentSocket() {
                 setSpeakerAmp(Number(msg.speaker || 0));
               }
               break;
-            case "telemetry":
-              setTelemetry(msg.telemetry as TelemetryData);
-              break;
             case "settings":
               setSettings(msg.settings as PcSettings);
               break;
@@ -888,7 +871,6 @@ export function useAgentSocket() {
     textSessionId,
     commands,
     tasks,
-    telemetry,
     memories,
     cronJobs,
     toasts,

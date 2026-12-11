@@ -36,7 +36,6 @@ export const api = {
   cancelQueuedTask: (id: number) => requestJson("/api/tasks/cancel", { method: "POST", body: JSON.stringify({ id }) }),
   clearTaskHistory: () => requestJson("/api/tasks/history", { method: "DELETE" }),
   clearCommands: () => requestJson<{ ok: boolean }>("/api/commands", { method: "DELETE" }),
-  getMultiAgentOverview: () => requestJson<import("./types").MultiAgentOverview>("/api/multi-agent"),
   runMultiAgent: (payload: {
     objective: string;
     mode?: string;
@@ -278,32 +277,10 @@ export const api = {
         body: JSON.stringify(profile ? { profile } : {}),
       }
     ),
-  getExtensionStatus: () =>
-    requestJson<import("./types").ExtensionBridgeStatus>("/api/extension/status"),
   releaseExtensionTabs: () =>
     requestJson<{ ok: boolean; released?: number; error?: string }>("/api/extension/release", {
       method: "POST",
       body: "{}",
-    }),
-  discoverAgents: (taskType = "auto", intent = "") =>
-    requestJson<{
-      ok: boolean;
-      hermesInstalled: boolean;
-      recommendedPrimary: string;
-      recommendationReason: string;
-      allDetected: import("./types").PcAgentInfo[];
-    }>(`/api/agents?taskType=${encodeURIComponent(taskType)}&intent=${encodeURIComponent(intent)}`),
-  callAgent: (payload: {
-    agent?: string;
-    taskType?: string;
-    prompt?: string;
-    mode?: string;
-    session?: string;
-    workingDir?: string;
-  }) =>
-    requestJson<Record<string, unknown>>("/api/agents/call", {
-      method: "POST",
-      body: JSON.stringify(payload),
     }),
   getIntelligenceOverview: (q = "", project = "") =>
     requestJson<import("./types").IntelligenceOverview>(
@@ -486,7 +463,6 @@ export const api = {
       `/api/macros?id=${encodeURIComponent(id)}`,
       { method: "DELETE" }
     ),
-  getRagStatus: () => requestJson<import("./types").RagStatus>("/api/rag/status"),
   setRagRoots: (roots: string[]) =>
     requestJson<import("./types").RagStatus>("/api/rag/roots", {
       method: "POST",
@@ -511,15 +487,4 @@ export const api = {
       "/api/telegram/detect-chat",
       { method: "POST", body: "{}" }
     ),
-  testAudio: (inputDevice: string, outputDevice: string) =>
-    requestJson<{
-      ok: boolean;
-      activeInput: string;
-      sampleRate?: number;
-      peakLevel?: number;
-      note?: string;
-    }>("/api/audio/test", {
-      method: "POST",
-      body: JSON.stringify({ inputDevice, outputDevice }),
-    }),
 };

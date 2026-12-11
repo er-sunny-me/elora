@@ -1,16 +1,15 @@
 import { useState } from "react";
 import { ClipboardCopy, Eye, EyeOff, KeyRound, Lock, Plus, ShieldCheck, Trash2 } from "lucide-react";
 import { api } from "../api";
-import type { UiMode, VaultEntryMeta } from "../types";
+import type { VaultEntryMeta } from "../types";
 
 interface VaultPanelProps {
-  mode: UiMode;
   entries: VaultEntryMeta[];
   onRefresh: () => Promise<void>;
   onToast: (level: "info" | "warn" | "error", msg: string) => void;
 }
 
-export function VaultPanel({ mode, entries, onRefresh, onToast }: VaultPanelProps) {
+export function VaultPanel({ entries, onRefresh, onToast }: VaultPanelProps) {
   const [label, setLabel] = useState("");
   const [siteUrl, setSiteUrl] = useState("");
   const [username, setUsername] = useState("");
@@ -21,8 +20,6 @@ export function VaultPanel({ mode, entries, onRefresh, onToast }: VaultPanelProp
   const [revealed, setRevealed] = useState<
     Record<number, { username: string; email: string; password: string; notes: string }>
   >({});
-
-  const hudClass = mode === "jarvis" ? "panel hud-corners" : "panel";
 
   const handleSave = async () => {
     if (!siteUrl.trim() && !label.trim()) {
@@ -79,7 +76,7 @@ export function VaultPanel({ mode, entries, onRefresh, onToast }: VaultPanelProp
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
       <div
-        className={hudClass}
+        className="panel"
         style={{
           padding: "10px 14px",
           borderColor: "rgba(16, 185, 129, 0.35)",
@@ -98,7 +95,7 @@ export function VaultPanel({ mode, entries, onRefresh, onToast }: VaultPanelProp
 
       <div className="grid-2">
         {/* Add Account Card */}
-        <div className={hudClass}>
+        <div className="panel">
           <div className="panel-header">
             <div className="panel-title">
               <KeyRound size={14} /> Add Website Credential
@@ -188,7 +185,7 @@ export function VaultPanel({ mode, entries, onRefresh, onToast }: VaultPanelProp
         </div>
 
         {/* Saved Sites List (Blind Metadata Until Human Reveal) */}
-        <div className={hudClass}>
+        <div className="panel">
           <div className="panel-header">
             <div className="panel-title">
               <Lock size={14} /> Saved Accounts ({entries.length})

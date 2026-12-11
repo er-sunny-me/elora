@@ -21,10 +21,9 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api";
-import type { GoalPlan, GoalPlanReport, IntelligenceOverview, UiMode } from "../types";
+import type { GoalPlan, GoalPlanReport, IntelligenceOverview } from "../types";
 
 interface IntelligencePanelProps {
-  mode: UiMode;
   overview: IntelligenceOverview | null;
   workspaceRoot?: string;
   goalPlans: GoalPlan[];
@@ -137,7 +136,6 @@ const PLAN_PROGRESS_MARK: Record<string, { mark: string; color: string }> = {
 type SubView = "graph" | "temporal" | "goals" | "model" | "recs" | "quality";
 
 export function IntelligencePanel({
-  mode,
   overview,
   workspaceRoot,
   goalPlans,
@@ -181,11 +179,9 @@ export function IntelligencePanel({
   const [newPrefVal, setNewPrefVal] = useState("");
   const [newPrefScope, setNewPrefScope] = useState("global");
 
-  const hudClass = mode === "jarvis" ? "panel hud-corners" : "panel";
-
   if (!overview) {
     return (
-      <div className={hudClass}>
+      <div className="panel">
         <div style={{ color: "var(--text-secondary)", fontSize: 13 }}>
           Loading User Intelligence Engine...
         </div>
@@ -333,7 +329,7 @@ export function IntelligencePanel({
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
       {/* Top Intelligence Control Strip */}
-      <div className={hudClass} style={{ padding: "12px 16px" }}>
+      <div className="panel" style={{ padding: "12px 16px" }}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
             <Brain size={16} color="#38bdf8" />
@@ -409,7 +405,7 @@ export function IntelligencePanel({
       {/* 1. KNOWLEDGE GRAPH & MEMORY RELATIONSHIPS */}
       {subView === "graph" && (
         <div className="grid-2">
-          <div className={hudClass}>
+          <div className="panel">
             <div className="panel-header">
               <div className="panel-title"><Network size={14} /> Memory Relationships ({kg.relationships.length})</div>
               <span className="pill-badge">Context-Scoped</span>
@@ -423,7 +419,7 @@ export function IntelligencePanel({
                 kg.relationships.map((rel) => (
                   <div key={rel.id} className="list-card">
                     <div style={{ flex: 1 }}>
-                      <div style={{ fontSize: 13, fontWeight: 600, color: "#e2e8f0" }}>
+                      <div style={{ fontSize: 13, fontWeight: 600, color: "var(--text-primary)" }}>
                         {rel.source.name} <span style={{ color: "#38bdf8" }}>—{rel.relation}→</span> {rel.target.name}
                       </div>
                       <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 4 }}>
@@ -456,7 +452,7 @@ export function IntelligencePanel({
             </div>
           </div>
 
-          <div className={hudClass}>
+          <div className="panel">
             <div className="panel-header">
               <div className="panel-title"><Brain size={14} /> Knowledge Entities ({kg.entities.length})</div>
               <span className="pill-badge">Deduplicated</span>
@@ -492,7 +488,7 @@ export function IntelligencePanel({
       {/* 2. TEMPORAL BEHAVIOUR & CHANGE TIMELINE */}
       {subView === "temporal" && (
         <div className="grid-2">
-          <div className={hudClass}>
+          <div className="panel">
             <div className="panel-header">
               <div className="panel-title"><Clock size={14} /> Temporal Behaviour Analysis</div>
               <span className="pill-badge">
@@ -543,7 +539,7 @@ export function IntelligencePanel({
             </div>
           </div>
 
-          <div className={hudClass}>
+          <div className="panel">
             <div className="panel-header">
               <div className="panel-title"><Activity size={14} /> Behaviour Change Timeline ({changes.length})</div>
               <span className="pill-badge">Deviations vs Trends</span>
@@ -576,7 +572,7 @@ export function IntelligencePanel({
 
       {/* 3. GOALS & INTENT DASHBOARD */}
       {subView === "goals" && (
-        <div className={hudClass}>
+        <div className="panel">
           <div className="panel-header">
             <div className="panel-title"><Target size={14} /> Goals & Intent Dashboard ({goals.length})</div>
             <span className="pill-badge">Explicit & Tracked</span>
@@ -1142,7 +1138,7 @@ export function IntelligencePanel({
 
       {/* 4. PERSONAL USER MODEL EXPLORER */}
       {subView === "model" && (
-        <div className={hudClass}>
+        <div className="panel">
           <div className="panel-header">
             <div className="panel-title"><UserCheck size={14} /> Personal User Model ({um.totalEntries} entries)</div>
             <span className="pill-badge">Evidence-Backed & Editable</span>
@@ -1260,7 +1256,7 @@ export function IntelligencePanel({
       {/* 5. RECOMMENDATIONS, UNCERTAINTY & CAUSAL INSPECTOR */}
       {subView === "recs" && (
         <div className="grid-2">
-          <div className={hudClass}>
+          <div className="panel">
             <div className="panel-header">
               <div className="panel-title"><Lightbulb size={14} /> Advanced Recommendations ({recs.length})</div>
               <span className="pill-badge">Ranked by Fit & Cost</span>
@@ -1315,7 +1311,7 @@ export function IntelligencePanel({
             </div>
           </div>
 
-          <div className={hudClass}>
+          <div className="panel">
             <div className="panel-header">
               <div className="panel-title"><ShieldAlert size={14} /> Causal & Uncertainty Inspector ({causal.length})</div>
               <span className="pill-badge">Correlation != Causation</span>
@@ -1356,7 +1352,7 @@ export function IntelligencePanel({
       {/* 6. QUALITY MONITOR, CONTROLS & ROLLBACK */}
       {subView === "quality" && (
         <div className="grid-2">
-          <div className={hudClass}>
+          <div className="panel">
             <div className="panel-header">
               <div className="panel-title"><Activity size={14} /> Learning Quality & Calibration</div>
               <button
@@ -1443,7 +1439,7 @@ export function IntelligencePanel({
             </div>
           </div>
 
-          <div className={hudClass}>
+          <div className="panel">
             <div className="panel-header">
               <div className="panel-title"><RotateCcw size={14} /> Learning Batches & Rollback</div>
               <span className="pill-badge">{quality.recentLearningBatches.length} recent</span>
