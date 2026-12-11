@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/rose-icon.png" width="160" alt="Rose" /></p>
+
 # Rose — Personal PC AI Agent
 
 Rose is a local-first AI agent that lives on your Windows PC. You talk to it naturally by voice (**Gemini Live**) or text (**Simple Chat / JARVIS HUD**), wake it hands-free with **"Hey Rose"** or **"Hey Jarvis"**, and let it control your desktop, browser, terminal, files, and specialized coding/research agents — with live visibility, safety approvals, and verified results.
