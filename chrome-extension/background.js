@@ -1074,9 +1074,27 @@ async function handleCommand(command, args) {
         target: { tabId: tab.id },
         func: (k) => {
           const el = document.activeElement || document.body;
+          const before = typeof el.value === "string" ? el.value : null;
           el.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true }));
           el.dispatchEvent(new KeyboardEvent("keyup", { key: k, bubbles: true }));
-          return { ok: true, key: k, targetTag: el.tagName };
+          const after = typeof el.value === "string" ? el.value : null;
+          const valueChanged = before !== null && after !== before;
+          // Synthetic key events do not run native default actions (a range
+          // slider does not move), so dispatch alone proves nothing. Only a
+          // detected value change counts as verified; anything else must be
+          // confirmed from page state before claiming success.
+          return {
+            ok: true,
+            key: k,
+            targetTag: el.tagName,
+            verified: valueChanged,
+            doNotClaimDone: !valueChanged,
+            valueBefore: before,
+            valueAfter: after,
+            nextStep: valueChanged
+              ? undefined
+              : "Key dispatched but no effect detected. Verify from browser_snapshot/browser_get_text before claiming success; for sliders use browser_drag with value instead of arrow keys.",
+          };
         },
         args: [key],
       });
