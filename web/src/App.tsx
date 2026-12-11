@@ -14,6 +14,7 @@ import { api } from "./api";
 import { IntelligencePanel } from "./components/IntelligencePanel";
 import { MemoryCronPanel } from "./components/MemoryCronPanel";
 import { VaultPanel } from "./components/VaultPanel";
+import { AgentLinkPanel } from "./components/AgentLinkPanel";
 import { VaultSavePromptPopup } from "./components/VaultSavePromptPopup";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { VoiceConsole } from "./components/VoiceConsole";
@@ -669,6 +670,14 @@ export function App() {
           <VaultPanel
             entries={vaultEntries}
             onRefresh={refreshVault}
+            onToast={pushToast}
+          />
+        );
+      case "agentlink":
+        return (
+          <AgentLinkPanel
+            settings={settings}
+            onSettingsSaved={setSettings}
             onToast={pushToast}
           />
         );

@@ -394,6 +394,17 @@ export const api = {
     }),
   deleteVaultEntry: (id: number) =>
     requestJson<{ ok: boolean }>(`/api/vault/${id}`, { method: "DELETE" }),
+  // Agent Link (Settings): status never carries the token; the token
+  // endpoint returns a fresh token exactly once for show + copy.
+  getAgentLink: (refresh = false) =>
+    requestJson<{ ok: boolean; agentLink: import("./types").AgentLinkStatus }>(
+      `/api/agent-link${refresh ? "?refresh=1" : ""}`
+    ),
+  regenerateAgentLinkToken: () =>
+    requestJson<{ ok: boolean; token: string; agentLink: import("./types").AgentLinkStatus }>(
+      "/api/agent-link/token",
+      { method: "POST", body: "{}" }
+    ),
   listMcpServers: () =>
     requestJson<import("./types").McpServersOverview & { ok: boolean }>("/api/mcp/servers"),
   saveMcpServer: (payload: {

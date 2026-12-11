@@ -274,6 +274,13 @@ class PcSettings:
     session_reset_mode: str = "manual"
     session_reset_at_hour: int = 4
     session_reset_idle_minutes: int = 0
+    # Agent Link (agent-to-agent API on the Tailscale network): off by
+    # default; when on, only the small /agent/* surface is exposed on
+    # this device's tailnet IP and every request needs the pairing
+    # token. The token is a settings secret (DPAPI-encrypted at rest,
+    # masked in the dashboard) — see src/core/agent_link.py.
+    agent_link_enabled: bool = False
+    agent_link_token: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -330,6 +337,8 @@ class PcSettings:
             session_reset_mode=_reset_mode(data.get("session_reset_mode", "manual")),
             session_reset_at_hour=int(_clamped_float(data.get("session_reset_at_hour", 4), 4, 0, 23)),
             session_reset_idle_minutes=int(_clamped_float(data.get("session_reset_idle_minutes", 0), 0, 0, 10080)),
+            agent_link_enabled=bool(data.get("agent_link_enabled", False)),
+            agent_link_token=str(data.get("agent_link_token", "") or ""),
         )
 
     def with_env_overrides(self, env_path: str = ENV_PATH) -> "PcSettings":

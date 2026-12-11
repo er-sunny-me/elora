@@ -178,6 +178,36 @@ export interface PcSettings {
   telegram_bot_token?: string;
   telegram_allowed_chat_ids?: string;
   floating_hud_on_start?: boolean;
+  agent_link_enabled?: boolean;
+  // Masked by the backend ("••••••••" when set); never the real token.
+  agent_link_token?: string;
+}
+
+export interface AgentLinkPeer {
+  name: string;
+  ip: string;
+  firstSeenAt: number;
+  lastSeenAt: number;
+  lastAction: string;
+  requests: number;
+}
+
+export interface AgentLinkStatus {
+  enabled: boolean;
+  running: boolean;
+  port: number;
+  bindIp: string;
+  url: string;
+  tailscale: {
+    available: boolean;
+    ip: string;
+    name: string;
+    dnsName: string;
+    error?: string;
+  };
+  hasToken: boolean;
+  error: string;
+  peers: AgentLinkPeer[];
 }
 
 export interface MacroStep {
@@ -724,6 +754,7 @@ export interface SnapshotPayload {
   workspaceRoot?: string;
   pcAgents?: PcAgentInfo[];
   vaultEntries?: VaultEntryMeta[];
+  agentLink?: AgentLinkStatus;
   intelligenceOverview?: IntelligenceOverview;
   multiAgent?: MultiAgentOverview;
   mcpServers?: McpServersOverview;

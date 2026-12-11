@@ -65,6 +65,7 @@ from src.automation.pc_controller import PcController
 from src.integrations.telegram_bridge import TelegramRemoteBridge
 from src.core.vault_manager import BlindPasswordVault, decrypt_secret_at_rest, encrypt_secret_at_rest
 from src.core.vault_save_prompts import VaultSavePromptManager
+from src.core.agent_link import AgentLinkService, generate_pairing_token
 from src.memory.workspace_rag import WorkspaceRagIndex
 from src.voice.wake_word import WakeWordDetector
 from src.core.workspace_manager import (
@@ -429,7 +430,7 @@ def _annotate_tool_result(name: str, args: Optional[Dict[str, Any]], res: Dict[s
     return res
 
 
-SECRET_FIELDS = ("api_key", "inception_api_key", "tavily_api_key", "openrouter_api_key", "openai_api_key", "opencode_api_key", "telegram_bot_token")
+SECRET_FIELDS = ("api_key", "inception_api_key", "tavily_api_key", "openrouter_api_key", "openai_api_key", "opencode_api_key", "telegram_bot_token", "agent_link_token")
 SAVED_KEY = "••••••••"
 
 
@@ -629,6 +630,20 @@ class RosePcBackend:
         # Browser sign-in "Save password?" prompts: credentials wait in
         # memory only until the human approves in the dashboard.
         self.vault_prompts = VaultSavePromptManager(self.vault, self._broadcast)
+        # Agent Link: other agents (VPS/mobile/...) talk to Rose over
+        # the Tailscale network. Off by default; when enabled it binds
+        # ONLY this device's tailnet IP and every request needs the
+        # pairing token. Messages run through the same text-agent path
+        # as Telegram/dashboard chat — approvals included.
+        self._boot_time = time.time()
+        self.agent_link = AgentLinkService(
+            enabled_getter=lambda: bool(getattr(self.settings, "agent_link_enabled", False)),
+            token_getter=lambda: str(getattr(self.settings, "agent_link_token", "") or ""),
+            hello_provider=self._agent_link_hello,
+            status_provider=self._agent_link_status,
+            message_handler=self._agent_link_execute,
+            on_event=self._agent_link_event,
+        )
         self.rag_index = WorkspaceRagIndex()
         self.click_overlay = ClickHighlightOverlay(
             enabled_getter=lambda: getattr(self.settings, "click_overlay_enabled", True),
@@ -847,6 +862,17 @@ class RosePcBackend:
             self._broadcast({"type": "telegram_status", "telegramStatus": self.telegram_bridge.status()})
         except Exception:
             pass
+        # Agent Link follows its toggle/token without a restart.
+        # sync() may shell out to Tailscale — keep it off this thread.
+        if getattr(self, "agent_link", None) is not None:
+            threading.Thread(
+                target=lambda: (
+                    self.agent_link.sync(),
+                    self._broadcast({"type": "agent_link_changed"}),
+                ),
+                daemon=True,
+                name="RoseAgentLinkSync",
+            ).start()
 
     def get_self_config_snapshot(self) -> Dict[str, Any]:
         """Return safe non-secret self-configuration overview for agent tools."""
@@ -1874,6 +1900,9 @@ class RosePcBackend:
             pass
         threading.Thread(target=self.rag_index.index_roots, daemon=True, name="RoseRagIndex").start()
         self.telegram_bridge.sync_with_settings()
+        # Agent Link: detection shells out to the Tailscale CLI, so it
+        # runs off the startup path; off by default = instant no-op.
+        threading.Thread(target=self.agent_link.sync, daemon=True, name="RoseAgentLinkSync").start()
         if getattr(self.settings, "floating_hud_on_start", False):
             threading.Thread(target=self.desktop_hud.show, daemon=True, name="RoseHudBoot").start()
         # Idle wake listening on the PC mic (mic mode only) — no
@@ -1939,6 +1968,8 @@ class RosePcBackend:
             self.execution.close()
         if getattr(self, "telegram_bridge", None):
             self.telegram_bridge.stop()
+        if getattr(self, "agent_link", None):
+            self.agent_link.stop()
         if getattr(self, "desktop_hud", None):
             self.desktop_hud.shutdown()
         if getattr(self, "extension_bridge", None) is not None:
@@ -2474,6 +2505,7 @@ class RosePcBackend:
                 "macros": self.macro_recorder.list_macros(),
                 "ragStatus": self.rag_index.status(),
                 "telegramStatus": self.telegram_bridge.status(),
+                "agentLink": self.agent_link.status(),
                 "desktopHud": self.desktop_hud.status(),
                 "extensionBridge": self.extension_bridge.status(),
                 "vaultEntries": self.vault.list_entries_blind(),
@@ -3508,6 +3540,114 @@ class RosePcBackend:
         except Exception as exc:
             return f"Session command failed: {exc}"
 
+    # ------------------------------------------------------ Agent Link
+    def _agent_link_hello(self) -> Dict[str, Any]:
+        tailscale = self.agent_link.status().get("tailscale") or {}
+        version = ""
+        try:
+            from src.core import self_update as _self_update
+
+            version = str(_self_update.version(REPO_ROOT).get("currentCommit") or "")
+        except Exception:
+            version = ""
+        return {
+            "name": "Rose",
+            "device": tailscale.get("name") or os.environ.get("COMPUTERNAME", ""),
+            "dnsName": tailscale.get("dnsName", ""),
+            "version": version,
+            "capabilities": ["hello", "status", "message", "task"],
+        }
+
+    def _agent_link_status(self) -> Dict[str, Any]:
+        # Blind/safe fields only — no secrets, no vault, no file data.
+        try:
+            runs = (self.multi_agent.get_overview() or {}).get("runs") or []
+            active = sum(1 for r in runs if r.get("status") in ("RUNNING", "QUEUED"))
+        except Exception:
+            active = 0
+        return {
+            "state": self.state,
+            "voiceOn": bool(self.live_client.is_connected),
+            "muted": bool(self.muted),
+            "busy": self.state not in ("idle", "error") or active > 0,
+            "activeWorkers": active,
+            "uptimeSeconds": int(time.time() - getattr(self, "_boot_time", time.time())),
+        }
+
+    def _agent_link_event(self, event: Dict[str, Any]) -> None:
+        """Dashboard visibility for remote activity — log + toast, so
+        X is never surprised by another agent talking to Rose."""
+        kind = str(event.get("kind") or "")
+        peer = str(event.get("peer") or "unknown-agent")
+        if kind == "auth_failed":
+            self._append_log(
+                "Agent Link",
+                f"Rejected a connection from {event.get('ip', '?')} — wrong or missing pairing token "
+                f"({event.get('fails', 1)} failed attempt(s) in the last minute).",
+                kind="system",
+            )
+            return
+        if kind in ("connected", "hello"):
+            self._append_log("Agent Link", f"{peer} connected from {event.get('ip', '?')}.", kind="system")
+            if kind == "connected":
+                self._broadcast({"type": "toast", "level": "info", "message": f"Agent Link: {peer} connected"})
+            self._broadcast({"type": "agent_link_changed"})
+            return
+        if kind in ("message", "task"):
+            preview = str(event.get("text") or "")[:300]
+            self._append_log(f"Agent Link · {peer}", preview, kind="chat")
+            self._broadcast({
+                "type": "toast",
+                "level": "info",
+                "message": f"Agent Link: {peer} sent a {kind}",
+            })
+            self._broadcast({"type": "agent_link_changed"})
+
+    def _agent_link_execute(self, peer: str, text: str, kind: str) -> str:
+        """Run a peer agent's message/task through the normal text
+        agent path (same machinery + approvals as Telegram/dashboard).
+        Blocking — AgentLinkService calls this on a worker thread."""
+        self._maybe_rollover_text_session()
+        framed = (
+            f"[Agent Link {kind} from agent '{peer}' — another of the user's agents "
+            f"on his Tailscale network. Reply to that agent; the user can see this "
+            f"exchange in the dashboard.]\n{text}"
+        )
+        if not self.settings.inception_api_key.strip():
+            res = self.multi_agent.run(framed, mode="auto", background=False)
+            reply = str((res.get("result") or {}).get("voiceSummary") or f"Status: {res.get('status')}")
+            self._append_log("Rose (Agent Link)", reply, kind="chat")
+            return reply
+        mem_ctx = self._build_agent_context(text)
+        reply = self.inception_client.run_task(
+            api_key=self.settings.inception_api_key,
+            model_id=self.settings.inception_model_id,
+            language_mode=self.settings.language_mode,
+            user_prompt=framed,
+            on_tool_call=lambda name, args: self._run_tracked_tool("AgentLink", name, args)[0],
+            memory_context=mem_ctx,
+            prior_history=self._compacted_history(),
+            reasoning_effort=self.settings.mercury_reasoning_effort,
+            declarations=self.controller.get_tool_declarations(),
+        )
+        self._append_log("Rose (Agent Link)", reply, kind="chat")
+        self._record_exchange(text, reply, f"agent-link:{peer}", "agent_link_batch")
+        return reply
+
+    def regenerate_agent_link_token(self) -> Dict[str, Any]:
+        """New pairing token; the old one stops working immediately.
+        Returned once for the dashboard to show — never stored in
+        plaintext (settings secrets are DPAPI-sealed on save)."""
+        token = generate_pairing_token()
+        updated = PcSettings.from_dict({**self.settings.to_dict(), "agent_link_token": token})
+        self.save_settings(updated)
+        self._append_log(
+            "Agent Link",
+            "Pairing token regenerated. The old token no longer works.",
+            kind="system",
+        )
+        return {"ok": True, "token": token, "agentLink": self.agent_link.status()}
+
     def _telegram_execute_prompt(self, prompt: str) -> str:
         # OpenClaw session.reset (Run 77): same rollover check as the
         # dashboard text path — a stale session starts fresh before
@@ -3828,6 +3968,18 @@ def make_http_handler(backend: RosePcBackend):
                 return
             if path == "/api/telegram/status":
                 self._send_json(200, {"ok": True, **backend.telegram_bridge.status()})
+                return
+            if path == "/api/agent-link":
+                # Dashboard Settings → Agent Link. Localhost-only like
+                # every /api route; status never contains the token.
+                # ?refresh=1 re-detects Tailscale (page open / button).
+                qs = urllib.parse.parse_qs(parsed.query)
+                if (qs.get("refresh") or ["0"])[0] in ("1", "true", "yes"):
+                    backend.agent_link.refresh_tailscale()
+                    threading.Thread(
+                        target=backend.agent_link.sync, daemon=True, name="RoseAgentLinkSync"
+                    ).start()
+                self._send_json(200, {"ok": True, "agentLink": backend.agent_link.status()})
                 return
             if path == "/api/memory-files":
                 self._send_json(200, backend.consolidator.read_files())
@@ -4552,6 +4704,18 @@ def make_http_handler(backend: RosePcBackend):
                     never=bool(body.get("never", False)),
                 )
                 self._send_json(200 if res.get("ok") else 404, res)
+                return
+
+            if path == "/api/agent-link/token":
+                # Generate/regenerate the pairing token. Returned ONCE
+                # for the dashboard to show + copy; afterwards only the
+                # masked settings value exists. Old token dies now.
+                try:
+                    res = backend.regenerate_agent_link_token()
+                except OSError:
+                    self._send_json(500, {"ok": False, "error": "Could not save the token to disk."})
+                    return
+                self._send_json(200, res)
                 return
 
             if path == "/api/extension/release":

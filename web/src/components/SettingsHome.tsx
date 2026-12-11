@@ -10,6 +10,7 @@ import {
   KeyRound,
   ListChecks,
   Mic,
+  Network,
   Palette,
   ScrollText,
   Sparkles,
@@ -28,7 +29,8 @@ export type SettingsSection =
   | "about"
   | "agents"
   | "goals"
-  | "vault";
+  | "vault"
+  | "agentlink";
 
 interface SectionDef {
   id: SettingsSection;
@@ -45,6 +47,7 @@ const MAIN_SECTIONS: SectionDef[] = [
   { id: "schedules", label: "Schedules", sub: "Automations that run on time", icon: CalendarClock },
   { id: "model", label: "Model & API", sub: "Providers, models and API keys", icon: Cpu },
   { id: "vault", label: "Password Vault", sub: "Saved logins & autofill", icon: KeyRound },
+  { id: "agentlink", label: "Agent Link", sub: "Let your other agents connect (Tailscale)", icon: Network },
   { id: "appearance", label: "Appearance", sub: "Theme and interface style", icon: Palette },
   { id: "logs", label: "Logs", sub: "What Rose has been doing", icon: ScrollText },
   { id: "about", label: "About & Updates", sub: "Version and update status", icon: Info },
