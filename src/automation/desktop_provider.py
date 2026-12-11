@@ -3,8 +3,11 @@ import json
 import subprocess
 import uuid
 from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
 
 from src.core.paths import AGENT_DESKTOP_EXE
+
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 class DesktopProvider:
@@ -17,7 +20,7 @@ class DesktopProvider:
             proc = subprocess.run(
                 [str(self.executable), *args, "--session", self.session],
                 capture_output=True, encoding="utf-8", errors="replace", timeout=15,
-                creationflags=subprocess.CREATE_NO_WINDOW,
+                creationflags=_NO_WINDOW,
             )
             # strict=False: CLIs may emit literal control chars in UI text.
             return json.loads(proc.stdout or "null", strict=False)
@@ -50,3 +53,74 @@ class DesktopProvider:
             error = reply.get("error") or {}
             return {"ok": False, "error": f"Accessibility action failed ({error.get('code', 'unknown')}). Inspect the window again."}
         return {"ok": True, "dispatched": True, "provider": "agent-desktop"}
+
+
+def _exact_name_matches(controls: List[Dict[str, Any]], name: str) -> List[Dict[str, Any]]:
+    wanted = (name or "").strip().casefold()
+    return [c for c in controls if str(c.get("name") or "").strip().casefold() == wanted]
+
+
+def activate_named_control(
+    hwnd,
+    name: str,
+    foreground_getter: Optional[Callable[[], Any]] = None,
+    expected: str = "",
+    *,
+    observe_only: bool = False,
+    provider: Optional[DesktopProvider] = None,
+) -> Optional[Dict[str, Any]]:
+    """Semantically activate the uniquely named control in ``hwnd``.
+
+    Returns ``None`` when accessibility data is unavailable or no control
+    carries exactly that name, so callers can fall back to OCR/coordinate
+    paths. Duplicate exact names are reported as ambiguous instead of
+    guessed. With ``observe_only`` nothing is clicked; the result only
+    says whether a uniquely named control is present (``verified`` stays
+    False because presence alone does not prove selection state).
+    """
+    if not hwnd or not (name or "").strip():
+        return None
+    prov = provider or DesktopProvider()
+    controls = prov.snapshot(hwnd)
+    if not controls:
+        return None
+    matches = _exact_name_matches(controls, name)
+    if not matches:
+        return None
+    if len(matches) > 1:
+        return {
+            "ok": False,
+            "ambiguous": True,
+            "error": f"{len(matches)} controls are named {name!r}. Choose an exact element ID instead of guessing.",
+            "candidates": [{"id": c.get("id"), "name": c.get("name"), "type": c.get("type")} for c in matches],
+            "doNotClaimDone": True,
+        }
+    target = matches[0]
+    if observe_only:
+        return {"ok": True, "present": True, "verified": False,
+                "control": {"id": target.get("id"), "name": target.get("name"), "type": target.get("type")},
+                "provider": "agent-desktop"}
+    if foreground_getter is not None:
+        try:
+            if foreground_getter() != hwnd:
+                return {"ok": False, "error": "Foreground window changed. Inspect it before clicking.",
+                        "doNotClaimDone": True}
+        except Exception:
+            pass
+    res = prov.click(target["id"])
+    if not res.get("ok"):
+        res.setdefault("doNotClaimDone", True)
+        return res
+    res["control"] = {"id": target.get("id"), "name": target.get("name"), "type": target.get("type")}
+    if expected:
+        after = prov.snapshot(hwnd) or []
+        verified = bool(_exact_name_matches(after, expected))
+        res["verified"] = verified
+        res["expectedControlName"] = expected
+        if not verified:
+            res["ok"] = False
+            res["error"] = "Click dispatched but expected control not observed. Inspect before retrying."
+            res["doNotClaimDone"] = True
+    else:
+        res["verified"] = True
+    return res
