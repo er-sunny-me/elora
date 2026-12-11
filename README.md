@@ -12,9 +12,9 @@ Rose is a local-first AI agent that lives on your Windows PC. You talk to it nat
 
 ---
 
-## Quick Start (Windows)
+## Quick Start
 
-### Option A: One-Click Install (Recommended)
+### Option A: Windows — One-Click Install (Recommended)
 
 Run **one command** in Windows PowerShell (no Node.js required; auto-installs a compatible Python 3.12 via `winget` if no Python 3.10–3.12 is present (a newer system Python is left untouched), sets up `.venv`, creates Desktop & Start Menu **`Rose AI`** shortcuts with system tray support, and launches Rose):
 
@@ -24,7 +24,17 @@ irm https://raw.githubusercontent.com/er-sunny-me/rose-pc/main/scripts/install.p
 
 Or if you already cloned/downloaded this folder, simply double-click **`Install_Rose.bat`**.
 
-### Option B: Manual Developer Setup
+### Option B: Linux / macOS — One-Click Install
+
+Run **one command** in a terminal (auto-provisions a compatible Python 3.12 side-by-side if no Python 3.10–3.12 is present; your existing Python is left untouched):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/er-sunny-me/rose-pc/main/scripts/install.sh | bash
+```
+
+> Honest scope: desktop control, WinRT OCR and the DPAPI vault are Windows-only for now. On Linux/macOS the dashboard/chat install and run; those Windows features stay unavailable until ported.
+
+### Option C: Manual Developer Setup
 
 1. **Clone the repository**
 
