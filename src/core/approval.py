@@ -26,7 +26,7 @@ configure_agent_settings manage_persona_memory""".split())
 FULL_AUTO_ALLOWED = set("""browser_click browser_drag browser_fill browser_press browser_tabs browser_switch_profile
 browser_close click_coordinates click_element click_screen_text drag_mouse type_text press_hotkey
 open_app call_pc_agent resume_project_session manage_goal correct_user_model set_clipboard
-run_multi_agent manage_skills manage_mcp_plugins""".split())
+run_multi_agent manage_skills manage_mcp_plugins self_update""".split())
 
 # Destructive actions: ALWAYS need explicit user approval at every level
 # except full_access (where the user explicitly chose no popups at all).
@@ -120,6 +120,8 @@ def needs_approval(level, name, args):
     if name == "manage_skills" and _act in ("list", "get", "refresh"):
         return False
     if name == "manage_mcp_plugins" and _act in ("list", "templates"):
+        return False
+    if name == "self_update" and _act == "check":
         return False
     if name == "manage_persona_memory" and _act == "read":
         return False

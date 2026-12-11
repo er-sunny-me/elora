@@ -1098,6 +1098,17 @@ PC_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "self_update",
+        "description": "Update Rose herself to the latest code from GitHub. action='check' reports how many commits behind origin/main this install is (no changes made). action='update' fast-forward pulls, reinstalls Python dependencies if requirements.txt changed, then restarts Rose automatically — tell the user BEFORE calling update that Rose will restart and be back in a few seconds. Refuses if local files were modified, so nothing is ever overwritten.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "action": {"type": "STRING", "description": "check or update"},
+            },
+            "required": ["action"],
+        },
+    },
+    {
         "name": "mcp_search_tools",
         "description": "Search connected MCP servers for tools by keyword and activate matches so they become callable. Use when a needed capability might come from an MCP plugin but no mcp__ tool is visible.",
         "parameters": {
@@ -3336,6 +3347,9 @@ class PcController:
             if name == "manage_mcp_plugins":
                 return self._handle_manage_mcp_plugins(args)
 
+            if name == "self_update":
+                return self._handle_self_update(args)
+
             if name == "manage_persona_memory":
                 return self._handle_manage_persona_memory(args)
 
@@ -4123,6 +4137,25 @@ class PcController:
             return res
 
         return {"ok": False, "error": f"Unsupported manage_skills action '{action}'."}
+
+    def _handle_self_update(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        from src.core import self_update
+
+        action = str(args.get("action") or "check").strip().lower()
+        if action == "check":
+            return self_update.check()
+        if action == "update":
+            result = self_update.update()
+            if result.get("updated"):
+                restart = self_update.schedule_restart()
+                result["restart"] = restart
+                result["verified"] = True
+                result["message"] = (
+                    f"Updated {result.get('fromCommit')} -> {result.get('toCommit')}. "
+                    "Rose is restarting now and will be back in a few seconds."
+                )
+            return result
+        return {"ok": False, "error": f"Unsupported self_update action '{action}'."}
 
     def _handle_manage_mcp_plugins(self, args: Dict[str, Any]) -> Dict[str, Any]:
         if self.mcp_manager is None:
