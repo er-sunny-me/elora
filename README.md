@@ -97,6 +97,8 @@ rose gui        :: same thing, said explicitly
 rose chat       :: terminal chat with Rose (same text-brain provider as the dashboard)
 ```
 
+The `rose` command registers itself on first GUI start and on every self-update — if `rose` is not recognised, update Rose (or restart it) and open a **new** terminal.
+
 Smaller helpers: `rose ask "your question"` (one question, one answer, pipe-friendly), `rose status`, `rose skills`, `rose providers`, `rose update` (`--check` to only look), `rose --help`, `rose --version`. CLI chat is text-only — PC tools keep their dashboard approvals — and it respects your Settings provider/model, with the same Mercury→Gemini fallback notice if the chosen provider fails. Without the global command, `python app.py chat` (etc.) works from the install folder too.
 
 ### Command-line options
