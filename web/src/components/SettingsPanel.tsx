@@ -711,7 +711,7 @@ export function SettingsPanel({
               checked={Boolean(draft.floating_hud_on_start)}
               onChange={(e) => setDraft({ ...draft, floating_hud_on_start: e.target.checked })}
             />
-            Auto-Launch Floating 2D Rose HUD Pill on startup
+            Desktop Rose widget on startup (floating Rose — off by default)
           </label>
           <label className="form-group">
             Approval level

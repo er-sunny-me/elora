@@ -311,7 +311,9 @@ class PcSettings:
     telegram_enabled: bool = False
     telegram_bot_token: str = ""
     telegram_allowed_chat_ids: str = ""
-    floating_hud_on_start: bool = True
+    # Desktop floating Rose widget: OFF by default (X, 12 Dec 2026).
+    # Turn on in Settings; a saved explicit choice is respected.
+    floating_hud_on_start: bool = False
     # Text-session auto-reset (Run 77, OpenClaw session.reset): "manual"
     # (default — never auto-reset), "daily" (new session on the first
     # message after the local-hour boundary), or "idle" (new session
@@ -402,7 +404,7 @@ class PcSettings:
             telegram_enabled=bool(data.get("telegram_enabled", False)),
             telegram_bot_token=str(data.get("telegram_bot_token", "") or ""),
             telegram_allowed_chat_ids=str(data.get("telegram_allowed_chat_ids", "") or ""),
-            floating_hud_on_start=bool(data.get("floating_hud_on_start", True)),
+            floating_hud_on_start=bool(data.get("floating_hud_on_start", False)),
             session_reset_mode=_reset_mode(data.get("session_reset_mode", "manual")),
             session_reset_at_hour=int(_clamped_float(data.get("session_reset_at_hour", 4), 4, 0, 23)),
             session_reset_idle_minutes=int(_clamped_float(data.get("session_reset_idle_minutes", 0), 0, 0, 10080)),

@@ -157,6 +157,23 @@ class TestDesktopHud(unittest.TestCase):
                         httpd.shutdown()
                         httpd.server_close()
 
+    def test_floating_hud_off_by_default_saved_choice_respected(self):
+        try:
+            from src.voice.gemini_live import PcSettings
+        except ModuleNotFoundError as exc:  # Linux VM lacks Windows/voice deps
+            self.skipTest(f"PcSettings deps unavailable here: {exc.name}")
+
+        # Fresh install / no saved preference: widget stays off.
+        self.assertFalse(PcSettings().floating_hud_on_start)
+        self.assertFalse(PcSettings.from_dict({}).floating_hud_on_start)
+        # Explicit saved choice wins either way.
+        self.assertTrue(
+            PcSettings.from_dict({"floating_hud_on_start": True}).floating_hud_on_start
+        )
+        self.assertFalse(
+            PcSettings.from_dict({"floating_hud_on_start": False}).floating_hud_on_start
+        )
+
     def test_avatar_2d_files_present(self):
         root = Path(__file__).resolve().parents[1] / "assets" / "avatar-2d"
         self.assertTrue((root / "Rose.html").is_file())

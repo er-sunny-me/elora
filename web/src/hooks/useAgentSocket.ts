@@ -78,7 +78,7 @@ const DEFAULT_SETTINGS: PcSettings = {
   telegram_enabled: false,
   telegram_bot_token: "",
   telegram_allowed_chat_ids: "",
-  floating_hud_on_start: true,
+  floating_hud_on_start: false,
 };
 
 
