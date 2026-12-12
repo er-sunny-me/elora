@@ -51,6 +51,7 @@ from src.voice.gemini_live import (
     fetch_live_models,
     get_env_overrides,
 )
+from src.voice.openai_realtime import OpenAIRealtimePcClient
 from src.voice.inception_client import (
     DEFAULT_INCEPTION_MODELS,
     InceptionPcClient,
@@ -440,7 +441,7 @@ def _annotate_tool_result(name: str, args: Optional[Dict[str, Any]], res: Dict[s
     return res
 
 
-SECRET_FIELDS = ("api_key", "inception_api_key", "tavily_api_key", "openrouter_api_key", "openai_api_key", "opencode_api_key", "custom_provider_api_key", "telegram_bot_token", "agent_link_token")
+SECRET_FIELDS = ("api_key", "inception_api_key", "tavily_api_key", "openrouter_api_key", "openai_api_key", "opencode_api_key", "nvidia_api_key", "cloudflare_api_key", "zai_api_key", "custom_provider_api_key", "telegram_bot_token", "agent_link_token")
 SAVED_KEY = "••••••••"
 
 
@@ -578,19 +579,31 @@ class RosePcBackend:
         self._local_speaker_failed = False
         self._running = True
 
-        self.live_client = GeminiLivePcClient(
-            tools_getter=lambda: self.controller.get_tool_declarations() if getattr(self, "controller", None) else None,
-            skills_catalog_getter=lambda: (
-                self.intelligence.list_skills().get("skills", [])
-                if getattr(self, "intelligence", None)
-                else []
-            ),
+        _tools_getter = lambda: self.controller.get_tool_declarations() if getattr(self, "controller", None) else None
+        _skills_getter = lambda: (
+            self.intelligence.list_skills().get("skills", [])
+            if getattr(self, "intelligence", None)
+            else []
         )
+        self.gemini_live_client = GeminiLivePcClient(
+            tools_getter=_tools_getter,
+            skills_catalog_getter=_skills_getter,
+        )
+        # OpenAI Realtime voice: opt-in "Testing phase" alternative.
+        # Gemini Live stays the default; the active client is picked at
+        # session start from settings.voice_provider (see
+        # _start_session_locked) and exposed as self.live_client.
+        self.openai_realtime_client = OpenAIRealtimePcClient(
+            tools_getter=_tools_getter,
+            skills_catalog_getter=_skills_getter,
+        )
+        self.live_client = self.gemini_live_client
         self.inception_client = InceptionPcClient()
-        # Generic OpenAI-compatible text brain (Gemini text / OpenAI /
-        # OpenRouter / custom). Mercury keeps its own client above so the
-        # default path is byte-for-byte the old behaviour; voice (Gemini
-        # Live) is not part of provider choice at all.
+        # Multi-provider text brain (Gemini / NVIDIA / OpenRouter /
+        # Cloudflare / Z.ai / Custom in OpenAI, Anthropic or Gemini
+        # format). Mercury keeps its own client above so the default
+        # path is byte-for-byte the old behaviour; voice provider choice
+        # (Gemini Live default / OpenAI Realtime testing) is separate.
         self.text_provider_client = OpenAICompatTextClient()
         self.memory_store = MemoryVectorStore(
             api_key_getter=lambda: self.settings.api_key,
@@ -1015,7 +1028,9 @@ class RosePcBackend:
             "judgeModel": self.settings.judge_model,
             "nonVoiceProvider": self.settings.non_voice_provider,
             # Multi-provider TEXT brain presets for Settings → Model & API.
-            # Voice is Gemini Live only and never appears here.
+            # Voice (Gemini Live default / OpenAI Realtime testing) is a
+            # separate choice and never appears here.
+            "voiceProvider": getattr(self.settings, "voice_provider", "gemini_live"),
             "textProviders": [
                 resolve_text_provider(self.settings, pid).public_status()
                 for pid in TEXT_PROVIDER_IDS
@@ -1168,6 +1183,13 @@ class RosePcBackend:
             base_url = str(body.get("baseUrl") or "").strip()
             if base_url:
                 draft["custom_provider_base_url"] = base_url
+            fmt = str(body.get("format") or "").strip().lower()
+            if fmt in ("openai", "anthropic", "gemini"):
+                draft["custom_provider_format"] = fmt
+        if provider_id == "cloudflare":
+            account_id = str(body.get("accountId") or "").strip()
+            if account_id:
+                draft["cloudflare_account_id"] = account_id
         resolved = resolve_text_provider(PcSettings.from_dict(draft), provider_id)
         return self.text_provider_client.test_connection(resolved)
 
@@ -1601,7 +1623,12 @@ class RosePcBackend:
 
         def on_setup():
             self._set_state("listening", "Listening...")
-            self._append_log("System", f"Connected ({self.settings.model_id}).", kind="system")
+            _voice_label = (
+                f"OpenAI Realtime {self.settings.openai_realtime_model} (Testing phase)"
+                if getattr(self.settings, "voice_provider", "gemini_live") == "openai_realtime"
+                else self.settings.model_id
+            )
+            self._append_log("System", f"Connected ({_voice_label}).", kind="system")
             if self.settings.send_screenshots:
                 b64 = self.controller.capture_screenshot_base64()
                 if b64:
@@ -1726,7 +1753,7 @@ class RosePcBackend:
         def on_reconnecting(attempt: int, limit: int):
             self._reset_stream_logs()
             self._broadcast({"type": "audio_flush"})
-            self._set_state("connecting", f"Gemini connection interrupted. Reconnecting ({attempt}/{limit})...")
+            self._set_state("connecting", f"Voice connection interrupted. Reconnecting ({attempt}/{limit})...")
 
         def on_disc():
             self.stop_session(preserve_error=True)
@@ -2722,6 +2749,9 @@ class RosePcBackend:
                     "openai_api_key": "openai_api_key" in env_ov,
                     "opencode_api_key": "opencode_api_key" in env_ov,
                     "custom_provider_api_key": "custom_provider_api_key" in env_ov,
+                    "nvidia_api_key": "nvidia_api_key" in env_ov,
+                    "cloudflare_api_key": "cloudflare_api_key" in env_ov,
+                    "zai_api_key": "zai_api_key" in env_ov,
                 },
                 "providerStatus": self.get_provider_models_status(force=False),
                 "availableVoices": AVAILABLE_VOICES,
@@ -3313,11 +3343,27 @@ class RosePcBackend:
             if self._audio_owner is owner and self.state not in ("idle", "error"):
                 return {"ok": True, "state": self.state}
             return {"ok": False, "error": "Another session or task is active."}
-        if not self.settings.api_key.strip():
-            msg = "Add GEMINI_API_KEY in .env or save it in Settings."
-            self._append_log("System", msg, kind="error")
-            self._broadcast({"type": "toast", "level": "warn", "message": msg})
-            return {"ok": False, "error": msg}
+        voice_provider = getattr(self.settings, "voice_provider", "gemini_live")
+        if voice_provider == "openai_realtime":
+            if not (self.settings.openai_api_key or "").strip():
+                msg = ("OpenAI Realtime (Testing phase) needs an OpenAI API key — "
+                       "add it in Settings → Voice, or switch voice back to Gemini Live.")
+                self._append_log("System", msg, kind="error")
+                self._broadcast({"type": "toast", "level": "warn", "message": msg})
+                return {"ok": False, "error": msg}
+            chosen_client = getattr(self, "openai_realtime_client", None) or self.live_client
+        else:
+            if not self.settings.api_key.strip():
+                msg = "Add GEMINI_API_KEY in .env or save it in Settings."
+                self._append_log("System", msg, kind="error")
+                self._broadcast({"type": "toast", "level": "warn", "message": msg})
+                return {"ok": False, "error": msg}
+            chosen_client = getattr(self, "gemini_live_client", None) or self.live_client
+        if chosen_client is not self.live_client:
+            # Swap + rewire callbacks onto the chosen voice client. A
+            # provider change mid-session applies at the next start.
+            self.live_client = chosen_client
+            self._wire_client()
 
         self._audio_owner = owner
         self._session_pc_audio = bool(allow_pc_audio)
@@ -3335,7 +3381,12 @@ class RosePcBackend:
         self._new_voice_request()
         self.controller.reset_active_skills()
         self._local_speaker_failed = False
-        self._set_state("connecting", "Connecting to Gemini Live...")
+        self._set_state(
+            "connecting",
+            "Connecting to OpenAI Realtime (Testing phase)..."
+            if voice_provider == "openai_realtime"
+            else "Connecting to Gemini Live...",
+        )
         audio_mode = self._start_audio_engine()
         # One explicit line naming the input path that actually won,
         # so a "sun nahi raha" report is answerable from the log.

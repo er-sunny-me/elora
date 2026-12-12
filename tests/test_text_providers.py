@@ -1,7 +1,8 @@
 """Multi-provider TEXT brain: presets, routing, fallback, test-connection.
 
 All HTTP is mocked (injected urlopen) — no real key, no network. Voice
-(Gemini Live) is out of scope here by design and untouched by the feature.
+(Gemini Live default / OpenAI Realtime testing) is separate; its mock
+tests live in tests/test_openai_realtime.py.
 """
 import io
 import json
@@ -33,13 +34,21 @@ def _settings(**overrides):
         inception_model_id="mercury-3",
         use_inception_for_non_voice=True,
         openrouter_api_key="openrouter-test-key",
-        openrouter_model="openai/gpt-5-mini",
+        openrouter_model="deepseek/deepseek-chat-v3-0324:free",
         openai_api_key="openai-test-key",
         openai_model="gpt-5-mini",
         gemini_text_model="gemini-2.5-flash",
+        nvidia_api_key="nvidia-test-key",
+        nvidia_model="z-ai/glm-5.3-flash",
+        cloudflare_api_key="cloudflare-test-key",
+        cloudflare_account_id="acc123",
+        cloudflare_model="@cf/meta/llama-3.1-8b-instruct",
+        zai_api_key="zai-test-key",
+        zai_model="glm-4.7-flash",
         custom_provider_base_url="http://localhost:11434/v1",
         custom_provider_api_key="",
         custom_provider_model="llama3.1",
+        custom_provider_format="openai",
         non_voice_provider="mercury",
         language_mode="Auto (Match User)",
         mercury_reasoning_effort="high",
@@ -93,26 +102,41 @@ def _http_error(code, message="bad things", url="https://example.invalid/v1/chat
 
 
 class TestPresetsAndResolve(unittest.TestCase):
-    def test_presets_cover_required_providers_and_no_fake_anthropic(self):
+    def test_presets_cover_required_providers(self):
+        # X's final list (12 Dec): 5 presets + Mercury legacy + Custom.
         self.assertEqual(
             set(TEXT_PROVIDER_IDS),
-            {"mercury", "gemini", "openai", "openrouter", "custom"},
+            {"mercury", "gemini", "nvidia", "openrouter", "cloudflare",
+             "zai", "custom"},
         )
-        # Anthropic's native API is not OpenAI-shaped; no half-working
-        # preset. Claude goes through OpenRouter/custom instead.
+        self.assertNotIn("openai", TEXT_PROVIDER_PRESETS)
         self.assertNotIn("anthropic", TEXT_PROVIDER_PRESETS)
+        self.assertIn("integrate.api.nvidia.com", TEXT_PROVIDER_PRESETS["nvidia"].base_url)
+        self.assertIn("slow", TEXT_PROVIDER_PRESETS["nvidia"].free_limit)
         self.assertIn("openrouter.ai", TEXT_PROVIDER_PRESETS["openrouter"].base_url)
-        self.assertIn("api.openai.com", TEXT_PROVIDER_PRESETS["openai"].base_url)
+        self.assertIn(":free", TEXT_PROVIDER_PRESETS["openrouter"].default_model)
         self.assertIn("inceptionlabs.ai", TEXT_PROVIDER_PRESETS["mercury"].base_url)
         self.assertIn(
             "generativelanguage.googleapis.com",
             TEXT_PROVIDER_PRESETS["gemini"].base_url,
         )
+        self.assertEqual(
+            TEXT_PROVIDER_PRESETS["zai"].base_url,
+            "https://api.z.ai/api/paas/v4",
+        )
+        for pid in ("gemini", "nvidia", "openrouter", "cloudflare", "zai"):
+            preset = TEXT_PROVIDER_PRESETS[pid]
+            self.assertTrue(preset.key_url.startswith("https://"), pid)
+            self.assertTrue(preset.free_limit, pid)
 
     def test_normalize_aliases_and_unknown(self):
         self.assertEqual(normalize_text_provider("gemini_flash"), "gemini")
         self.assertEqual(normalize_text_provider("Inception"), "mercury")
-        self.assertEqual(normalize_text_provider("openai"), "openai")
+        # Old "openai" text choice is gone: normalizes to "" and the
+        # caller falls back to the Mercury default, never a dead route.
+        self.assertEqual(normalize_text_provider("openai"), "")
+        self.assertEqual(normalize_text_provider("z.ai"), "zai")
+        self.assertEqual(normalize_text_provider("workers_ai"), "cloudflare")
         self.assertEqual(normalize_text_provider("codex_cli"), "")
         self.assertEqual(normalize_text_provider(""), "")
         self.assertEqual(normalize_text_provider(None), "")
@@ -123,17 +147,27 @@ class TestPresetsAndResolve(unittest.TestCase):
         self.assertEqual(gemini.api_key, "gemini-test-key")
         self.assertEqual(gemini.model, "gemini-2.5-flash")
         self.assertTrue(gemini.chat_url.endswith("/openai/chat/completions"))
-        openai = resolve_text_provider(s, "openai")
-        self.assertEqual((openai.api_key, openai.model), ("openai-test-key", "gpt-5-mini"))
+        nvidia = resolve_text_provider(s, "nvidia")
+        self.assertEqual((nvidia.api_key, nvidia.model), ("nvidia-test-key", "z-ai/glm-5.3-flash"))
+        cloudflare = resolve_text_provider(s, "cloudflare")
+        self.assertEqual(
+            cloudflare.request_url,
+            "https://api.cloudflare.com/client/v4/accounts/acc123/ai/v1/chat/completions",
+        )
+        zai = resolve_text_provider(s, "zai")
+        self.assertEqual(zai.request_url, "https://api.z.ai/api/paas/v4/chat/completions")
+        self.assertIsNone(resolve_text_provider(s, "openai"))
         custom = resolve_text_provider(s, "custom")
         self.assertEqual(custom.base_url, "http://localhost:11434/v1")
         self.assertEqual(custom.model, "llama3.1")
         self.assertIsNone(resolve_text_provider(s, "codex_cli"))
 
     def test_missing_says_exactly_what_is_absent(self):
-        s = _settings(openai_api_key="", custom_provider_base_url="",
+        s = _settings(nvidia_api_key="", custom_provider_base_url="",
                       custom_provider_model="")
-        self.assertIn("OPENAI_API_KEY", resolve_text_provider(s, "openai").missing())
+        self.assertIn("NVIDIA_API_KEY", resolve_text_provider(s, "nvidia").missing())
+        s_cf = _settings(cloudflare_account_id="")
+        self.assertIn("Account ID", resolve_text_provider(s_cf, "cloudflare").missing())
         self.assertIn("base URL", resolve_text_provider(s, "custom").missing())
         s2 = _settings(custom_provider_model="")
         self.assertIn("no model", resolve_text_provider(s2, "custom").missing())
@@ -144,17 +178,18 @@ class TestPresetsAndResolve(unittest.TestCase):
         self.assertEqual(custom.missing(), "")
 
     def test_public_status_never_contains_key(self):
-        status = resolve_text_provider(_settings(), "openai").public_status()
+        status = resolve_text_provider(_settings(), "zai").public_status()
         self.assertTrue(status["hasKey"])
         self.assertTrue(status["ready"])
-        self.assertNotIn("openai-test-key", json.dumps(status))
+        self.assertNotIn("zai-test-key", json.dumps(status))
+        self.assertEqual(status["keyUrl"], "https://z.ai")
 
 
 class TestFallbackCandidates(unittest.TestCase):
     def test_mercury_then_gemini_excluding_chosen(self):
         s = _settings()
         self.assertEqual(
-            [c.id for c in fallback_candidates(s, "openai")],
+            [c.id for c in fallback_candidates(s, "zai")],
             ["mercury", "gemini"],
         )
         self.assertEqual(
@@ -166,12 +201,12 @@ class TestFallbackCandidates(unittest.TestCase):
 
     def test_unconfigured_defaults_are_skipped(self):
         s = _settings(inception_api_key="", api_key="")
-        self.assertEqual(fallback_candidates(s, "openai"), [])
+        self.assertEqual(fallback_candidates(s, "zai"), [])
 
     def test_mercury_toggle_off_skips_mercury_fallback(self):
         s = _settings(use_inception_for_non_voice=False)
         self.assertEqual(
-            [c.id for c in fallback_candidates(s, "openai")], ["gemini"]
+            [c.id for c in fallback_candidates(s, "zai")], ["gemini"]
         )
 
 
@@ -210,7 +245,7 @@ class TestGenericClient(unittest.TestCase):
         self.assertEqual(req.full_url, "https://openrouter.ai/api/v1/chat/completions")
         self.assertEqual(req.headers.get("Authorization"), "Bearer openrouter-test-key")
         body = recorder.body(0)
-        self.assertEqual(body["model"], "openai/gpt-5-mini")
+        self.assertEqual(body["model"], "deepseek/deepseek-chat-v3-0324:free")
         self.assertEqual(body["tools"][0]["function"]["name"], "get_screen_state")
         # reasoning_effort is Mercury-only; other providers may reject it.
         self.assertNotIn("reasoning_effort", body)
@@ -259,18 +294,18 @@ class TestGenericClient(unittest.TestCase):
 
     def test_fatal_http_error_is_honest_and_key_free(self):
         client, recorder = self._client([
-            _http_error(401, "invalid key openai-test-key supplied"),
+            _http_error(401, "invalid key nvidia-test-key supplied"),
         ])
-        provider = resolve_text_provider(_settings(), "openai")
+        provider = resolve_text_provider(_settings(), "nvidia")
         with self.assertRaises(TextProviderError) as ctx:
             client.run_task(
                 provider, language_mode="English", user_prompt="hi",
                 on_tool_call=lambda n, a: {"ok": True}, declarations=[],
             )
         message = str(ctx.exception)
-        self.assertIn("OpenAI", message)
+        self.assertIn("NVIDIA", message)
         self.assertIn("401", message)
-        self.assertNotIn("openai-test-key", message)
+        self.assertNotIn("nvidia-test-key", message)
         self.assertFalse(ctx.exception.tools_ran)
         self.assertEqual(len(recorder.requests), 1)  # fatal = no retry
 
@@ -279,7 +314,7 @@ class TestGenericClient(unittest.TestCase):
             _http_error(503, "overloaded"),
             _chat_reply("recovered"),
         ])
-        provider = resolve_text_provider(_settings(), "openai")
+        provider = resolve_text_provider(_settings(), "nvidia")
         reply = client.run_task(
             provider, language_mode="English", user_prompt="hi",
             on_tool_call=lambda n, a: {"ok": True}, declarations=[],
@@ -296,7 +331,7 @@ class TestGenericClient(unittest.TestCase):
             _chat_reply(content=None, tool_calls=[tool_call]),
             _http_error(401, "key revoked mid-task"),
         ])
-        provider = resolve_text_provider(_settings(), "openai")
+        provider = resolve_text_provider(_settings(), "nvidia")
         with self.assertRaises(TextProviderError) as ctx:
             client.run_task(
                 provider, language_mode="English", user_prompt="click it",
@@ -316,30 +351,30 @@ class TestConnection(unittest.TestCase):
 
     def test_connection_ok_reports_model_and_reply(self):
         client, recorder = self._client([_chat_reply("OK")])
-        provider = resolve_text_provider(_settings(), "openai")
+        provider = resolve_text_provider(_settings(), "zai")
         res = client.test_connection(provider)
         self.assertTrue(res["ok"], res)
-        self.assertEqual(res["provider"], "openai")
-        self.assertEqual(res["model"], "gpt-5-mini")
+        self.assertEqual(res["provider"], "zai")
+        self.assertEqual(res["model"], "glm-4.7-flash")
         self.assertEqual(res["reply"], "OK")
         self.assertIn("latencyMs", res)
         self.assertEqual(len(recorder.requests), 1)
 
     def test_connection_failure_reports_reason_without_key(self):
         client, _rec = self._client([_http_error(404, "model not found")])
-        provider = resolve_text_provider(_settings(), "openai")
+        provider = resolve_text_provider(_settings(), "nvidia")
         res = client.test_connection(provider)
         self.assertFalse(res["ok"])
         self.assertIn("404", res["error"])
         self.assertIn("model not found", res["error"])
-        self.assertNotIn("openai-test-key", json.dumps(res))
+        self.assertNotIn("nvidia-test-key", json.dumps(res))
 
     def test_connection_missing_key_never_calls_network(self):
         client, recorder = self._client([])
-        provider = resolve_text_provider(_settings(openai_api_key=""), "openai")
+        provider = resolve_text_provider(_settings(zai_api_key=""), "zai")
         res = client.test_connection(provider)
         self.assertFalse(res["ok"])
-        self.assertIn("OPENAI_API_KEY", res["error"])
+        self.assertIn("ZAI_API_KEY", res["error"])
         self.assertEqual(recorder.requests, [])
 
     def test_connection_empty_reply_is_failure_not_success(self):
@@ -447,6 +482,10 @@ class TestSettingsBackwardCompat(unittest.TestCase):
         self.assertEqual(s.custom_provider_base_url, "")
         self.assertEqual(s.custom_provider_api_key, "")
         self.assertEqual(s.custom_provider_model, "")
+        self.assertEqual(s.custom_provider_format, "openai")
+        self.assertEqual(s.voice_provider, "gemini_live")
+        self.assertEqual(s.openai_realtime_model, "gpt-realtime-2.1")
+        self.assertEqual(s.zai_model, "glm-4.7-flash")
 
     def test_old_settings_file_without_new_fields_loads(self):
         from src.voice.gemini_live import PcSettings
@@ -507,16 +546,16 @@ class TestBackendFallback(unittest.TestCase):
 
     def test_chosen_failure_falls_back_to_mercury_with_notice(self):
         def call(resolved, **kw):
-            if resolved.id == "openai":
-                raise TextProviderError("OpenAI API error (HTTP 401): bad key")
+            if resolved.id == "nvidia":
+                raise TextProviderError("NVIDIA NIM API error (HTTP 401): bad key")
             return f"reply from {resolved.id}"
 
         fake, logs, broadcasts = self._backend(_settings(), call)
-        reply, used = fake._run_text_brain("openai", user_prompt="hi")
+        reply, used = fake._run_text_brain("nvidia", user_prompt="hi")
         self.assertEqual((reply, used), ("reply from mercury", "mercury"))
         notices = [text for _who, text, _kind in logs if "Falling back" in text]
         self.assertEqual(len(notices), 1)
-        self.assertIn("OpenAI failed", notices[0])
+        self.assertIn("NVIDIA NIM failed", notices[0])
         self.assertTrue(any(b.get("type") == "toast" for b in broadcasts))
 
     def test_no_fallback_after_tools_ran(self):
@@ -525,7 +564,7 @@ class TestBackendFallback(unittest.TestCase):
 
         fake, logs, _b = self._backend(_settings(), call)
         with self.assertRaises(TextProviderError):
-            fake._run_text_brain("openai", user_prompt="hi")
+            fake._run_text_brain("nvidia", user_prompt="hi")
         self.assertEqual(logs, [])  # no fallback was attempted or announced
 
     def test_no_fallback_when_disabled(self):
@@ -537,8 +576,8 @@ class TestBackendFallback(unittest.TestCase):
 
         fake, _logs, _b = self._backend(_settings(), call)
         with self.assertRaises(TextProviderError):
-            fake._run_text_brain("openai", allow_fallback=False, user_prompt="hi")
-        self.assertEqual(calls, ["openai"])
+            fake._run_text_brain("nvidia", allow_fallback=False, user_prompt="hi")
+        self.assertEqual(calls, ["nvidia"])
 
     def test_all_providers_fail_surfaces_both_errors(self):
         def call(resolved, **kw):
@@ -548,8 +587,8 @@ class TestBackendFallback(unittest.TestCase):
             _settings(api_key=""), call  # gemini unconfigured: mercury only
         )
         with self.assertRaises(TextProviderError) as ctx:
-            fake._run_text_brain("openai", user_prompt="hi")
-        self.assertIn("openai is down", str(ctx.exception))
+            fake._run_text_brain("nvidia", user_prompt="hi")
+        self.assertIn("nvidia is down", str(ctx.exception))
         self.assertIn("mercury is down", str(ctx.exception))
 
     def test_custom_key_is_masked_in_public_settings(self):
@@ -560,6 +599,171 @@ class TestBackendFallback(unittest.TestCase):
         public = public_settings(cfg)
         self.assertNotIn("custom-secret-value", json.dumps(public))
         self.assertEqual(public["custom_provider_api_key"], "••••••••")
+
+
+class TestCustomFormats(unittest.TestCase):
+    """Custom provider in Anthropic + Gemini native formats (mocked)."""
+
+    def _client(self, outcomes):
+        recorder = _Recorder(outcomes)
+        return OpenAICompatTextClient(urlopen=recorder, sleep=lambda _s: None), recorder
+
+    def _custom(self, fmt, base, model="some-model", key="custom-test-key"):
+        return resolve_text_provider(
+            _settings(
+                custom_provider_format=fmt,
+                custom_provider_base_url=base,
+                custom_provider_model=model,
+                custom_provider_api_key=key,
+            ),
+            "custom",
+        )
+
+    def test_anthropic_tool_loop_headers_and_shape(self):
+        client, recorder = self._client([
+            {"content": [
+                {"type": "text", "text": "checking"},
+                {"type": "tool_use", "id": "toolu_1",
+                 "name": "get_screen_state", "input": {}},
+            ], "stop_reason": "tool_use"},
+            {"content": [{"type": "text", "text": "Sab theek hai."}],
+             "stop_reason": "end_turn"},
+        ])
+        provider = self._custom("anthropic", "https://api.anthropic.com",
+                                model="claude-test")
+        seen = []
+        reply = client.run_task(
+            provider, language_mode="Hinglish", user_prompt="screen dekho",
+            on_tool_call=lambda n, a: seen.append(n) or {"ok": True},
+            declarations=[{"name": "get_screen_state", "description": "s",
+                           "parameters": {"type": "OBJECT", "properties": {}}}],
+            prior_history=[{"role": "user", "content": "pehle wala"},
+                           {"role": "assistant", "content": "jawab"}],
+        )
+        self.assertEqual(reply, "Sab theek hai.")
+        self.assertEqual(seen, ["get_screen_state"])
+        req = recorder.requests[0]
+        self.assertEqual(req.full_url, "https://api.anthropic.com/v1/messages")
+        self.assertEqual(req.headers.get("X-api-key"), "custom-test-key")
+        self.assertEqual(req.headers.get("Anthropic-version"), "2023-06-01")
+        self.assertIsNone(req.headers.get("Authorization"))
+        body = recorder.body(0)
+        self.assertIn("system", body)  # own field, not a message
+        self.assertEqual(body["tools"][0]["name"], "get_screen_state")
+        self.assertIn("input_schema", body["tools"][0])
+        second = recorder.body(1)
+        tool_result = second["messages"][-1]["content"][0]
+        self.assertEqual(tool_result["type"], "tool_result")
+        self.assertEqual(tool_result["tool_use_id"], "toolu_1")
+
+    def test_gemini_native_tool_loop_uses_goog_header_not_bearer(self):
+        client, recorder = self._client([
+            {"candidates": [{"content": {"role": "model", "parts": [
+                {"functionCall": {"name": "get_screen_state", "args": {}}},
+            ]}}]},
+            {"candidates": [{"content": {"role": "model", "parts": [
+                {"text": "Dekh liya."},
+            ]}}]},
+        ])
+        provider = self._custom(
+            "gemini", "https://generativelanguage.googleapis.com",
+            model="gemini-test",
+        )
+        seen = []
+        reply = client.run_task(
+            provider, language_mode="English", user_prompt="look",
+            on_tool_call=lambda n, a: seen.append(n) or {"ok": True},
+            declarations=[{"name": "get_screen_state", "description": "s",
+                           "parameters": {"type": "OBJECT", "properties": {}}}],
+        )
+        self.assertEqual(reply, "Dekh liya.")
+        self.assertEqual(seen, ["get_screen_state"])
+        req = recorder.requests[0]
+        self.assertEqual(
+            req.full_url,
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            "gemini-test:generateContent",
+        )
+        self.assertEqual(req.headers.get("X-goog-api-key"), "custom-test-key")
+        self.assertIsNone(req.headers.get("Authorization"))
+        body = recorder.body(0)
+        self.assertIn("systemInstruction", body)
+        decl = body["tools"][0]["functionDeclarations"][0]
+        self.assertEqual(decl["name"], "get_screen_state")
+        second = recorder.body(1)
+        fn_resp = second["contents"][-1]["parts"][0]["functionResponse"]
+        self.assertEqual(fn_resp["name"], "get_screen_state")
+
+    def test_test_connection_per_format(self):
+        client, recorder = self._client([
+            {"content": [{"type": "text", "text": "OK"}]},
+        ])
+        res = client.test_connection(
+            self._custom("anthropic", "https://api.anthropic.com/v1")
+        )
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(
+            recorder.requests[0].full_url,
+            "https://api.anthropic.com/v1/messages",
+        )
+        client2, recorder2 = self._client([
+            {"candidates": [{"content": {"parts": [{"text": "OK"}]}}]},
+        ])
+        res2 = client2.test_connection(
+            self._custom("gemini", "https://generativelanguage.googleapis.com/v1beta")
+        )
+        self.assertTrue(res2["ok"], res2)
+        self.assertIn(":generateContent", recorder2.requests[0].full_url)
+
+    def test_bad_custom_url_is_honest_and_never_calls_network(self):
+        from src.intelligence.text_providers import validate_base_url
+
+        self.assertIn("http", validate_base_url("localhost:11434"))
+        self.assertIn("query", validate_base_url("https://x.test/v1?key=abc"))
+        client, recorder = self._client([])
+        res = client.test_connection(self._custom("openai", "not a url"))
+        self.assertFalse(res["ok"])
+        self.assertEqual(recorder.requests, [])
+
+    def test_new_keys_masked_in_public_settings(self):
+        from src.app import public_settings
+        from src.voice.gemini_live import PcSettings
+
+        cfg = PcSettings(
+            nvidia_api_key="nv-secret", cloudflare_api_key="cf-secret",
+            zai_api_key="zai-secret",
+        )
+        public = public_settings(cfg)
+        dumped = json.dumps(public)
+        for secret in ("nv-secret", "cf-secret", "zai-secret"):
+            self.assertNotIn(secret, dumped)
+        self.assertEqual(public["zai_api_key"], "••••••••")
+
+    def test_new_env_overrides_parse(self):
+        from src.voice.gemini_live import get_env_overrides
+
+        with tempfile.NamedTemporaryFile(
+            "w", suffix=".env", delete=False, encoding="utf-8"
+        ) as f:
+            f.write(
+                "NVIDIA_API_KEY=nv-env\n"
+                "CLOUDFLARE_API_TOKEN=cf-env\n"
+                "CLOUDFLARE_ACCOUNT_ID=acc-env\n"
+                "ZAI_API_KEY=zai-env\n"
+                "ROSE_CUSTOM_PROVIDER_FORMAT=anthropic\n"
+                "ROSE_VOICE_PROVIDER=openai_realtime\n"
+            )
+            path = f.name
+        try:
+            overrides = get_env_overrides(path)
+        finally:
+            os.unlink(path)
+        self.assertEqual(overrides["nvidia_api_key"], "nv-env")
+        self.assertEqual(overrides["cloudflare_api_key"], "cf-env")
+        self.assertEqual(overrides["cloudflare_account_id"], "acc-env")
+        self.assertEqual(overrides["zai_api_key"], "zai-env")
+        self.assertEqual(overrides["custom_provider_format"], "anthropic")
+        self.assertEqual(overrides["voice_provider"], "openai_realtime")
 
 
 if __name__ == "__main__":

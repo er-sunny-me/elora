@@ -144,6 +144,15 @@ def get_env_overrides(env_path: str = ENV_PATH) -> Dict[str, str]:
     custom_key = pick("ROSE_CUSTOM_PROVIDER_API_KEY")
     if custom_key:
         out["custom_provider_api_key"] = custom_key
+    for env_names, field in (
+        (("NVIDIA_API_KEY",), "nvidia_api_key"),
+        (("CLOUDFLARE_API_TOKEN", "CLOUDFLARE_API_KEY"), "cloudflare_api_key"),
+        (("CLOUDFLARE_ACCOUNT_ID",), "cloudflare_account_id"),
+        (("ZAI_API_KEY", "Z_AI_API_KEY"), "zai_api_key"),
+    ):
+        val = pick(*env_names)
+        if val:
+            out[field] = val
     judge_model = pick("ROSE_JUDGE_MODEL")
     if judge_model:
         out["judge_model"] = judge_model
@@ -160,6 +169,12 @@ def get_env_overrides(env_path: str = ENV_PATH) -> Dict[str, str]:
         ("ROSE_GEMINI_TEXT_MODEL", "gemini_text_model"),
         ("ROSE_CUSTOM_PROVIDER_BASE_URL", "custom_provider_base_url"),
         ("ROSE_CUSTOM_PROVIDER_MODEL", "custom_provider_model"),
+        ("ROSE_CUSTOM_PROVIDER_FORMAT", "custom_provider_format"),
+        ("ROSE_NVIDIA_MODEL", "nvidia_model"),
+        ("ROSE_CLOUDFLARE_MODEL", "cloudflare_model"),
+        ("ROSE_ZAI_MODEL", "zai_model"),
+        ("ROSE_VOICE_PROVIDER", "voice_provider"),
+        ("ROSE_OPENAI_REALTIME_MODEL", "openai_realtime_model"),
     ):
         val = pick(env_name)
         if val:
@@ -226,22 +241,37 @@ class PcSettings:
     research_model: str = "auto"
     review_model: str = "auto"
     non_voice_provider: str = "mercury"
-    openrouter_model: str = "openai/gpt-5-mini"
+    openrouter_model: str = "deepseek/deepseek-chat-v3-0324:free"
     openai_model: str = "gpt-5-mini"
     opencode_model: str = "gpt-5-codex"
     opencode_cli_model: str = ""
     codex_cli_model: str = ""
     mercury_reasoning_effort: str = "high"
     # Multi-provider TEXT brain (src/intelligence/text_providers.py):
-    # non_voice_provider picks mercury|gemini|openai|openrouter|custom
-    # (plus the older CLI routes). Voice is Gemini Live only and is NOT
-    # affected by any of these. gemini_text_model is the text model used
-    # when the Gemini preset is chosen (same GEMINI_API_KEY as voice);
-    # custom_* is any OpenAI-compatible server (Ollama/LM Studio/gateway).
+    # non_voice_provider picks mercury (legacy default) | gemini |
+    # nvidia | openrouter | cloudflare | zai | custom (plus the older
+    # CLI routes). Text choice never touches the voice session.
+    # gemini_text_model is the text model used when the Gemini preset
+    # is chosen (same GEMINI_API_KEY as voice); custom_* is the user's
+    # own server in OpenAI, Anthropic or Gemini wire format.
     gemini_text_model: str = "gemini-2.5-flash"
+    nvidia_api_key: str = ""
+    nvidia_model: str = "z-ai/glm-5.3-flash"
+    cloudflare_api_key: str = ""
+    cloudflare_account_id: str = ""
+    cloudflare_model: str = "@cf/meta/llama-3.1-8b-instruct"
+    zai_api_key: str = ""
+    zai_model: str = "glm-4.7-flash"
     custom_provider_base_url: str = ""
     custom_provider_api_key: str = ""
     custom_provider_model: str = ""
+    custom_provider_format: str = "openai"  # openai | anthropic | gemini
+    # Voice provider: Gemini Live is the default and the tested path.
+    # OpenAI Realtime is an opt-in "Testing phase" option (Settings ->
+    # Voice, below the Gemini settings); it uses openai_api_key above.
+    voice_provider: str = "gemini_live"  # gemini_live | openai_realtime
+    openai_realtime_model: str = "gpt-realtime-2.1"
+    openai_realtime_voice: str = "alloy"
     input_device: str = "auto"
     output_device: str = "auto"
     chrome_profile: str = "auto"
@@ -327,16 +357,35 @@ class PcSettings:
             research_model=str(data.get("research_model", "auto") or "auto"),
             review_model=str(data.get("review_model", "auto") or "auto"),
             non_voice_provider=str(data.get("non_voice_provider", "mercury") or "mercury"),
-            openrouter_model=str(data.get("openrouter_model", "openai/gpt-5-mini") or "openai/gpt-5-mini"),
+            openrouter_model=str(data.get("openrouter_model", "deepseek/deepseek-chat-v3-0324:free") or "deepseek/deepseek-chat-v3-0324:free"),
             openai_model=str(data.get("openai_model", "gpt-5-mini") or "gpt-5-mini"),
             opencode_model=str(data.get("opencode_model", "gpt-5-codex") or "gpt-5-codex"),
             opencode_cli_model=str(data.get("opencode_cli_model", "") or ""),
             codex_cli_model=str(data.get("codex_cli_model", "") or ""),
             mercury_reasoning_effort=str(data.get("mercury_reasoning_effort", "high")),
             gemini_text_model=str(data.get("gemini_text_model", "gemini-2.5-flash") or "gemini-2.5-flash"),
+            nvidia_api_key=str(data.get("nvidia_api_key", "") or ""),
+            nvidia_model=str(data.get("nvidia_model", "z-ai/glm-5.3-flash") or "z-ai/glm-5.3-flash"),
+            cloudflare_api_key=str(data.get("cloudflare_api_key", "") or ""),
+            cloudflare_account_id=str(data.get("cloudflare_account_id", "") or ""),
+            cloudflare_model=str(data.get("cloudflare_model", "@cf/meta/llama-3.1-8b-instruct") or "@cf/meta/llama-3.1-8b-instruct"),
+            zai_api_key=str(data.get("zai_api_key", "") or ""),
+            zai_model=str(data.get("zai_model", "glm-4.7-flash") or "glm-4.7-flash"),
             custom_provider_base_url=str(data.get("custom_provider_base_url", "") or ""),
             custom_provider_api_key=str(data.get("custom_provider_api_key", "") or ""),
             custom_provider_model=str(data.get("custom_provider_model", "") or ""),
+            custom_provider_format=(
+                str(data.get("custom_provider_format", "openai") or "openai").strip().lower()
+                if str(data.get("custom_provider_format", "openai") or "openai").strip().lower()
+                in ("openai", "anthropic", "gemini") else "openai"
+            ),
+            voice_provider=(
+                "openai_realtime"
+                if str(data.get("voice_provider", "gemini_live") or "").strip().lower()
+                in ("openai_realtime", "openai", "realtime") else "gemini_live"
+            ),
+            openai_realtime_model=str(data.get("openai_realtime_model", "gpt-realtime-2.1") or "gpt-realtime-2.1"),
+            openai_realtime_voice=str(data.get("openai_realtime_voice", "alloy") or "alloy"),
             input_device=str(data.get("input_device", "auto") or "auto"),
             output_device=str(data.get("output_device", "auto") or "auto"),
             chrome_profile=str(data.get("chrome_profile", "auto") or "auto"),
@@ -761,6 +810,9 @@ SAFETY & MEMORY:
             }
         }
         self._schedule_send(payload)
+
+    # Alias used by the backend's background-terminal updates.
+    send_text_threadsafe = send_text_prompt_threadsafe
 
     def _schedule_send(self, payload: Dict[str, Any], media: bool = False, video: bool = False) -> None:
         loop = self._loop
