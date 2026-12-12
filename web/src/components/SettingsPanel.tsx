@@ -10,6 +10,7 @@ import type {
   PcAgentInfo,
   PcSettings,
   ProviderModelsStatus,
+  ProviderTestResult,
   TelegramStatus,
   } from "../types";
 
@@ -70,6 +71,9 @@ export function SettingsPanel({
   const [fetchingOpenRouter, setFetchingOpenRouter] = useState(false);
   const [refreshingCli, setRefreshingCli] = useState(false);
   const [testingMic, setTestingMic] = useState(false);
+  const [providerTests, setProviderTests] = useState<
+    Record<string, { testing: boolean; result?: ProviderTestResult }>
+  >({});
   const [micTestResult, setMicTestResult] = useState<string>("");
 
   useEffect(() => {
@@ -150,6 +154,40 @@ export function SettingsPanel({
     }
   };
 
+  // "Test connection" sends the DRAFT key/model/base URL (unsaved values
+  // included; a masked/blank key means the backend uses the saved one)
+  // and shows the provider's real pass/fail + reason.
+  const handleTestProvider = async (
+    provider: string,
+    apiKey: string,
+    model: string,
+    baseUrl = ""
+  ) => {
+    setProviderTests((prev) => ({ ...prev, [provider]: { testing: true } }));
+    try {
+      const result = await api.testProvider({ provider, apiKey, model, baseUrl });
+      setProviderTests((prev) => ({
+        ...prev,
+        [provider]: { testing: false, result },
+      }));
+      if (result.ok) {
+        onToast(
+          "info",
+          `${result.label || provider} connected (${result.model}, ${result.latencyMs}ms).`
+        );
+      } else {
+        onToast("error", result.error || `${provider} test failed.`);
+      }
+    } catch (e) {
+      const error = e instanceof Error ? e.message : String(e);
+      setProviderTests((prev) => ({
+        ...prev,
+        [provider]: { testing: false, result: { ok: false, error } },
+      }));
+      onToast("error", error);
+    }
+  };
+
   const handleTestMic = async () => {
     setTestingMic(true);
     setMicTestResult("");
@@ -200,6 +238,61 @@ export function SettingsPanel({
       ...(providerStatus?.codex_cli?.models || []),
     ])
   ).filter(Boolean);
+
+  const textProvider =
+    draft.non_voice_provider === "gemini_flash"
+      ? "gemini"
+      : draft.non_voice_provider || "mercury";
+
+  const providerTestButton = (
+    provider: string,
+    apiKey: string,
+    model: string,
+    baseUrl = ""
+  ) => {
+    const state = providerTests[provider];
+    return (
+      <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+        <button
+          type="button"
+          className="btn btn-ghost"
+          style={{ padding: "6px 10px", fontSize: 11, whiteSpace: "nowrap" }}
+          disabled={Boolean(state?.testing)}
+          onClick={() => void handleTestProvider(provider, apiKey, model, baseUrl)}
+        >
+          {state?.testing ? "Testing..." : "Test connection"}
+        </button>
+        {state?.result && (
+          <span
+            style={{
+              fontSize: 11,
+              color: state.result.ok ? "#6ee7b7" : "#fca5a5",
+              maxWidth: 220,
+            }}
+          >
+            {state.result.ok
+              ? `Connected · ${state.result.model} · ${state.result.latencyMs}ms · "${state.result.reply}"`
+              : state.result.error}
+          </span>
+        )}
+      </div>
+    );
+  };
+
+  const providerRadio = (value: string, label: string) => (
+    <label
+      className="toggle-row"
+      style={{ marginBottom: 0, fontWeight: 700, fontSize: 12.5 }}
+    >
+      <input
+        type="radio"
+        name="text-provider"
+        checked={textProvider === value}
+        onChange={() => setDraft({ ...draft, non_voice_provider: value })}
+      />
+      {label}
+    </label>
+  );
 
   const saveButton = (
     <button
@@ -639,6 +732,182 @@ export function SettingsPanel({
           Global Wake-Up Hotkey: <strong>Ctrl + Alt + G</strong> (works from any Windows app)
         </div>
 
+        {/* Multi-provider TEXT brain. Voice is Gemini Live only and is
+            never changed by this choice. */}
+        <div
+          style={{
+            border: "1px solid var(--border-subtle)",
+            borderRadius: 10,
+            padding: "10px 12px",
+            marginBottom: 14,
+            background: "rgba(255,255,255,0.02)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 12,
+          }}
+        >
+          <div>
+            <div style={{ fontSize: 12.5, fontWeight: 700, color: "var(--text-primary)" }}>
+              Text Brain — Multi-Provider (Non-Voice Chat &amp; Tasks)
+            </div>
+            <div style={{ fontSize: 11.5, color: "var(--text-secondary)", marginTop: 2 }}>
+              Pick which API runs text chat, background and cron tasks. Voice
+              always stays on Gemini Live. If the chosen provider fails, Rose
+              falls back to Mercury, then Gemini text — and tells you in the
+              chat log. Keys are saved encrypted on this PC; click Save
+              Settings after changing anything here.
+            </div>
+          </div>
+
+          {/* Mercury (default) */}
+          <div style={{ display: "flex", justifyContent: "space-between", gap: 10, alignItems: "flex-start" }}>
+            <div>
+              {providerRadio("mercury", "Inception Mercury (default)")}
+              <div style={{ fontSize: 11.5, color: "var(--text-secondary)", marginTop: 2 }}>
+                Uses the Inception key + Mercury model above.
+              </div>
+            </div>
+            {providerTestButton("mercury", draft.inception_api_key, draft.inception_model_id)}
+          </div>
+
+          {/* Gemini text */}
+          <div style={{ display: "flex", justifyContent: "space-between", gap: 10, alignItems: "flex-start" }}>
+            <div style={{ flex: 1 }}>
+              {providerRadio("gemini", "Gemini (text)")}
+              <div style={{ fontSize: 11.5, color: "var(--text-secondary)", margin: "2px 0 6px" }}>
+                Same Gemini API key as voice; this only changes the text model.
+              </div>
+              <input
+                className="field"
+                value={draft.gemini_text_model || "gemini-2.5-flash"}
+                onChange={(e) => setDraft({ ...draft, gemini_text_model: e.target.value })}
+                placeholder="Model (e.g. gemini-2.5-flash)"
+              />
+            </div>
+            {providerTestButton("gemini", draft.api_key, draft.gemini_text_model || "gemini-2.5-flash")}
+          </div>
+
+          {/* OpenAI */}
+          <div style={{ display: "flex", justifyContent: "space-between", gap: 10, alignItems: "flex-start" }}>
+            <div style={{ flex: 1 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                {providerRadio("openai", "OpenAI")}
+                {envSources.openai_api_key && (
+                  <span className="pill-badge" style={{ fontSize: 10 }}>Loaded from .env</span>
+                )}
+              </div>
+              <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
+                <input
+                  type="password"
+                  className="field"
+                  value={draft.openai_api_key || ""}
+                  onChange={(e) => setDraft({ ...draft, openai_api_key: e.target.value })}
+                  placeholder="sk-... (OPENAI_API_KEY)"
+                />
+                <input
+                  className="field"
+                  value={draft.openai_model || "gpt-5-mini"}
+                  onChange={(e) => setDraft({ ...draft, openai_model: e.target.value })}
+                  placeholder="Model (e.g. gpt-5-mini)"
+                />
+              </div>
+            </div>
+            {providerTestButton("openai", draft.openai_api_key || "", draft.openai_model || "gpt-5-mini")}
+          </div>
+
+          {/* OpenRouter */}
+          <div style={{ display: "flex", justifyContent: "space-between", gap: 10, alignItems: "flex-start" }}>
+            <div style={{ flex: 1 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                {providerRadio("openrouter", "OpenRouter")}
+                {envSources.openrouter_api_key && (
+                  <span className="pill-badge" style={{ fontSize: 10 }}>Loaded from .env</span>
+                )}
+              </div>
+              <div style={{ fontSize: 11.5, color: "var(--text-secondary)", margin: "2px 0 6px" }}>
+                One key for Claude, GPT, Gemini, DeepSeek and more.
+              </div>
+              <div style={{ display: "flex", gap: 6 }}>
+                <input
+                  type="password"
+                  className="field"
+                  value={draft.openrouter_api_key || ""}
+                  onChange={(e) => setDraft({ ...draft, openrouter_api_key: e.target.value })}
+                  placeholder="sk-or-v1-... (OPENROUTER_API_KEY)"
+                />
+                <select
+                  className="select-field"
+                  value={draft.openrouter_model || "openai/gpt-5-mini"}
+                  onChange={(e) => setDraft({ ...draft, openrouter_model: e.target.value })}
+                >
+                  {openrouterChoices.map((m) => (
+                    <option key={m} value={m}>{m}</option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  disabled={fetchingOpenRouter}
+                  onClick={() => void handleFetchOpenRouter()}
+                  title="Fetch live OpenRouter models"
+                >
+                  <RefreshCw size={13} />
+                </button>
+              </div>
+            </div>
+            {providerTestButton("openrouter", draft.openrouter_api_key || "", draft.openrouter_model || "openai/gpt-5-mini")}
+          </div>
+
+          {/* Custom OpenAI-compatible */}
+          <div style={{ display: "flex", justifyContent: "space-between", gap: 10, alignItems: "flex-start" }}>
+            <div style={{ flex: 1 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                {providerRadio("custom", "Custom (OpenAI-compatible)")}
+                {envSources.custom_provider_api_key && (
+                  <span className="pill-badge" style={{ fontSize: 10 }}>Loaded from .env</span>
+                )}
+              </div>
+              <div style={{ fontSize: 11.5, color: "var(--text-secondary)", margin: "2px 0 6px" }}>
+                Any OpenAI-compatible server: Ollama, LM Studio, vLLM, a gateway.
+                Key is optional for local servers.
+              </div>
+              <input
+                className="field"
+                value={draft.custom_provider_base_url || ""}
+                onChange={(e) => setDraft({ ...draft, custom_provider_base_url: e.target.value })}
+                placeholder="Base URL (e.g. http://localhost:11434/v1)"
+              />
+              <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
+                <input
+                  type="password"
+                  className="field"
+                  value={draft.custom_provider_api_key || ""}
+                  onChange={(e) => setDraft({ ...draft, custom_provider_api_key: e.target.value })}
+                  placeholder="API key (optional)"
+                />
+                <input
+                  className="field"
+                  value={draft.custom_provider_model || ""}
+                  onChange={(e) => setDraft({ ...draft, custom_provider_model: e.target.value })}
+                  placeholder="Model (e.g. llama3.1)"
+                />
+              </div>
+            </div>
+            {providerTestButton(
+              "custom",
+              draft.custom_provider_api_key || "",
+              draft.custom_provider_model || "",
+              draft.custom_provider_base_url || ""
+            )}
+          </div>
+
+          <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+            No direct Anthropic option: Claude models work through OpenRouter
+            (or a custom gateway) above. OpenCode CLI / Codex Auth remain
+            available for chat in the provider selector.
+          </div>
+        </div>
+
         <div
           style={{
             border: "1px solid var(--border-subtle)",
@@ -667,7 +936,7 @@ export function SettingsPanel({
             </button>
           </div>
 
-          <div className="grid-2" style={{ gap: 10 }}>
+          <div>
             <div className="form-group" style={{ marginBottom: 0 }}>
               <label className="form-label">Judge / Verifier Provider</label>
               <select
@@ -686,22 +955,6 @@ export function SettingsPanel({
               </select>
             </div>
 
-            <div className="form-group" style={{ marginBottom: 0 }}>
-              <label className="form-label">Non-Voice Chat Provider</label>
-              <select
-                className="select-field"
-                value={draft.non_voice_provider || "mercury"}
-                onChange={(e) => setDraft({ ...draft, non_voice_provider: e.target.value })}
-              >
-                <option value="mercury">Mercury ({draft.inception_model_id || "mercury-3"})</option>
-                <option value="opencode_cli">OpenCode CLI</option>
-                <option value="codex_cli">ChatGPT Codex Auth CLI</option>
-                <option value="openrouter">OpenRouter ({draft.openrouter_model || "openai/gpt-5-mini"})</option>
-                <option value="opencode">OpenCode Zen API</option>
-                <option value="openai">OpenAI API</option>
-                <option value="gemini_flash">Gemini 2.5 Flash</option>
-              </select>
-            </div>
           </div>
 
           <div className="grid-3" style={{ gap: 10 }}>
@@ -817,96 +1070,8 @@ export function SettingsPanel({
             </div>
           </div>
 
-          {/* OpenRouter API Key + Model */}
-          <div className="grid-2" style={{ gap: 10 }}>
-            <div className="form-group" style={{ marginBottom: 0 }}>
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                <label className="form-label">OpenRouter API Key</label>
-                {envSources.openrouter_api_key && (
-                  <span className="pill-badge" style={{ fontSize: 10 }}>Loaded from .env</span>
-                )}
-              </div>
-              <input
-                type="password"
-                className="field"
-                value={draft.openrouter_api_key || ""}
-                onChange={(e) => setDraft({ ...draft, openrouter_api_key: e.target.value })}
-                placeholder="sk-or-v1-... (OPENROUTER_API_KEY)"
-              />
-            </div>
-
-            <div className="form-group" style={{ marginBottom: 0 }}>
-              <label className="form-label">OpenRouter Model</label>
-              <div style={{ display: "flex", gap: 6 }}>
-                <select
-                  className="select-field"
-                  value={draft.openrouter_model || "openai/gpt-5-mini"}
-                  onChange={(e) => setDraft({ ...draft, openrouter_model: e.target.value })}
-                >
-                  {openrouterChoices.map((m) => (
-                    <option key={m} value={m}>{m}</option>
-                  ))}
-                </select>
-                <button
-                  type="button"
-                  className="btn btn-ghost"
-                  disabled={fetchingOpenRouter}
-                  onClick={() => void handleFetchOpenRouter()}
-                  title="Fetch live OpenRouter models"
-                >
-                  <RefreshCw size={13} />
-                </button>
-              </div>
-            </div>
-          </div>
-
-          {/* OpenCode Zen API & OpenAI API */}
-          <div className="grid-2" style={{ gap: 10 }}>
-            <div className="form-group" style={{ marginBottom: 0 }}>
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                <label className="form-label">OpenCode Zen API Key</label>
-                {envSources.opencode_api_key && (
-                  <span className="pill-badge" style={{ fontSize: 10 }}>Loaded from .env</span>
-                )}
-              </div>
-              <input
-                type="password"
-                className="field"
-                value={draft.opencode_api_key || ""}
-                onChange={(e) => setDraft({ ...draft, opencode_api_key: e.target.value })}
-                placeholder="OPENCODE_API_KEY"
-              />
-              <input
-                className="field"
-                style={{ marginTop: 4 }}
-                value={draft.opencode_model || "gpt-5-codex"}
-                onChange={(e) => setDraft({ ...draft, opencode_model: e.target.value })}
-                placeholder="Model (e.g. gpt-5-codex)"
-              />
-            </div>
-
-            <div className="form-group" style={{ marginBottom: 0 }}>
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                <label className="form-label">OpenAI API Key</label>
-                {envSources.openai_api_key && (
-                  <span className="pill-badge" style={{ fontSize: 10 }}>Loaded from .env</span>
-                )}
-              </div>
-              <input
-                type="password"
-                className="field"
-                value={draft.openai_api_key || ""}
-                onChange={(e) => setDraft({ ...draft, openai_api_key: e.target.value })}
-                placeholder="sk-... (OPENAI_API_KEY)"
-              />
-              <input
-                className="field"
-                style={{ marginTop: 4 }}
-                value={draft.openai_model || "gpt-5-mini"}
-                onChange={(e) => setDraft({ ...draft, openai_model: e.target.value })}
-                placeholder="Model (e.g. gpt-5-mini)"
-              />
-            </div>
+          {/* OpenCode Zen API (Judge/roles; text brain keys are above) */}
+          <div>
           </div>
         </div>
 

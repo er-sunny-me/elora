@@ -86,8 +86,33 @@ export interface MultiAgentOverview {
   circuitBreakers?: Record<string, { failures: number; open: boolean; cooldownRemainingSec: number }>;
 }
 
+export interface TextProviderStatus {
+  id: string;
+  label: string;
+  baseUrl: string;
+  model: string;
+  defaultModel: string;
+  hasKey: boolean;
+  envKey: string;
+  keyHint: string;
+  ready: boolean;
+  missing: string;
+}
+
+export interface ProviderTestResult {
+  ok: boolean;
+  provider?: string;
+  label?: string;
+  model?: string;
+  latencyMs?: number;
+  reply?: string;
+  error?: string;
+}
+
 export interface ProviderModelsStatus {
   judgeModel?: string;
+  nonVoiceProvider?: string;
+  textProviders?: TextProviderStatus[];
   opencode_cli?: {
     installed: boolean;
     cliPath?: string | null;
@@ -161,6 +186,10 @@ export interface PcSettings {
   opencode_cli_model?: string;
   codex_cli_model?: string;
   mercury_reasoning_effort: string;
+  gemini_text_model?: string;
+  custom_provider_base_url?: string;
+  custom_provider_api_key?: string;
+  custom_provider_model?: string;
   input_device: string;
   output_device: string;
   chrome_profile: string;
@@ -505,6 +534,7 @@ export interface EnvSources {
   openrouter_api_key?: boolean;
   openai_api_key?: boolean;
   opencode_api_key?: boolean;
+  custom_provider_api_key?: boolean;
 }
 
 export interface IntelligenceOverview {

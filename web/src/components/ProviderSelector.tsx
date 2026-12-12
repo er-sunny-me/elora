@@ -249,7 +249,11 @@ export function ProviderSelector({
           <select
             className="select-field"
             disabled={busy}
-            value={settings.non_voice_provider || "mercury"}
+            value={
+              settings.non_voice_provider === "gemini_flash"
+                ? "gemini"
+                : settings.non_voice_provider || "mercury"
+            }
             onChange={(e) =>
               void savePatch({ non_voice_provider: e.target.value }, `Non-Voice Chat -> ${e.target.value}`)
             }
@@ -260,7 +264,10 @@ export function ProviderSelector({
             <option value="openrouter">OpenRouter ({orReady ? settings.openrouter_model || "Ready" : "No Key"})</option>
             <option value="opencode">OpenCode API ({ocApiReady ? settings.opencode_model || "Ready" : "No Key"})</option>
             <option value="openai">OpenAI API ({oaReady ? settings.openai_model || "Ready" : "No Key"})</option>
-            <option value="gemini_flash">Gemini 2.5 Flash</option>
+            <option value="gemini">Gemini text ({settings.gemini_text_model || "gemini-2.5-flash"})</option>
+            <option value="custom">
+              Custom ({settings.custom_provider_model || "set base URL + model in Settings"})
+            </option>
           </select>
         </label>
       </div>

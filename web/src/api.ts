@@ -81,6 +81,16 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ apiKey }),
     }),
+  testProvider: (body: {
+    provider: string;
+    apiKey?: string;
+    model?: string;
+    baseUrl?: string;
+  }) =>
+    requestJson<import("./types").ProviderTestResult>("/api/providers/test", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   fetchProviderModels: (refresh = false) =>
     requestJson<import("./types").ProviderModelsStatus & { ok: boolean }>(
       `/api/models/providers${refresh ? "?refresh=1" : ""}`
