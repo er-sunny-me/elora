@@ -78,9 +78,10 @@ curl -fsSL https://raw.githubusercontent.com/er-sunny-me/rose-pc/main/scripts/in
 Everything in this section is what **you** configure by hand. All the explanatory/informational material is further down.
 
 1. **API key (required)** — add `GEMINI_API_KEY` in the dashboard **Settings** on first launch, or put it in the `.env` file in the install folder (copy `.env.example` to `.env` first). Optional keys: `INCEPTION_API_KEY`, `TAVILY_API_KEY`. Keep `.env` private — it is gitignored and never committed.
-2. **Microphone & speakers** — allow mic access when Windows/the browser asks; voice and the "Hey Rose" wake word need it.
-3. **Chrome extension (for browser control)** — open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the `chrome-extension` folder from the install directory. Reload it there after updating Rose.
-4. **Optional settings** — `GEMINI_MODEL`, `INCEPTION_MODEL`, `ROSE_VOICE`, `ROSE_LANGUAGE`, `ROSE_EXECUTION_ENABLED`, `ROSE_LOCAL_MODEL` can be set in `.env`; sensible defaults are used when unset.
+2. **Text brain provider (optional)** — voice always runs on **Gemini Live**; the **text** brain (chat, background and cron tasks) is your choice in **Settings → Model & API → Text Brain — Multi-Provider**: Inception Mercury (default), Gemini text, OpenAI, OpenRouter, or any Custom OpenAI-compatible server (Ollama/LM Studio/vLLM/gateway — base URL + model, key optional for local). Each row has a **Test connection** button that makes one real tiny request and shows pass/fail with the provider's reason. If the chosen provider fails, Rose falls back to Mercury, then Gemini text, and says so in the chat log. There is no direct Anthropic option — Claude models work through OpenRouter or a custom gateway. Keys entered in Settings are encrypted on your PC (DPAPI) and never shown back; `.env` equivalents: `ROSE_NON_VOICE_PROVIDER`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `ROSE_GEMINI_TEXT_MODEL`, `ROSE_CUSTOM_PROVIDER_BASE_URL` / `ROSE_CUSTOM_PROVIDER_MODEL` / `ROSE_CUSTOM_PROVIDER_API_KEY`.
+3. **Microphone & speakers** — allow mic access when Windows/the browser asks; voice and the "Hey Rose" wake word need it.
+4. **Chrome extension (for browser control)** — open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the `chrome-extension` folder from the install directory. Reload it there after updating Rose.
+5. **Optional settings** — `GEMINI_MODEL`, `INCEPTION_MODEL`, `ROSE_VOICE`, `ROSE_LANGUAGE`, `ROSE_EXECUTION_ENABLED`, `ROSE_LOCAL_MODEL` can be set in `.env`; sensible defaults are used when unset.
 
 ---
 
@@ -97,7 +98,8 @@ python app.py [--port 8765] [--ws-port 8766] [--no-browser]
 | Endpoint | Purpose |
 |---|---|
 | `GET /api/state` / `GET /api/health` | Full dashboard state snapshot & server health |
-| `POST /api/chat` | Send text prompt (routes to Gemini Live if active, else Mercury) |
+| `POST /api/chat` | Send text prompt (routes to Gemini Live if active, else the chosen text provider) |
+| `POST /api/providers/test` | Test one text provider with a real tiny request (pass/fail + reason) |
 | `POST /api/session/start` / `stop` / `mute` | Control Gemini Live voice session & mic mute |
 | `GET /api/commands` / `DELETE /api/commands` | Inspect or clear live command history |
 | `GET /api/multi-agent` / `POST /api/multi-agent/run` | Inspect or launch Voice-Linked Multi-Agent DAG runs |
