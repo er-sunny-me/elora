@@ -2,7 +2,7 @@
 
 # Rose — Personal PC AI Agent
 
-Rose is a local-first AI agent that lives on your Windows PC. You talk to it naturally by voice (**Gemini Live**) or text (**Simple Chat / JARVIS HUD**), wake it hands-free with **"Hey Rose"** or **"Hey Jarvis"**, and let it control your desktop, browser, terminal, files, and specialized coding/research agents — with live visibility, safety approvals, and verified results.
+Rose is a local-first AI agent that lives on your Windows PC. You talk to it naturally by voice (**Gemini Live**), in the dashboard chat, or from any terminal with the global **`rose`** command (`rose`, `rose gui`, `rose chat`), wake it hands-free with **"Hey Rose"** or **"Hey Jarvis"**, and let it control your desktop, browser, terminal, files, and specialized coding/research agents — with live visibility, safety approvals, and verified results.
 
 ## Requirements
 
@@ -97,7 +97,7 @@ rose gui        :: same thing, said explicitly
 rose chat       :: terminal chat with Rose (same text-brain provider as the dashboard)
 ```
 
-Smaller helpers: `rose ask "sawal"` (one question, one answer, pipe-friendly), `rose status`, `rose skills`, `rose providers`, `rose update` (`--check` to only look), `rose --help`, `rose --version`. CLI chat is text-only — PC tools keep their dashboard approvals — and it respects your Settings provider/model, with the same Mercury→Gemini fallback notice if the chosen provider fails. Without the global command, `python app.py chat` (etc.) works from the install folder too.
+Smaller helpers: `rose ask "your question"` (one question, one answer, pipe-friendly), `rose status`, `rose skills`, `rose providers`, `rose update` (`--check` to only look), `rose --help`, `rose --version`. CLI chat is text-only — PC tools keep their dashboard approvals — and it respects your Settings provider/model, with the same Mercury→Gemini fallback notice if the chosen provider fails. Without the global command, `python app.py chat` (etc.) works from the install folder too.
 
 ### Command-line options
 
@@ -156,10 +156,12 @@ flowchart LR
 - **Desktop & Real-Chrome Browser Control** — `agent-desktop`, Windows UI Automation, WinRT OCR, PyAutoGUI retry+verify, and Chrome DevTools / `agent-browser` inside your existing Chrome profile.
 - **External Agent Integration** — discovers and invokes local agents (`Hermes`, `Claude Code`, `OpenCode`, `Antigravity IDE`, `Cursor`, `VS Code`).
 - **MCP v2 plugins** — stdio + Streamable HTTP MCP servers with protocol negotiation (2026-07-28 stateless `server/discover` with legacy initialize fallback), tools + resources + prompts, annotation-aware approval (`readOnlyHint` skips approval, `destructiveHint` always asks), lazy tool loading with `mcp_search_tools` (big servers don't flood the model), health status + bounded auto-reconnect, and refreshed templates (filesystem scoped to a folder you choose, GitHub official remote MCP). Remote servers authenticate via an `Authorization: Bearer ${TOKEN}` header; browser OAuth flow is not built in yet.
+- **Agent Link (phone ↔ PC ↔ other agents)** — optional, off by default. When enabled in Settings, Rose listens only on your Tailscale address (port 8767) behind a pairing token (shown once, stored encrypted) so the Rose Android app or another agent can send messages/tasks. Dangerous actions still go through the same approvals — the link never bypasses them. Protocol: [docs/agent-link.md](docs/agent-link.md).
 - **Long-Term Memory & User Intelligence** — SQLite vector memory (local 256-dim + optional Gemini embeddings), knowledge graph, user model, temporal pattern tracking, and multi-step Goal Planner.
 - **Zero-Eyes DPAPI Password Vault** — encrypts credentials via Windows DPAPI; the AI can blind-autofill logins without ever reading raw passwords/emails. Sign in anywhere in Chrome (with the Rose extension loaded) and the dashboard asks "Save password?" like a browser — nothing is saved until you click Save, and "Never for this site" is remembered. Manage everything in Settings → Password Vault.
-- **Simple Chat-First UI + JARVIS HUD** — clean minimalist chat layout with inline command output cards (inspired by modern chat apps), plus a toggleable 3-column Sci-Fi JARVIS HUD.
-- **Skills v2 (Agent Skills standard)** — 10 bundled `SKILL.md` playbooks with `allowed-tools` scoping (tools outside a skill's list need approval), `scripts/`/`references/`/`assets/` resources, install from a local folder, `.zip`, or GitHub URL with validation (no symlinks, no secret files, size caps), approval-gated `run_skill_script`, and per-skill usage stats that tie-break matching. Ask Rose to "install this skill" with a GitHub link, or drop a folder into `Rose_AI_Workspace/skills/`.
+- **Clean glass dashboard** — React + TypeScript UI with sidebar conversations (with delete), dark theme by default (5 themes), skills and schedules panels, and a small voice wave beside the mic. The floating desktop Rose widget is **off by default**; turn it on in Settings if you want it.
+- **Multi-provider text brain** — pick Gemini, NVIDIA NIM, OpenRouter, Cloudflare Workers AI, Z.ai, Inception Mercury, or a Custom endpoint (OpenAI/Anthropic/Gemini format) in Settings, each with its free-tier note, key link and a real Test connection check; automatic fallback with notice if the chosen provider fails. Voice is Gemini Live by default, with an OpenAI Realtime option labelled *Testing phase*.
+- **Skills v2 (Agent Skills standard)** — 11 bundled `SKILL.md` playbooks with `allowed-tools` scoping (tools outside a skill's list need approval), `scripts/`/`references/`/`assets/` resources, install from a local folder, `.zip`, or GitHub URL with validation (no symlinks, no secret files, size caps), approval-gated `run_skill_script`, and per-skill usage stats that tie-break matching. Ask Rose to "install this skill" with a GitHub link, or drop a folder into `Rose_AI_Workspace/skills/`.
 
 ---
 
@@ -167,7 +169,7 @@ flowchart LR
 
 Rose decides where work goes before acting (`intelligence/multi_agent.py: classify_task_speed`):
 
-- **FAST — Gemini Live / supervisor handles it directly, no swarm:** normal chat & questions, status checks ("browser status", "system status batao"), quick browser-automation chains in the same real Chrome (open → fill → wait → read), opening apps/URLs, volume/media, screenshots, single reads/clicks. One tool chain, verify once, answer briefly.
+- **FAST — Gemini Live / supervisor handles it directly, no swarm:** normal chat & questions, status checks ("browser status", "system status"), quick browser-automation chains in the same real Chrome (open → fill → wait → read), opening apps/URLs, volume/media, screenshots, single reads/clicks. One tool chain, verify once, answer briefly.
 - **HEAVY/LONG — prompt-enhanced multi-agent DAG:** coding/bug-fix/refactor/features, research+writing, compare/audit reports, test-and-fix loops, installs spanning files, and long multi-clause (incl. Hinglish) instructions. The supervisor first enhances your raw words into a structured prompt (objective, gathered context, working dir, acceptance criteria) and specialized Research/Coding/Testing/Judge agents execute and verify in parallel.
 - Explicit mode (`single` / `multi_agent` / `multi_task` / `multi_model`) always overrides the auto rule. The dashboard composer exposes the same choice: **Chat/Auto** vs **Spawn Multi-Agent / Multi-Task**.
 
@@ -195,7 +197,7 @@ flowchart TB
     subgraph L1["1. You & Live Interfaces"]
         direction LR
         UI_Mic["Mic & Speakers — Hey Rose / Hey Jarvis"]
-        UI_Web["Web Dashboard — Simple Chat, JARVIS HUD, Tasks, Vault"]
+        UI_Web["Web Dashboard — Chat, Tasks, Vault"]
         UI_Tray["Windows System Tray & Mini HUD — Silent Background App"]
     end
 
@@ -321,7 +323,7 @@ Execution modes supported in `src/intelligence/multi_agent.py`: `auto` (smart ro
 | **External Agents & Integrations** | [src/automation/agent_caller.py](src/automation/agent_caller.py), [src/automation/research_helper.py](src/automation/research_helper.py), [src/automation/mcp_client.py](src/automation/mcp_client.py) | Discovers local agents (`Hermes`, `Claude Code`, `OpenCode`, `Antigravity IDE`, `Cursor`, `VS Code`), searches web/research sources, and connects MCP plugins/skills dynamically. |
 | **Safety, Audit & Vault** | [src/core/approval.py](src/core/approval.py), [src/core/vault_manager.py](src/core/vault_manager.py) | Enforces `ask` / `balanced` / `full_auto` / `full_access` levels, pops Win32 approval dialogs for risky actions, writes daily JSONL audit logs, and stores logins encrypted with Windows DPAPI (Zero-Eyes autofill). |
 | **Memory & Intelligence** | [src/memory/memory_store.py](src/memory/memory_store.py), [src/intelligence/](src/intelligence/), [src/core/workspace_manager.py](src/core/workspace_manager.py), [src/memory/cron_scheduler.py](src/memory/cron_scheduler.py) | Stores vector memories in `Rose_AI_Workspace/02_Database/rose_memory.db`, builds a knowledge graph + user model + goal plans, manages skills & persona files, and triggers scheduled cron jobs. |
-| **Web Dashboard & Tray** | [web/src/](web/src/), [src/integrations/tray_icon.py](src/integrations/tray_icon.py) | Built with React + TypeScript + Vite (`web/dist` prebuilt) with **Simple** chat-first layout, toggleable **JARVIS HUD**, **Tasks**, **Memory & Cron**, **Intelligence**, **Pass Vault**, **Settings**, and silent Windows System Tray mode. |
+| **Web Dashboard & Tray** | [web/src/](web/src/), [src/integrations/tray_icon.py](src/integrations/tray_icon.py) | Built with React + TypeScript + Vite (`web/dist` prebuilt) with chat-first layout, **Tasks**, **Memory & Cron**, **Intelligence**, **Pass Vault**, **Settings**, and silent Windows System Tray mode. |
 
 ---
 
