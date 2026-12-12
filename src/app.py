@@ -56,6 +56,15 @@ from src.voice.inception_client import (
     InceptionPcClient,
     fetch_inception_models,
 )
+from src.intelligence.text_providers import (
+    TEXT_PROVIDER_IDS,
+    TEXT_PROVIDER_PRESETS,
+    OpenAICompatTextClient,
+    TextProviderError,
+    fallback_candidates,
+    normalize_text_provider,
+    resolve_text_provider,
+)
 from src.core.click_overlay import ClickHighlightOverlay
 from src.integrations.desktop_hud import DesktopHudController, build_desktop_hud_html
 from src.automation.macro_recorder import MacroRecorder
@@ -431,7 +440,7 @@ def _annotate_tool_result(name: str, args: Optional[Dict[str, Any]], res: Dict[s
     return res
 
 
-SECRET_FIELDS = ("api_key", "inception_api_key", "tavily_api_key", "openrouter_api_key", "openai_api_key", "opencode_api_key", "telegram_bot_token", "agent_link_token")
+SECRET_FIELDS = ("api_key", "inception_api_key", "tavily_api_key", "openrouter_api_key", "openai_api_key", "opencode_api_key", "custom_provider_api_key", "telegram_bot_token", "agent_link_token")
 SAVED_KEY = "••••••••"
 
 
@@ -578,6 +587,11 @@ class RosePcBackend:
             ),
         )
         self.inception_client = InceptionPcClient()
+        # Generic OpenAI-compatible text brain (Gemini text / OpenAI /
+        # OpenRouter / custom). Mercury keeps its own client above so the
+        # default path is byte-for-byte the old behaviour; voice (Gemini
+        # Live) is not part of provider choice at all.
+        self.text_provider_client = OpenAICompatTextClient()
         self.memory_store = MemoryVectorStore(
             api_key_getter=lambda: self.settings.api_key,
             # Run 86: cron CRUD events (created / updated / deleted) go
@@ -999,6 +1013,13 @@ class RosePcBackend:
             or_models.insert(0, self.settings.openrouter_model)
         return {
             "judgeModel": self.settings.judge_model,
+            "nonVoiceProvider": self.settings.non_voice_provider,
+            # Multi-provider TEXT brain presets for Settings → Model & API.
+            # Voice is Gemini Live only and never appears here.
+            "textProviders": [
+                resolve_text_provider(self.settings, pid).public_status()
+                for pid in TEXT_PROVIDER_IDS
+            ],
             "opencode_cli": {
                 "installed": bool(oc_cli),
                 "cliPath": oc_cli,
@@ -1033,6 +1054,122 @@ class RosePcBackend:
                 ],
             },
         }
+
+    # -- multi-provider text brain ------------------------------------
+    def _chosen_text_provider_id(self) -> str:
+        """Generic-route provider chosen for non-voice chat, or "" when
+        the choice is a CLI/orchestrator route (opencode_cli, codex_cli,
+        opencode) that keeps its existing path."""
+        return normalize_text_provider(
+            getattr(self.settings, "non_voice_provider", "mercury")
+        )
+
+    def _sync_text_provider_id(self) -> str:
+        """Provider for synchronous text paths (Telegram, Agent Link):
+        the chosen one when it can run (or can fall back), else Mercury
+        when its key exists, else "" — the caller then uses the old
+        multi-agent path, exactly as when no Inception key was set."""
+        chosen = self._chosen_text_provider_id() or "mercury"
+        resolved = resolve_text_provider(self.settings, chosen)
+        if resolved is not None and (
+            not resolved.missing()
+            or fallback_candidates(self.settings, chosen)
+        ):
+            return chosen
+        if self.settings.inception_api_key.strip():
+            return "mercury"
+        return ""
+
+    def _call_text_provider(self, resolved, **kwargs) -> str:
+        """One provider, no fallback. Mercury goes through the original
+        Inception client so the default path (and its tests/mocks) is
+        unchanged; every other preset uses the generic client."""
+        reasoning_effort = kwargs.pop(
+            "reasoning_effort", self.settings.mercury_reasoning_effort
+        )
+        if resolved.id == "mercury":
+            return self.inception_client.run_task(
+                api_key=resolved.api_key,
+                model_id=resolved.model,
+                language_mode=self.settings.language_mode,
+                reasoning_effort=reasoning_effort,
+                **kwargs,
+            )
+        return self.text_provider_client.run_task(
+            resolved,
+            language_mode=self.settings.language_mode,
+            reasoning_effort=reasoning_effort,
+            **kwargs,
+        )
+
+    def _run_text_brain(self, provider_id: str, *, allow_fallback: bool = True, **kwargs):
+        """Run a text task on the chosen provider; on failure fall back
+        to the old defaults (Mercury, then Gemini text) WITH a visible
+        notice — never a silent swap. Returns (reply, used_provider_id).
+
+        No fallback once PC tools have already run: re-running the whole
+        task on another provider would repeat real actions. The error is
+        surfaced instead. Cancellation never falls back either.
+        """
+        chosen = resolve_text_provider(self.settings, provider_id)
+        if chosen is None:
+            raise TextProviderError(f"Unknown text provider '{provider_id}'.")
+        try:
+            return self._call_text_provider(chosen, **kwargs), chosen.id
+        except InterruptedError:
+            raise
+        except Exception as first_error:
+            if not allow_fallback or getattr(first_error, "tools_ran", False):
+                raise
+            candidates = fallback_candidates(self.settings, chosen.id)
+            if not candidates:
+                raise
+            last_error: Exception = first_error
+            for candidate in candidates:
+                notice = (
+                    f"{chosen.label} failed ({first_error}). "
+                    f"Falling back to {candidate.label} ({candidate.model}) "
+                    f"for this message — check Settings → Model & API."
+                )
+                self._append_log("System", notice, kind="system")
+                self._broadcast({"type": "toast", "level": "warn", "message": notice})
+                try:
+                    return self._call_text_provider(candidate, **kwargs), candidate.id
+                except InterruptedError:
+                    raise
+                except Exception as fallback_error:
+                    last_error = fallback_error
+                    if getattr(fallback_error, "tools_ran", False):
+                        raise
+            raise TextProviderError(
+                f"{chosen.label} failed ({first_error}); fallback also "
+                f"failed ({last_error})."
+            ) from last_error
+
+    def test_text_provider(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        """Settings → "Test connection": one real tiny request with the
+        draft values from the form (unsaved key/model/base URL included),
+        so the user learns pass/fail + reason before saving. A masked or
+        blank key field means "use the saved key" — the saved key itself
+        never leaves the backend."""
+        self._refresh_env_settings()
+        provider_id = normalize_text_provider(body.get("provider"))
+        if not provider_id:
+            return {"ok": False, "error": f"Unknown provider '{body.get('provider')}'."}
+        preset = TEXT_PROVIDER_PRESETS[provider_id]
+        draft = self.settings.to_dict()
+        api_key = str(body.get("apiKey") or "").strip()
+        if api_key and api_key != SAVED_KEY:
+            draft[preset.key_field] = api_key
+        model = str(body.get("model") or "").strip()
+        if model:
+            draft[preset.model_field] = model
+        if provider_id == "custom":
+            base_url = str(body.get("baseUrl") or "").strip()
+            if base_url:
+                draft["custom_provider_base_url"] = base_url
+        resolved = resolve_text_provider(PcSettings.from_dict(draft), provider_id)
+        return self.text_provider_client.test_connection(resolved)
 
     def set_chrome_profile(self, profile_id: str) -> None:
         clean = self.browser_provider.resolve_profile(profile_id)
@@ -2584,6 +2721,7 @@ class RosePcBackend:
                     "openrouter_api_key": "openrouter_api_key" in env_ov,
                     "openai_api_key": "openai_api_key" in env_ov,
                     "opencode_api_key": "opencode_api_key" in env_ov,
+                    "custom_provider_api_key": "custom_provider_api_key" in env_ov,
                 },
                 "providerStatus": self.get_provider_models_status(force=False),
                 "availableVoices": AVAILABLE_VOICES,
@@ -2728,7 +2866,7 @@ class RosePcBackend:
     # -- text-history context compaction (Run 72, OpenClaw) -----------
     def _summarize_history(self, previous_summary: str, messages: List[Dict[str, str]]) -> str:
         """Summarizer for the compactor: one short call on the session's
-        own Mercury/Inception model (OpenClaw's rule — compaction runs on
+        own chosen text-provider model (OpenClaw's rule — compaction runs on
         the session's own model and account), no tools, low reasoning
         effort so it stays cheap. Raises on any failure; the compactor
         catches that and falls back to the degraded extractive summary."""
@@ -2746,10 +2884,13 @@ class RosePcBackend:
             "Drop greetings and chit-chat. Write plainly, no preamble.\n\n"
             + "\n\n".join(transcript)
         )
-        return self.inception_client.run_task(
-            api_key=self.settings.inception_api_key,
-            model_id=self.settings.inception_model_id,
-            language_mode=self.settings.language_mode,
+        # The session's own chosen text provider (Mercury by default),
+        # no fallback: a summarizer failure degrades to the extractive
+        # summary exactly as before, it must not silently switch brain.
+        provider_id = self._chosen_text_provider_id() or "mercury"
+        reply, _used = self._run_text_brain(
+            provider_id,
+            allow_fallback=False,
             user_prompt=prompt,
             on_tool_call=lambda name, args: (_ for _ in ()).throw(
                 RuntimeError("Compaction must not run tools")
@@ -2760,6 +2901,7 @@ class RosePcBackend:
             reasoning_effort="low",
             declarations=[],
         )
+        return reply
 
     # -- text-history session persistence (Run 73, OpenClaw) ---------
     def _restore_text_session(self, session_id: Optional[str] = None) -> None:
@@ -3237,7 +3379,7 @@ class RosePcBackend:
         with self._lock:
             if self._task_cancel is not None:
                 self._task_cancel.set()
-                for task_id, _ in self._pending_tasks:
+                for task_id, *_rest in self._pending_tasks:
                     self.memory_store.update_task(task_id, "cancelled", "Removed before starting.")
                 self._pending_tasks.clear()
                 self._publish_tasks()
@@ -3334,10 +3476,26 @@ class RosePcBackend:
         # never mid-turn, and never on a system event.
         self._maybe_rollover_text_session()
         non_voice = str(getattr(self.settings, "non_voice_provider", "mercury") or "mercury").strip().lower()
+        text_provider = normalize_text_provider(non_voice)
+        if text_provider and text_provider != "mercury":
+            # Generic OpenAI-compatible route (Gemini text / OpenAI /
+            # OpenRouter / custom): full PC tool loop, fallback to the
+            # Mercury/Gemini defaults with a notice if it fails.
+            resolved = resolve_text_provider(self.settings, text_provider)
+            if resolved.missing() and not fallback_candidates(
+                self.settings, text_provider
+            ):
+                return {"ok": False, "error": resolved.missing()}
+            return self._run_text_task(clean, text_provider)
         if non_voice and non_voice != "mercury":
+            # CLI / orchestrator routes keep their existing path.
             return self._run_provider_chat_task(clean, non_voice)
         if not self.settings.use_inception_for_non_voice or not self.settings.inception_api_key.strip():
-            return {"ok": False, "error": "Enable Mercury or choose another Non-Voice provider (OpenCode CLI, Codex Auth, OpenRouter, Gemini) in Providers."}
+            # Mercury is the chosen default and it is off/unconfigured:
+            # say so (old behaviour) instead of silently switching brain.
+            # Fallback is for a chosen provider FAILING, not for quietly
+            # replacing an unconfigured default.
+            return {"ok": False, "error": "Enable Mercury or choose another Non-Voice provider (Gemini, OpenAI, OpenRouter, Custom, OpenCode CLI, Codex Auth) in Settings → Model & API."}
         return self._run_inception_task(clean)
 
     def _run_provider_chat_task(self, text: str, provider_key: str) -> Dict[str, Any]:
@@ -3405,9 +3563,25 @@ class RosePcBackend:
         return {"ok": False, "error": "Task is no longer queued."}
 
     def _run_inception_task(self, text: str) -> Dict[str, Any]:
+        return self._run_text_task(text, "mercury")
+
+    def _run_text_task(self, text: str, provider_id: str) -> Dict[str, Any]:
+        """Queued non-voice task on a generic-route provider (Mercury by
+        default; Gemini text / OpenAI / OpenRouter / custom when chosen).
+        Same queue, cancel, tool tracking and history for every provider;
+        a provider failure falls back inside _run_text_brain with a
+        visible notice."""
         self._refresh_env_settings()
         self._append_log("You", text, kind="chat")
-        if not self.settings.use_inception_for_non_voice or not self.settings.inception_api_key.strip():
+        provider_id = normalize_text_provider(provider_id) or "mercury"
+        display = (
+            "Mercury" if provider_id == "mercury"
+            else TEXT_PROVIDER_PRESETS[provider_id].label
+        )
+        if provider_id == "mercury" and (
+            not self.settings.use_inception_for_non_voice
+            or not self.settings.inception_api_key.strip()
+        ):
             msg = "Voice is OFF — add INCEPTION_API_KEY in .env or click Start Live."
             self._append_log("System", msg, kind="system")
             self._broadcast({"type": "toast", "level": "warn", "message": msg})
@@ -3422,15 +3596,19 @@ class RosePcBackend:
                 return {"ok": False, "error": "Task queue is full."}
             task_id = self.memory_store.create_task(text)
             if self._task_cancel is not None:
-                self._pending_tasks.append((task_id, text))
+                self._pending_tasks.append((task_id, text, provider_id))
                 self._publish_tasks()
                 self._append_log("Task", f"Queued at position {len(self._pending_tasks)}", kind="system")
-                return {"ok": True, "mode": "mercury", "id": task_id, "queued": len(self._pending_tasks)}
+                return {"ok": True, "mode": provider_id, "id": task_id, "queued": len(self._pending_tasks)}
             cancel = threading.Event()
             self._task_cancel = cancel
-            self._set_state("acting", "Mercury task in progress")
+            self._set_state("acting", f"{display} task in progress")
 
-        def run_one(run_id, text):
+        def run_one(run_id, text, run_provider_id):
+            run_display = (
+                "Mercury" if run_provider_id == "mercury"
+                else TEXT_PROVIDER_PRESETS[run_provider_id].label
+            )
             click_attempts = ClickAttempts()
             try:
                 self.memory_store.update_task(run_id, "running")
@@ -3452,7 +3630,7 @@ class RosePcBackend:
                     if cancel.is_set():
                         raise InterruptedError("Task stopped")
                     self._set_state("acting", f"Running {name}")
-                    res, cmd_preview, duration_ms, stdout, stderr, exit_code = self._run_tracked_tool("Mercury", name, args, click_attempts)
+                    res, cmd_preview, duration_ms, stdout, stderr, exit_code = self._run_tracked_tool(run_display, name, args, click_attempts)
                     outcome = "failed" if not res.get("ok") else ("verified" if res.get("verified") else "returned")
                     step_output = (stdout or stderr or res.get("failureReason") or res.get("error") or "").strip()
                     self.memory_store.add_task_step(
@@ -3478,38 +3656,39 @@ class RosePcBackend:
                         self._broadcast({"type": "data_changed"})
                     return res
 
-                reply = self.inception_client.run_task(
-                    api_key=self.settings.inception_api_key,
-                    model_id=self.settings.inception_model_id,
-                    language_mode=self.settings.language_mode,
+                reply, used_provider = self._run_text_brain(
+                    run_provider_id,
                     user_prompt=text,
                     on_tool_call=on_tool,
                     memory_context=mem_ctx,
                     prior_history=self._compacted_history(),
-                    reasoning_effort=self.settings.mercury_reasoning_effort,
                     cancelled=cancel.is_set,
                     declarations=self.controller.get_tool_declarations(),
                 )
                 if cancel.is_set():
                     raise InterruptedError("Task stopped")
+                used_display = (
+                    "Mercury" if used_provider == "mercury"
+                    else TEXT_PROVIDER_PRESETS[used_provider].label
+                )
                 self._append_text_history(text, reply)
-                self._append_log("Rose (Mercury)", reply, kind="chat")
+                self._append_log(f"Rose ({used_display})", reply, kind="chat")
                 self._dispatch_hook(
-                    "message:replied", {"reply": reply, "mode": "mercury"}, background=True
+                    "message:replied", {"reply": reply, "mode": used_provider}, background=True
                 )
                 self.memory_store.update_task(run_id, "answered", reply)
                 if getattr(self, "intelligence", None) is not None:
-                    self.intelligence.observe(source="mercury_task", content=text, success=True)
-                self._record_exchange(text, reply, "mercury", "mercury_batch")
+                    self.intelligence.observe(source=f"{used_provider}_task", content=text, success=True)
+                self._record_exchange(text, reply, used_provider, f"{used_provider}_batch")
             except InterruptedError as e:
                 self.memory_store.update_task(run_id, "cancelled", str(e))
                 self._append_log("Task", "Stopped. Previously completed actions remain in effect.", kind="system")
             except Exception as e:
                 self.memory_store.update_task(run_id, "failed", type(e).__name__)
-                self._append_log("Mercury Error", str(e), kind="error")
+                self._append_log(f"{run_display} Error", str(e), kind="error")
 
         def worker():
-            current = (task_id, text)
+            current = (task_id, text, provider_id)
             while True:
                 run_one(*current)
                 with self._lock:
@@ -3522,8 +3701,8 @@ class RosePcBackend:
                         self._set_state("idle", "Tap arc core or press Ctrl+Alt+G to start")
                     return
 
-        threading.Thread(target=worker, daemon=True, name="RoseMercuryThread").start()
-        return {"ok": True, "mode": "mercury", "id": task_id, "queued": 0}
+        threading.Thread(target=worker, daemon=True, name="RoseTextThread").start()
+        return {"ok": True, "mode": provider_id, "id": task_id, "queued": 0}
 
     def _on_cron_triggered(self, job: dict) -> None:
         title = job.get("title", "Reminder")
@@ -3554,7 +3733,10 @@ class RosePcBackend:
             self.live_client.send_text_prompt_threadsafe(f"[Scheduled task] {title}: {instr}")
             outcome = "Sent to live session"
         else:
-            result = self._run_inception_task(f"[Scheduled task] {title}: {instr}")
+            cron_provider = self._chosen_text_provider_id() or "mercury"
+            result = self._run_text_task(
+                f"[Scheduled task] {title}: {instr}", cron_provider
+            )
             outcome = "Submitted to Mercury" if result.get("ok") else "Submission failed"
         self.memory_store.record_cron_run(job["id"], outcome)
         # Run 87: outcome event (Run 85 limitation (46) fixed) — the
@@ -3742,21 +3924,19 @@ class RosePcBackend:
             f"on his Tailscale network. Reply to that agent; the user can see this "
             f"exchange in the dashboard.]\n{text}"
         )
-        if not self.settings.inception_api_key.strip():
+        provider_id = self._sync_text_provider_id()
+        if not provider_id:
             res = self.multi_agent.run(framed, mode="auto", background=False)
             reply = str((res.get("result") or {}).get("voiceSummary") or f"Status: {res.get('status')}")
             self._append_log("Rose (Agent Link)", reply, kind="chat")
             return reply
         mem_ctx = self._build_agent_context(text)
-        reply = self.inception_client.run_task(
-            api_key=self.settings.inception_api_key,
-            model_id=self.settings.inception_model_id,
-            language_mode=self.settings.language_mode,
+        reply, _used = self._run_text_brain(
+            provider_id,
             user_prompt=framed,
             on_tool_call=lambda name, args: self._run_tracked_tool("AgentLink", name, args)[0],
             memory_context=mem_ctx,
             prior_history=self._compacted_history(),
-            reasoning_effort=self.settings.mercury_reasoning_effort,
             declarations=self.controller.get_tool_declarations(),
         )
         self._append_log("Rose (Agent Link)", reply, kind="chat")
@@ -3782,20 +3962,18 @@ class RosePcBackend:
         # dashboard text path — a stale session starts fresh before
         # this prompt is answered.
         self._maybe_rollover_text_session()
-        if not self.settings.inception_api_key.strip():
+        provider_id = self._sync_text_provider_id()
+        if not provider_id:
             res = self.multi_agent.run(prompt, mode="auto", background=False)
             return str((res.get("result") or {}).get("voiceSummary") or f"Status: {res.get('status')}")
         try:
             mem_ctx = self._build_agent_context(prompt)
-            reply = self.inception_client.run_task(
-                api_key=self.settings.inception_api_key,
-                model_id=self.settings.inception_model_id,
-                language_mode=self.settings.language_mode,
+            reply, _used = self._run_text_brain(
+                provider_id,
                 user_prompt=prompt,
                 on_tool_call=lambda name, args: self._run_tracked_tool("Telegram", name, args)[0],
                 memory_context=mem_ctx,
                 prior_history=self._compacted_history(),
-                reasoning_effort=self.settings.mercury_reasoning_effort,
                 declarations=self.controller.get_tool_declarations(),
             )
             self._append_log("Rose (Telegram)", reply, kind="chat")
@@ -4277,6 +4455,18 @@ def make_http_handler(backend: RosePcBackend):
                     self._send_json(200, {"ok": True, "models": backend.discovered_openrouter_models})
                 except Exception as e:
                     self._send_json(502, {"ok": False, "error": str(e)})
+                return
+
+            if path == "/api/providers/test":
+                # Settings → Model & API "Test connection": one real tiny
+                # request to the chosen text provider (draft key/model/
+                # base URL allowed, masked key = saved key). Result is
+                # the provider's own pass/fail + reason; keys never echo.
+                if not isinstance(body, dict):
+                    self._send_json(400, {"ok": False, "error": "Expected a JSON object"})
+                    return
+                res = backend.test_text_provider(body)
+                self._send_json(200, res)
                 return
 
             if path == "/api/session/start":

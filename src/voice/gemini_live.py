@@ -141,6 +141,9 @@ def get_env_overrides(env_path: str = ENV_PATH) -> Dict[str, str]:
     opencode_key = pick("OPENCODE_API_KEY")
     if opencode_key:
         out["opencode_api_key"] = opencode_key
+    custom_key = pick("ROSE_CUSTOM_PROVIDER_API_KEY")
+    if custom_key:
+        out["custom_provider_api_key"] = custom_key
     judge_model = pick("ROSE_JUDGE_MODEL")
     if judge_model:
         out["judge_model"] = judge_model
@@ -154,6 +157,9 @@ def get_env_overrides(env_path: str = ENV_PATH) -> Dict[str, str]:
         ("ROSE_RESEARCH_MODEL", "research_model"),
         ("ROSE_REVIEW_MODEL", "review_model"),
         ("ROSE_NON_VOICE_PROVIDER", "non_voice_provider"),
+        ("ROSE_GEMINI_TEXT_MODEL", "gemini_text_model"),
+        ("ROSE_CUSTOM_PROVIDER_BASE_URL", "custom_provider_base_url"),
+        ("ROSE_CUSTOM_PROVIDER_MODEL", "custom_provider_model"),
     ):
         val = pick(env_name)
         if val:
@@ -208,9 +214,9 @@ class PcSettings:
     inception_model_id: str = "mercury-3"
     use_inception_for_non_voice: bool = True
     tavily_api_key: str = ""
-    # External agent/Judge providers (OpenAI-compatible). Keys only come
-    # from .env / environment; empty = provider unavailable, Judge falls
-    # back to Gemini Flash -> local_heuristic.
+    # External agent/Judge providers (OpenAI-compatible). Keys come from
+    # Settings (DPAPI-sealed) or .env / environment; empty = provider
+    # unavailable, Judge falls back to Gemini Flash -> local_heuristic.
     openrouter_api_key: str = ""
     openai_api_key: str = ""
     opencode_api_key: str = ""
@@ -226,6 +232,16 @@ class PcSettings:
     opencode_cli_model: str = ""
     codex_cli_model: str = ""
     mercury_reasoning_effort: str = "high"
+    # Multi-provider TEXT brain (src/intelligence/text_providers.py):
+    # non_voice_provider picks mercury|gemini|openai|openrouter|custom
+    # (plus the older CLI routes). Voice is Gemini Live only and is NOT
+    # affected by any of these. gemini_text_model is the text model used
+    # when the Gemini preset is chosen (same GEMINI_API_KEY as voice);
+    # custom_* is any OpenAI-compatible server (Ollama/LM Studio/gateway).
+    gemini_text_model: str = "gemini-2.5-flash"
+    custom_provider_base_url: str = ""
+    custom_provider_api_key: str = ""
+    custom_provider_model: str = ""
     input_device: str = "auto"
     output_device: str = "auto"
     chrome_profile: str = "auto"
@@ -317,6 +333,10 @@ class PcSettings:
             opencode_cli_model=str(data.get("opencode_cli_model", "") or ""),
             codex_cli_model=str(data.get("codex_cli_model", "") or ""),
             mercury_reasoning_effort=str(data.get("mercury_reasoning_effort", "high")),
+            gemini_text_model=str(data.get("gemini_text_model", "gemini-2.5-flash") or "gemini-2.5-flash"),
+            custom_provider_base_url=str(data.get("custom_provider_base_url", "") or ""),
+            custom_provider_api_key=str(data.get("custom_provider_api_key", "") or ""),
+            custom_provider_model=str(data.get("custom_provider_model", "") or ""),
             input_device=str(data.get("input_device", "auto") or "auto"),
             output_device=str(data.get("output_device", "auto") or "auto"),
             chrome_profile=str(data.get("chrome_profile", "auto") or "auto"),
