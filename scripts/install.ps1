@@ -175,6 +175,28 @@ function New-RoseShortcut([string]$lnkPath, [string]$targetExe, [string]$argsStr
     $sc.Save()
 }
 
+function Install-RoseCommand([string]$target, [string]$venvPython) {
+    # Global `rose` command (X, 12 Dec 2026): a tiny rose.cmd shim in
+    # %LOCALAPPDATA%\Rose\bin + that folder on the USER Path (no admin).
+    # `rose` = GUI, `rose gui` = GUI, `rose chat` = terminal chat.
+    # Re-running the installer rewrites the shim (update-safe) and the
+    # Path entry is added only once.
+    $binDir = Join-Path $env:LOCALAPPDATA "Rose\bin"
+    New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+    $shim = Join-Path $binDir "rose.cmd"
+    $appPy = Join-Path $target "app.py"
+    $content = "@echo off`r`n`"$venvPython`" `"$appPy`" %*`r`n"
+    Set-Content -Path $shim -Value $content -Encoding ASCII -NoNewline
+    $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+    $parts = @()
+    if ($userPath) { $parts = $userPath -split ";" | Where-Object { $_ } }
+    if ($parts -notcontains $binDir) {
+        [Environment]::SetEnvironmentVariable("Path", (($parts + $binDir) -join ";"), "User")
+    }
+    if (($env:Path -split ";") -notcontains $binDir) { $env:Path = "$env:Path;$binDir" }
+    Write-Step "Global command ready: rose (GUI) / rose gui / rose chat - open a NEW terminal to use it."
+}
+
 function Install-RoseMain {
     $target = $InstallDir
     if (-not $target -and $env:ROSE_INSTALL_DIR) { $target = $env:ROSE_INSTALL_DIR }
@@ -264,6 +286,8 @@ function Install-RoseMain {
         New-RoseShortcut $programsLnk $launchExe "app.py --tray" $target $icoPath
         Write-Step "Created Desktop & Start Menu shortcut: Rose AI"
     }
+
+    Install-RoseCommand $target $venvPython
 
     Write-Host ""
     Write-Host "Rose AI is installed cleanly at: $target" -ForegroundColor Green

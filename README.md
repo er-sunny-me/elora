@@ -87,10 +87,23 @@ Everything in this section is what **you** configure by hand. All the explanator
 
 ## CLI & API Quick Reference
 
+### Global `rose` command (GUI + CLI, both)
+
+The installer puts a global **`rose`** command on your PATH (Windows: a `rose.cmd` shim in `%LOCALAPPDATA%\Rose\bin`, added to your user PATH — no admin; Linux/macOS: `~/.local/bin/rose`). Open a **new terminal** after installing, then from anywhere:
+
+```bat
+rose            :: GUI / dashboard start (default)
+rose gui        :: same thing, said explicitly
+rose chat       :: terminal chat with Rose (same text-brain provider as the dashboard)
+```
+
+Smaller helpers: `rose ask "sawal"` (one question, one answer, pipe-friendly), `rose status`, `rose skills`, `rose providers`, `rose update` (`--check` to only look), `rose --help`, `rose --version`. CLI chat is text-only — PC tools keep their dashboard approvals — and it respects your Settings provider/model, with the same Mercury→Gemini fallback notice if the chosen provider fails. Without the global command, `python app.py chat` (etc.) works from the install folder too.
+
 ### Command-line options
 
 ```bat
 python app.py [--port 8765] [--ws-port 8766] [--no-browser]
+rose gui [--port 8765] [--ws-port 8766] [--no-browser] [--tray]
 ```
 
 ### Core HTTP Endpoints

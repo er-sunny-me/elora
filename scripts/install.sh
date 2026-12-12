@@ -123,6 +123,21 @@ main() {
         step "Created .env template (add GEMINI_API_KEY in Settings on first launch)."
     fi
 
+    # Global `rose` command (X, 12 Dec 2026): shim in ~/.local/bin.
+    # `rose` = GUI, `rose gui` = GUI, `rose chat` = terminal chat.
+    # Re-running the installer rewrites the shim (update-safe).
+    local bin_dir="$HOME/.local/bin"
+    mkdir -p "$bin_dir"
+    cat > "$bin_dir/rose" <<EOF
+#!/usr/bin/env bash
+exec "$venv/bin/python" "$TARGET/app.py" "\$@"
+EOF
+    chmod +x "$bin_dir/rose"
+    case ":$PATH:" in
+        *":$bin_dir:"*) step "Global command ready: rose (GUI) / rose gui / rose chat" ;;
+        *) warn "Global command installed at $bin_dir/rose - add $bin_dir to your PATH, then open a new terminal: export PATH=\"\$HOME/.local/bin:\$PATH\"" ;;
+    esac
+
     warn "Note: desktop control, OCR and the password vault do not work on Linux/macOS yet - they are planned for a future update. Dashboard/chat run here."
     printf '\033[32mRose AI is installed at: %s\033[0m\n' "$TARGET"
 
