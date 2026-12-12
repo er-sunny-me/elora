@@ -161,11 +161,15 @@ export function SettingsPanel({
     provider: string,
     apiKey: string,
     model: string,
-    baseUrl = ""
+    baseUrl = "",
+    accountId = "",
+    format = ""
   ) => {
     setProviderTests((prev) => ({ ...prev, [provider]: { testing: true } }));
     try {
-      const result = await api.testProvider({ provider, apiKey, model, baseUrl });
+      const result = await api.testProvider({
+        provider, apiKey, model, baseUrl, accountId, format,
+      });
       setProviderTests((prev) => ({
         ...prev,
         [provider]: { testing: false, result },
@@ -214,7 +218,7 @@ export function SettingsPanel({
     : [draft.inception_model_id, ...discoveredInceptionModels];
   const openrouterChoices = Array.from(
     new Set([
-      draft.openrouter_model || "openai/gpt-5-mini",
+      draft.openrouter_model || "deepseek/deepseek-chat-v3-0324:free",
       ...(providerStatus?.openrouter?.models || [
         "openai/gpt-5-mini",
         "openai/gpt-5",
@@ -242,13 +246,17 @@ export function SettingsPanel({
   const textProvider =
     draft.non_voice_provider === "gemini_flash"
       ? "gemini"
+      : draft.non_voice_provider === "openai"
+      ? "mercury"
       : draft.non_voice_provider || "mercury";
 
   const providerTestButton = (
     provider: string,
     apiKey: string,
     model: string,
-    baseUrl = ""
+    baseUrl = "",
+    accountId = "",
+    format = ""
   ) => {
     const state = providerTests[provider];
     return (
@@ -258,7 +266,7 @@ export function SettingsPanel({
           className="btn btn-ghost"
           style={{ padding: "6px 10px", fontSize: 11, whiteSpace: "nowrap" }}
           disabled={Boolean(state?.testing)}
-          onClick={() => void handleTestProvider(provider, apiKey, model, baseUrl)}
+          onClick={() => void handleTestProvider(provider, apiKey, model, baseUrl, accountId, format)}
         >
           {state?.testing ? "Testing..." : "Test connection"}
         </button>
@@ -279,20 +287,117 @@ export function SettingsPanel({
     );
   };
 
-  const providerRadio = (value: string, label: string) => (
-    <label
-      className="toggle-row"
-      style={{ marginBottom: 0, fontWeight: 700, fontSize: 12.5 }}
-    >
-      <input
-        type="radio"
-        name="text-provider"
-        checked={textProvider === value}
-        onChange={() => setDraft({ ...draft, non_voice_provider: value })}
-      />
-      {label}
-    </label>
-  );
+  // One config row per text-brain card; the card UI below renders these
+  // so key/model/test/free-limit stay together and Settings stays clean.
+  const providerCards: Array<{
+    id: string;
+    label: string;
+    badge?: string;
+    freeShort: string;
+    freeLong: string;
+    keyField: keyof PcSettings;
+    keyPlaceholder: string;
+    keyUrl?: string;
+    modelField: keyof PcSettings;
+    defaultModel: string;
+    suggested: string[];
+    note?: string;
+  }> = [
+    {
+      id: "mercury",
+      label: "Inception Mercury",
+      badge: "Default",
+      freeShort: "Existing default · fallback for every other provider",
+      freeLong:
+        "Rose's original text brain. If your chosen provider fails, Rose falls back here first, then Gemini.",
+      keyField: "inception_api_key",
+      keyPlaceholder: "Inception API key (sk-...)",
+      modelField: "inception_model_id",
+      defaultModel: "mercury-3",
+      suggested: mercuryChoices,
+    },
+    {
+      id: "gemini",
+      label: "Google Gemini",
+      badge: "Free",
+      freeShort: "Free · Flash-Lite ~500/day · Gemma 4 ~14,400/day",
+      freeLong:
+        "Free tier (AI Studio): Flash-Lite ~500 requests/day, Gemma 4 ~14,400/day, main Flash only ~20/day.",
+      keyField: "api_key",
+      keyPlaceholder: "Gemini API key (same key as voice)",
+      keyUrl: "https://aistudio.google.com/apikey",
+      modelField: "gemini_text_model",
+      defaultModel: "gemini-2.5-flash",
+      suggested: ["gemini-2.5-flash-lite", "gemini-2.5-flash"],
+      note: "Same Gemini key as voice — this only changes the text model.",
+    },
+    {
+      id: "nvidia",
+      label: "NVIDIA NIM",
+      badge: "Free",
+      freeShort: "Free · ~40 req/min · speed can be slow at times",
+      freeLong:
+        "Free tier: ~40 requests/minute, no published daily cap. Honest note: speed can be slow at times.",
+      keyField: "nvidia_api_key",
+      keyPlaceholder: "NVIDIA API key (nvapi-...)",
+      keyUrl: "https://build.nvidia.com",
+      modelField: "nvidia_model",
+      defaultModel: "z-ai/glm-5.3-flash",
+      suggested: [
+        "z-ai/glm-5.3-flash",
+        "nvidia/nemotron-3-ultra-550b-a55b",
+        "moonshotai/kimi-k3.1-pro",
+        "deepseek-ai/deepseek-v4.1-flash",
+      ],
+    },
+    {
+      id: "openrouter",
+      label: "OpenRouter",
+      badge: "Free models",
+      freeShort: "Free · :free models 50/day (1,000/day after $10 credits)",
+      freeLong:
+        "Free tier: :free models 50 requests/day (1,000/day after a one-time $10 credit purchase). One key, many models.",
+      keyField: "openrouter_api_key",
+      keyPlaceholder: "OpenRouter API key (sk-or-v1-...)",
+      keyUrl: "https://openrouter.ai/keys",
+      modelField: "openrouter_model",
+      defaultModel: "deepseek/deepseek-chat-v3-0324:free",
+      suggested: openrouterChoices,
+    },
+    {
+      id: "cloudflare",
+      label: "Cloudflare Workers AI",
+      badge: "Free",
+      freeShort: "Free · 10,000 Neurons/day · needs your Account ID",
+      freeLong:
+        "Free tier: 10,000 Neurons/day. Needs your own Account ID in the URL (field below).",
+      keyField: "cloudflare_api_key",
+      keyPlaceholder: "Cloudflare API token (Workers AI permission)",
+      keyUrl: "https://dash.cloudflare.com",
+      modelField: "cloudflare_model",
+      defaultModel: "@cf/meta/llama-3.1-8b-instruct",
+      suggested: [
+        "@cf/meta/llama-3.1-8b-instruct",
+        "@cf/qwen/qwen2.5-coder-32b-instruct",
+        "@cf/mistralai/mistral-small-3.1-24b-instruct",
+      ],
+    },
+    {
+      id: "zai",
+      label: "Z.ai",
+      badge: "Free · no card",
+      freeShort: "Free · GLM Flash models · no card needed",
+      freeLong:
+        "Free: GLM-4.7-Flash / 4.5-Flash / 4.6V-Flash, no card needed. Concurrency 1-2 requests; long context (8K+) may be throttled.",
+      keyField: "zai_api_key",
+      keyPlaceholder: "Z.ai API key",
+      keyUrl: "https://z.ai",
+      modelField: "zai_model",
+      defaultModel: "glm-4.7-flash",
+      suggested: ["glm-4.7-flash", "glm-4.5-flash", "glm-4.6v-flash"],
+    },
+  ];
+
 
   const saveButton = (
     <button
@@ -315,7 +420,7 @@ export function SettingsPanel({
         <div className="panel-header">
           <div className="panel-title">
             <Sliders size={14} />
-            Gemini Live & Voice Configuration
+            Voice Configuration
           </div>
         </div>
 
@@ -623,6 +728,145 @@ export function SettingsPanel({
               : "Volume, media, scrolling and saved notes run directly."}</small>
           </label>
         </div>
+        {/* Voice provider: Gemini Live is the default, tested path.
+            OpenAI Realtime sits below it, clearly labelled Testing
+            phase — built + mock-tested, not yet live-verified. */}
+        <div
+          style={{
+            border: "1px solid var(--border-subtle)",
+            borderRadius: 12,
+            padding: "12px 14px",
+            marginTop: 12,
+            background: "rgba(255,255,255,0.02)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 8,
+          }}
+        >
+          <div style={{ fontSize: 13, fontWeight: 700, color: "var(--text-primary)" }}>
+            Voice Provider
+          </div>
+          {(
+            [
+              {
+                id: "gemini_live",
+                label: "Gemini Live",
+                badge: "Default",
+                desc: "Rose's tested voice — uses the Gemini settings above.",
+              },
+              {
+                id: "openai_realtime",
+                label: "OpenAI Realtime",
+                badge: "Testing phase",
+                desc: "For users with an OpenAI key. Not live-verified yet — try it and report back.",
+              },
+            ] as const
+          ).map((option) => {
+            const selected =
+              (draft.voice_provider || "gemini_live") === option.id;
+            return (
+              <div
+                key={option.id}
+                style={{
+                  border: `1px solid ${selected ? "var(--border-glow)" : "var(--border-subtle)"}`,
+                  borderRadius: 12,
+                  padding: "10px 12px",
+                  background: selected ? "rgba(56,189,248,0.06)" : "transparent",
+                }}
+              >
+                <button
+                  type="button"
+                  onClick={() =>
+                    setDraft({ ...draft, voice_provider: option.id })
+                  }
+                  style={{
+                    display: "flex", alignItems: "center", gap: 10,
+                    width: "100%", background: "none", border: "none",
+                    padding: 0, cursor: "pointer", textAlign: "left",
+                    color: "var(--text-primary)",
+                  }}
+                >
+                  <span
+                    style={{
+                      width: 16, height: 16, borderRadius: "50%", flexShrink: 0,
+                      border: `2px solid ${selected ? "var(--accent-cyan)" : "var(--text-muted)"}`,
+                      background: selected ? "var(--accent-cyan)" : "transparent",
+                      boxShadow: selected ? "inset 0 0 0 3px var(--bg-surface)" : "none",
+                    }}
+                  />
+                  <span style={{ flex: 1, minWidth: 0 }}>
+                    <span style={{ fontSize: 13, fontWeight: 700 }}>
+                      {option.label}
+                      <span
+                        className="pill-badge"
+                        style={{
+                          fontSize: 10, marginLeft: 8,
+                          color: option.id === "openai_realtime" ? "#fcd34d" : undefined,
+                        }}
+                      >
+                        {option.badge}
+                      </span>
+                    </span>
+                    <span
+                      style={{
+                        display: "block", fontSize: 11.5,
+                        color: "var(--text-secondary)", marginTop: 1,
+                      }}
+                    >
+                      {option.desc}
+                    </span>
+                  </span>
+                  {selected && (
+                    <span className="pill-badge" style={{ fontSize: 10, color: "#6ee7b7" }}>
+                      ● In use
+                    </span>
+                  )}
+                </button>
+                {selected && option.id === "openai_realtime" && (
+                  <div style={{ marginTop: 10, display: "flex", flexDirection: "column", gap: 8 }}>
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      <input
+                        type="password"
+                        className="field"
+                        style={{ flex: "1 1 200px" }}
+                        value={draft.openai_api_key || ""}
+                        onChange={(e) =>
+                          setDraft({ ...draft, openai_api_key: e.target.value })
+                        }
+                        placeholder="OpenAI API key (sk-...)"
+                      />
+                      <input
+                        className="field"
+                        style={{ flex: "1 1 160px" }}
+                        value={draft.openai_realtime_model || "gpt-realtime-2.1"}
+                        onChange={(e) =>
+                          setDraft({ ...draft, openai_realtime_model: e.target.value })
+                        }
+                        placeholder="Model (gpt-realtime-2.1)"
+                      />
+                      <input
+                        className="field"
+                        style={{ flex: "0 1 120px" }}
+                        value={draft.openai_realtime_voice || "alloy"}
+                        onChange={(e) =>
+                          setDraft({ ...draft, openai_realtime_voice: e.target.value })
+                        }
+                        placeholder="Voice (alloy)"
+                      />
+                    </div>
+                    <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                      Honest limits: live audio, barge-in and tool flow
+                      are not verified yet, and screen video is not
+                      streamed (Rose can still screenshot with tools).
+                      Save Settings, then Start talking. Switch back to
+                      Gemini Live anytime.
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
         {part === "voice" && saveButton}
       </div>
       )}
@@ -732,179 +976,342 @@ export function SettingsPanel({
           Global Wake-Up Hotkey: <strong>Ctrl + Alt + G</strong> (works from any Windows app)
         </div>
 
-        {/* Multi-provider TEXT brain. Voice is Gemini Live only and is
-            never changed by this choice. */}
+        {/* Multi-provider TEXT brain: one clean card per provider.
+            Only the chosen card is expanded (key + model + test in one
+            place); the rest are single rows so Settings stays uncluttered.
+            Voice provider choice is separate, in Settings -> Voice. */}
         <div
           style={{
             border: "1px solid var(--border-subtle)",
-            borderRadius: 10,
-            padding: "10px 12px",
+            borderRadius: 12,
+            padding: "12px 14px",
             marginBottom: 14,
             background: "rgba(255,255,255,0.02)",
             display: "flex",
             flexDirection: "column",
-            gap: 12,
+            gap: 8,
           }}
         >
           <div>
-            <div style={{ fontSize: 12.5, fontWeight: 700, color: "var(--text-primary)" }}>
-              Text Brain — Multi-Provider (Non-Voice Chat &amp; Tasks)
+            <div style={{ fontSize: 13, fontWeight: 700, color: "var(--text-primary)" }}>
+              Text Brain — pick your AI provider
             </div>
             <div style={{ fontSize: 11.5, color: "var(--text-secondary)", marginTop: 2 }}>
-              Pick which API runs text chat, background and cron tasks. Voice
-              always stays on Gemini Live. If the chosen provider fails, Rose
-              falls back to Mercury, then Gemini text — and tells you in the
-              chat log. Keys are saved encrypted on this PC; click Save
-              Settings after changing anything here.
+              Runs text chat, background and cron tasks. Tap a provider to
+              set it up, test it, then Save Settings. If it ever fails,
+              Rose falls back to Mercury, then Gemini — and tells you.
+              Keys stay encrypted on this PC.
             </div>
           </div>
 
-          {/* Mercury (default) */}
-          <div style={{ display: "flex", justifyContent: "space-between", gap: 10, alignItems: "flex-start" }}>
-            <div>
-              {providerRadio("mercury", "Inception Mercury (default)")}
-              <div style={{ fontSize: 11.5, color: "var(--text-secondary)", marginTop: 2 }}>
-                Uses the Inception key + Mercury model above.
-              </div>
-            </div>
-            {providerTestButton("mercury", draft.inception_api_key, draft.inception_model_id)}
-          </div>
-
-          {/* Gemini text */}
-          <div style={{ display: "flex", justifyContent: "space-between", gap: 10, alignItems: "flex-start" }}>
-            <div style={{ flex: 1 }}>
-              {providerRadio("gemini", "Gemini (text)")}
-              <div style={{ fontSize: 11.5, color: "var(--text-secondary)", margin: "2px 0 6px" }}>
-                Same Gemini API key as voice; this only changes the text model.
-              </div>
-              <input
-                className="field"
-                value={draft.gemini_text_model || "gemini-2.5-flash"}
-                onChange={(e) => setDraft({ ...draft, gemini_text_model: e.target.value })}
-                placeholder="Model (e.g. gemini-2.5-flash)"
-              />
-            </div>
-            {providerTestButton("gemini", draft.api_key, draft.gemini_text_model || "gemini-2.5-flash")}
-          </div>
-
-          {/* OpenAI */}
-          <div style={{ display: "flex", justifyContent: "space-between", gap: 10, alignItems: "flex-start" }}>
-            <div style={{ flex: 1 }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                {providerRadio("openai", "OpenAI")}
-                {envSources.openai_api_key && (
-                  <span className="pill-badge" style={{ fontSize: 10 }}>Loaded from .env</span>
-                )}
-              </div>
-              <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
-                <input
-                  type="password"
-                  className="field"
-                  value={draft.openai_api_key || ""}
-                  onChange={(e) => setDraft({ ...draft, openai_api_key: e.target.value })}
-                  placeholder="sk-... (OPENAI_API_KEY)"
-                />
-                <input
-                  className="field"
-                  value={draft.openai_model || "gpt-5-mini"}
-                  onChange={(e) => setDraft({ ...draft, openai_model: e.target.value })}
-                  placeholder="Model (e.g. gpt-5-mini)"
-                />
-              </div>
-            </div>
-            {providerTestButton("openai", draft.openai_api_key || "", draft.openai_model || "gpt-5-mini")}
-          </div>
-
-          {/* OpenRouter */}
-          <div style={{ display: "flex", justifyContent: "space-between", gap: 10, alignItems: "flex-start" }}>
-            <div style={{ flex: 1 }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                {providerRadio("openrouter", "OpenRouter")}
-                {envSources.openrouter_api_key && (
-                  <span className="pill-badge" style={{ fontSize: 10 }}>Loaded from .env</span>
-                )}
-              </div>
-              <div style={{ fontSize: 11.5, color: "var(--text-secondary)", margin: "2px 0 6px" }}>
-                One key for Claude, GPT, Gemini, DeepSeek and more.
-              </div>
-              <div style={{ display: "flex", gap: 6 }}>
-                <input
-                  type="password"
-                  className="field"
-                  value={draft.openrouter_api_key || ""}
-                  onChange={(e) => setDraft({ ...draft, openrouter_api_key: e.target.value })}
-                  placeholder="sk-or-v1-... (OPENROUTER_API_KEY)"
-                />
-                <select
-                  className="select-field"
-                  value={draft.openrouter_model || "openai/gpt-5-mini"}
-                  onChange={(e) => setDraft({ ...draft, openrouter_model: e.target.value })}
-                >
-                  {openrouterChoices.map((m) => (
-                    <option key={m} value={m}>{m}</option>
-                  ))}
-                </select>
+          {providerCards.map((card) => {
+            const selected = textProvider === card.id;
+            const keyValue = String(draft[card.keyField] || "");
+            const modelValue = String(draft[card.modelField] || card.defaultModel);
+            const ready =
+              Boolean(keyValue.trim()) &&
+              Boolean(modelValue.trim()) &&
+              (card.id !== "cloudflare" ||
+                Boolean((draft.cloudflare_account_id || "").trim()));
+            return (
+              <div
+                key={card.id}
+                style={{
+                  border: `1px solid ${selected ? "var(--border-glow)" : "var(--border-subtle)"}`,
+                  borderRadius: 12,
+                  padding: "10px 12px",
+                  background: selected ? "rgba(56,189,248,0.06)" : "transparent",
+                }}
+              >
                 <button
                   type="button"
-                  className="btn btn-ghost"
-                  disabled={fetchingOpenRouter}
-                  onClick={() => void handleFetchOpenRouter()}
-                  title="Fetch live OpenRouter models"
+                  onClick={() =>
+                    setDraft({ ...draft, non_voice_provider: card.id })
+                  }
+                  style={{
+                    display: "flex", alignItems: "center", gap: 10,
+                    width: "100%", background: "none", border: "none",
+                    padding: 0, cursor: "pointer", textAlign: "left",
+                    color: "var(--text-primary)",
+                  }}
                 >
-                  <RefreshCw size={13} />
+                  <span
+                    style={{
+                      width: 16, height: 16, borderRadius: "50%", flexShrink: 0,
+                      border: `2px solid ${selected ? "var(--accent-cyan)" : "var(--text-muted)"}`,
+                      background: selected ? "var(--accent-cyan)" : "transparent",
+                      boxShadow: selected ? "inset 0 0 0 3px var(--bg-surface)" : "none",
+                    }}
+                  />
+                  <span style={{ flex: 1, minWidth: 0 }}>
+                    <span style={{ fontSize: 13, fontWeight: 700 }}>
+                      {card.label}
+                      {card.badge && (
+                        <span className="pill-badge" style={{ fontSize: 10, marginLeft: 8 }}>
+                          {card.badge}
+                        </span>
+                      )}
+                    </span>
+                    <span
+                      style={{
+                        display: "block", fontSize: 11.5,
+                        color: "var(--text-secondary)", marginTop: 1,
+                        whiteSpace: "nowrap", overflow: "hidden",
+                        textOverflow: "ellipsis",
+                      }}
+                    >
+                      {card.freeShort}
+                    </span>
+                  </span>
+                  <span
+                    className="pill-badge"
+                    style={{
+                      fontSize: 10, flexShrink: 0,
+                      color: ready ? "#6ee7b7" : "var(--text-muted)",
+                    }}
+                  >
+                    {selected ? "● In use" : ready ? "Ready" : "No key yet"}
+                  </span>
                 </button>
-              </div>
-            </div>
-            {providerTestButton("openrouter", draft.openrouter_api_key || "", draft.openrouter_model || "openai/gpt-5-mini")}
-          </div>
 
-          {/* Custom OpenAI-compatible */}
-          <div style={{ display: "flex", justifyContent: "space-between", gap: 10, alignItems: "flex-start" }}>
-            <div style={{ flex: 1 }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                {providerRadio("custom", "Custom (OpenAI-compatible)")}
-                {envSources.custom_provider_api_key && (
-                  <span className="pill-badge" style={{ fontSize: 10 }}>Loaded from .env</span>
+                {selected && (
+                  <div style={{ marginTop: 10, display: "flex", flexDirection: "column", gap: 8 }}>
+                    <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                      {card.freeLong}
+                      {card.keyUrl && (
+                        <>
+                          {" "}
+                          <a href={card.keyUrl} target="_blank" rel="noreferrer">
+                            Get a free key ↗
+                          </a>
+                        </>
+                      )}
+                    </div>
+                    {card.note && (
+                      <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                        {card.note}
+                      </div>
+                    )}
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      <input
+                        type="password"
+                        className="field"
+                        style={{ flex: "1 1 200px" }}
+                        value={keyValue}
+                        onChange={(e) =>
+                          setDraft({ ...draft, [card.keyField]: e.target.value })
+                        }
+                        placeholder={card.keyPlaceholder}
+                      />
+                      <input
+                        className="field"
+                        style={{ flex: "1 1 200px" }}
+                        value={modelValue}
+                        list={`models-${card.id}`}
+                        onChange={(e) =>
+                          setDraft({ ...draft, [card.modelField]: e.target.value })
+                        }
+                        placeholder="Model"
+                      />
+                      <datalist id={`models-${card.id}`}>
+                        {card.suggested.map((m) => (
+                          <option key={m} value={m} />
+                        ))}
+                      </datalist>
+                      {card.id === "openrouter" && (
+                        <button
+                          type="button"
+                          className="btn btn-ghost"
+                          disabled={fetchingOpenRouter}
+                          onClick={() => void handleFetchOpenRouter()}
+                          title="Fetch live OpenRouter models"
+                        >
+                          <RefreshCw size={13} />
+                        </button>
+                      )}
+                    </div>
+                    {card.id === "cloudflare" && (
+                      <div>
+                        <input
+                          className="field"
+                          value={draft.cloudflare_account_id || ""}
+                          onChange={(e) =>
+                            setDraft({ ...draft, cloudflare_account_id: e.target.value })
+                          }
+                          placeholder="Cloudflare Account ID (dash.cloudflare.com → right sidebar)"
+                        />
+                        <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 4 }}>
+                          Workers AI needs your Account ID — Rose builds the
+                          API URL from it. The token needs Workers AI permission.
+                        </div>
+                      </div>
+                    )}
+                    <div style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
+                      {providerTestButton(
+                        card.id,
+                        keyValue,
+                        modelValue,
+                        "",
+                        card.id === "cloudflare"
+                          ? draft.cloudflare_account_id || ""
+                          : ""
+                      )}
+                      <span style={{ fontSize: 11, color: "var(--text-muted)", paddingTop: 6 }}>
+                        Test sends one tiny real request. Tool calling
+                        depends on the model you pick.
+                      </span>
+                    </div>
+                  </div>
                 )}
               </div>
-              <div style={{ fontSize: 11.5, color: "var(--text-secondary)", margin: "2px 0 6px" }}>
-                Any OpenAI-compatible server: Ollama, LM Studio, vLLM, a gateway.
-                Key is optional for local servers.
-              </div>
-              <input
-                className="field"
-                value={draft.custom_provider_base_url || ""}
-                onChange={(e) => setDraft({ ...draft, custom_provider_base_url: e.target.value })}
-                placeholder="Base URL (e.g. http://localhost:11434/v1)"
+            );
+          })}
+
+          {/* Custom provider — its own clean card, three API formats. */}
+          <div
+            style={{
+              border: `1px solid ${textProvider === "custom" ? "var(--border-glow)" : "var(--border-subtle)"}`,
+              borderRadius: 12,
+              padding: "10px 12px",
+              background: textProvider === "custom" ? "rgba(56,189,248,0.06)" : "transparent",
+            }}
+          >
+            <button
+              type="button"
+              onClick={() => setDraft({ ...draft, non_voice_provider: "custom" })}
+              style={{
+                display: "flex", alignItems: "center", gap: 10, width: "100%",
+                background: "none", border: "none", padding: 0,
+                cursor: "pointer", textAlign: "left", color: "var(--text-primary)",
+              }}
+            >
+              <span
+                style={{
+                  width: 16, height: 16, borderRadius: "50%", flexShrink: 0,
+                  border: `2px solid ${textProvider === "custom" ? "var(--accent-cyan)" : "var(--text-muted)"}`,
+                  background: textProvider === "custom" ? "var(--accent-cyan)" : "transparent",
+                  boxShadow: textProvider === "custom" ? "inset 0 0 0 3px var(--bg-surface)" : "none",
+                }}
               />
-              <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
+              <span style={{ flex: 1, minWidth: 0 }}>
+                <span style={{ fontSize: 13, fontWeight: 700 }}>Custom provider</span>
+                <span
+                  style={{
+                    display: "block", fontSize: 11.5, color: "var(--text-secondary)",
+                    marginTop: 1, whiteSpace: "nowrap", overflow: "hidden",
+                    textOverflow: "ellipsis",
+                  }}
+                >
+                  Your own server or gateway — OpenAI, Anthropic or Gemini format
+                </span>
+              </span>
+              <span
+                className="pill-badge"
+                style={{
+                  fontSize: 10, flexShrink: 0,
+                  color:
+                    draft.custom_provider_base_url && draft.custom_provider_model
+                      ? "#6ee7b7"
+                      : "var(--text-muted)",
+                }}
+              >
+                {textProvider === "custom"
+                  ? "● In use"
+                  : draft.custom_provider_base_url && draft.custom_provider_model
+                  ? "Ready"
+                  : "Not set up"}
+              </span>
+            </button>
+
+            {textProvider === "custom" && (
+              <div style={{ marginTop: 10, display: "flex", flexDirection: "column", gap: 8 }}>
+                <div
+                  style={{
+                    display: "flex", gap: 4, padding: 3, borderRadius: 10,
+                    border: "1px solid var(--border-subtle)",
+                    background: "rgba(255,255,255,0.02)", alignSelf: "flex-start",
+                  }}
+                >
+                  {(
+                    [
+                      ["openai", "OpenAI"],
+                      ["anthropic", "Anthropic"],
+                      ["gemini", "Gemini"],
+                    ] as const
+                  ).map(([fmt, label]) => {
+                    const active = (draft.custom_provider_format || "openai") === fmt;
+                    return (
+                      <button
+                        key={fmt}
+                        type="button"
+                        onClick={() =>
+                          setDraft({ ...draft, custom_provider_format: fmt })
+                        }
+                        style={{
+                          border: "none", borderRadius: 8, padding: "5px 12px",
+                          fontSize: 12, fontWeight: 600, cursor: "pointer",
+                          background: active ? "var(--accent-cyan)" : "transparent",
+                          color: active ? "#082f49" : "var(--text-secondary)",
+                        }}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                  {(draft.custom_provider_format || "openai") === "anthropic"
+                    ? "Anthropic format: POST /v1/messages with x-api-key. Example base URL: https://api.anthropic.com"
+                    : (draft.custom_provider_format || "openai") === "gemini"
+                    ? "Gemini format: native :generateContent with x-goog-api-key. Example base URL: https://generativelanguage.googleapis.com"
+                    : "OpenAI format: POST /chat/completions with a Bearer key. Example: http://localhost:11434/v1 (Ollama), LM Studio, vLLM or a gateway."}
+                  {" "}Tool calling is mapped in all three formats — the
+                  model itself must support it.
+                </div>
                 <input
-                  type="password"
                   className="field"
-                  value={draft.custom_provider_api_key || ""}
-                  onChange={(e) => setDraft({ ...draft, custom_provider_api_key: e.target.value })}
-                  placeholder="API key (optional)"
+                  value={draft.custom_provider_base_url || ""}
+                  onChange={(e) =>
+                    setDraft({ ...draft, custom_provider_base_url: e.target.value })
+                  }
+                  placeholder="Base URL"
                 />
-                <input
-                  className="field"
-                  value={draft.custom_provider_model || ""}
-                  onChange={(e) => setDraft({ ...draft, custom_provider_model: e.target.value })}
-                  placeholder="Model (e.g. llama3.1)"
-                />
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  <input
+                    type="password"
+                    className="field"
+                    style={{ flex: "1 1 200px" }}
+                    value={draft.custom_provider_api_key || ""}
+                    onChange={(e) =>
+                      setDraft({ ...draft, custom_provider_api_key: e.target.value })
+                    }
+                    placeholder="API key (optional for local servers)"
+                  />
+                  <input
+                    className="field"
+                    style={{ flex: "1 1 200px" }}
+                    value={draft.custom_provider_model || ""}
+                    onChange={(e) =>
+                      setDraft({ ...draft, custom_provider_model: e.target.value })
+                    }
+                    placeholder="Model name"
+                  />
+                </div>
+                {providerTestButton(
+                  "custom",
+                  draft.custom_provider_api_key || "",
+                  draft.custom_provider_model || "",
+                  draft.custom_provider_base_url || "",
+                  "",
+                  draft.custom_provider_format || "openai"
+                )}
               </div>
-            </div>
-            {providerTestButton(
-              "custom",
-              draft.custom_provider_api_key || "",
-              draft.custom_provider_model || "",
-              draft.custom_provider_base_url || ""
             )}
           </div>
 
-          <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
-            No direct Anthropic option: Claude models work through OpenRouter
-            (or a custom gateway) above. OpenCode CLI / Codex Auth remain
-            available for chat in the provider selector.
+          <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+            OpenCode CLI / Codex Auth are still available for chat in the
+            provider selector.
           </div>
         </div>
 
@@ -945,7 +1352,7 @@ export function SettingsPanel({
                 onChange={(e) => setDraft({ ...draft, judge_model: e.target.value })}
               >
                 <option value="auto">Auto (Best Authed)</option>
-                <option value="openrouter">OpenRouter ({draft.openrouter_model || "openai/gpt-5-mini"})</option>
+                <option value="openrouter">OpenRouter ({draft.openrouter_model || "deepseek/deepseek-chat-v3-0324:free"})</option>
                 <option value="opencode_cli">OpenCode CLI ({providerStatus?.opencode_cli?.installed ? "Ready" : "Off"})</option>
                 <option value="codex_cli">Codex Auth CLI ({providerStatus?.codex_cli?.installed && providerStatus?.codex_cli?.authFound ? "Ready" : "Off"})</option>
                 <option value="opencode">OpenCode Zen ({draft.opencode_model || "gpt-5-codex"})</option>

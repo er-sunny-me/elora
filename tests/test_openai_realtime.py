@@ -15,53 +15,113 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-# websockets may be absent on a bare Linux VM (same stub idea as
-# test_text_providers); the client only needs the name to exist because
-# tests inject a fake connect.
-try:
-    import websockets  # noqa: F401
-except ImportError:
-    _exc = types.ModuleType("websockets.exceptions")
-
-    class _ConnectionClosed(Exception):
-        rcvd = sent = None
-
-    _exc.ConnectionClosed = _ConnectionClosed
-    _ws_mod = types.ModuleType("websockets")
-    _ws_mod.exceptions = _exc
-    sys.modules["websockets"] = _ws_mod
-    sys.modules["websockets.exceptions"] = _exc
+# Windows/desktop deps (mss, pyautogui, websockets, ...) may be absent
+# on a bare Linux VM. Stubs are installed ONLY for this module's run
+# (setUpModule/tearDownModule, same pattern as test_text_providers):
+# leaving them in sys.modules would make unrelated test modules
+# importable and change the whole suite's results.
+PcSettings = None
+OpenAIRealtimePcClient = None
+build_session_update = None
+upsample_pcm16_16k_to_24k = None
+_PREEXISTING_MODULES = set()
+_STUBBED_MODULES = []
 
 
-# Windows/desktop deps may be absent on a bare Linux VM; stub only the
-# missing ones (real installs are never shadowed).
-for _name in ("mss", "psutil", "pyperclip"):
+def _install_missing_stubs():
+    def stub(name, **attrs):
+        module = types.ModuleType(name)
+        for key, value in attrs.items():
+            setattr(module, key, value)
+        sys.modules[name] = module
+        _STUBBED_MODULES.append(name)
+        return module
+
+    for name in ("mss", "psutil", "pyperclip"):
+        try:
+            __import__(name)
+        except ImportError:
+            stub(name)
     try:
-        __import__(_name)
+        import pyautogui  # noqa: F401
     except ImportError:
-        sys.modules[_name] = types.ModuleType(_name)
-try:
-    import pyautogui  # noqa: F401
-except ImportError:
-    _pg = types.ModuleType("pyautogui")
-    _pg.FAILSAFE = True
-    _pg.PAUSE = 0
-    sys.modules["pyautogui"] = _pg
-try:
-    import pynput  # noqa: F401
-except ImportError:
-    _kb = types.ModuleType("pynput.keyboard")
-    _pn = types.ModuleType("pynput")
-    _pn.keyboard = _kb
-    sys.modules["pynput"] = _pn
-    sys.modules["pynput.keyboard"] = _kb
+        stub("pyautogui", FAILSAFE=True, PAUSE=0)
+    try:
+        import pynput  # noqa: F401
+    except ImportError:
+        keyboard = stub("pynput.keyboard")
+        stub("pynput", keyboard=keyboard)
+    try:
+        import websockets  # noqa: F401
+    except ImportError:
+        exc = stub("websockets.exceptions")
 
-from src.voice.gemini_live import PcSettings  # noqa: E402
-from src.voice.openai_realtime import (  # noqa: E402
-    OpenAIRealtimePcClient,
-    build_session_update,
-    upsample_pcm16_16k_to_24k,
-)
+        class ConnectionClosed(Exception):
+            rcvd = sent = None
+
+        exc.ConnectionClosed = ConnectionClosed
+        stub("websockets", exceptions=exc)
+    try:
+        import sounddevice  # noqa: F401
+    except ImportError:
+        sd = stub("sounddevice")
+        sd.query_hostapis = lambda: [{
+            "name": "Windows WASAPI",
+            "default_input_device": 0,
+            "default_output_device": 1,
+        }]
+        sd.query_devices = lambda: []
+
+        class _Stream:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def start(self):
+                pass
+
+            def stop(self):
+                pass
+
+            def close(self):
+                pass
+
+        sd.InputStream = _Stream
+        sd.OutputStream = _Stream
+
+
+def setUpModule():
+    global PcSettings, OpenAIRealtimePcClient
+    global build_session_update, upsample_pcm16_16k_to_24k
+    _PREEXISTING_MODULES.update(sys.modules)
+    _install_missing_stubs()
+    from src.voice.gemini_live import PcSettings as _PcSettings
+    from src.voice.openai_realtime import (
+        OpenAIRealtimePcClient as _Client,
+        build_session_update as _build,
+        upsample_pcm16_16k_to_24k as _upsample,
+    )
+
+    PcSettings = _PcSettings
+    OpenAIRealtimePcClient = _Client
+    build_session_update = _build
+    upsample_pcm16_16k_to_24k = _upsample
+
+
+def tearDownModule():
+    # Remove stubs and any src.* modules first imported for this module,
+    # so the rest of the suite sees the same environment as without us.
+    for name in list(sys.modules):
+        if name not in _PREEXISTING_MODULES and (
+            name in _STUBBED_MODULES or name.startswith("src.")
+        ):
+            sys.modules.pop(name, None)
+    _STUBBED_MODULES.clear()
 
 
 class _FakeWs:

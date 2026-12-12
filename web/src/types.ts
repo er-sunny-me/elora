@@ -95,6 +95,11 @@ export interface TextProviderStatus {
   hasKey: boolean;
   envKey: string;
   keyHint: string;
+  keyUrl?: string;
+  freeLimit?: string;
+  suggestedModels?: string[];
+  format?: string;
+  accountId?: string;
   ready: boolean;
   missing: string;
 }
@@ -112,6 +117,7 @@ export interface ProviderTestResult {
 export interface ProviderModelsStatus {
   judgeModel?: string;
   nonVoiceProvider?: string;
+  voiceProvider?: string;
   textProviders?: TextProviderStatus[];
   opencode_cli?: {
     installed: boolean;
@@ -187,9 +193,20 @@ export interface PcSettings {
   codex_cli_model?: string;
   mercury_reasoning_effort: string;
   gemini_text_model?: string;
+  nvidia_api_key?: string;
+  nvidia_model?: string;
+  cloudflare_api_key?: string;
+  cloudflare_account_id?: string;
+  cloudflare_model?: string;
+  zai_api_key?: string;
+  zai_model?: string;
   custom_provider_base_url?: string;
   custom_provider_api_key?: string;
   custom_provider_model?: string;
+  custom_provider_format?: string;
+  voice_provider?: string;
+  openai_realtime_model?: string;
+  openai_realtime_voice?: string;
   input_device: string;
   output_device: string;
   chrome_profile: string;
@@ -535,6 +552,9 @@ export interface EnvSources {
   openai_api_key?: boolean;
   opencode_api_key?: boolean;
   custom_provider_api_key?: boolean;
+  nvidia_api_key?: boolean;
+  cloudflare_api_key?: boolean;
+  zai_api_key?: boolean;
 }
 
 export interface IntelligenceOverview {

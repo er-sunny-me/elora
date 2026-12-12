@@ -86,6 +86,8 @@ export const api = {
     apiKey?: string;
     model?: string;
     baseUrl?: string;
+    accountId?: string;
+    format?: string;
   }) =>
     requestJson<import("./types").ProviderTestResult>("/api/providers/test", {
       method: "POST",

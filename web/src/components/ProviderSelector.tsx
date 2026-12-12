@@ -252,6 +252,8 @@ export function ProviderSelector({
             value={
               settings.non_voice_provider === "gemini_flash"
                 ? "gemini"
+                : settings.non_voice_provider === "openai"
+                ? "mercury"
                 : settings.non_voice_provider || "mercury"
             }
             onChange={(e) =>
@@ -263,8 +265,10 @@ export function ProviderSelector({
             <option value="codex_cli">Codex ChatGPT Auth ({cxReady ? "Ready" : "Off"})</option>
             <option value="openrouter">OpenRouter ({orReady ? settings.openrouter_model || "Ready" : "No Key"})</option>
             <option value="opencode">OpenCode API ({ocApiReady ? settings.opencode_model || "Ready" : "No Key"})</option>
-            <option value="openai">OpenAI API ({oaReady ? settings.openai_model || "Ready" : "No Key"})</option>
-            <option value="gemini">Gemini text ({settings.gemini_text_model || "gemini-2.5-flash"})</option>
+            <option value="gemini">Google Gemini ({settings.gemini_text_model || "gemini-2.5-flash"})</option>
+            <option value="nvidia">NVIDIA NIM ({settings.nvidia_model || "z-ai/glm-5.3-flash"})</option>
+            <option value="cloudflare">Cloudflare Workers AI ({settings.cloudflare_model || "@cf/meta/llama-3.1-8b-instruct"})</option>
+            <option value="zai">Z.ai ({settings.zai_model || "glm-4.7-flash"})</option>
             <option value="custom">
               Custom ({settings.custom_provider_model || "set base URL + model in Settings"})
             </option>
