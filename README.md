@@ -89,7 +89,7 @@ Everything in this section is what **you** configure by hand. All the explanator
 
 ### Global `rose` command (GUI + CLI, both)
 
-The installer puts a global **`rose`** command on your PATH (Windows: a `rose.cmd` shim in `%LOCALAPPDATA%\Rose\bin`, added to your user PATH — no admin; Linux/macOS: `~/.local/bin/rose`). Open a **new terminal** after installing, then from anywhere:
+Rose puts a global **`rose`** command on your PATH (Windows: a `rose.cmd` shim in `%LOCALAPPDATA%\Rose\bin`, added to your user PATH — no admin; Linux/macOS: `~/.local/bin/rose`). The installer registers it, and Rose also re-registers it automatically on dashboard startup and after every self-update — so if you updated from the dashboard instead of re-running the installer, just update once (or start the dashboard once), then open a **new terminal** (already-open terminals keep the old PATH). From anywhere:
 
 ```bat
 rose            :: GUI / dashboard start (default)

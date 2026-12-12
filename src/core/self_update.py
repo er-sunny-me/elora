@@ -137,7 +137,18 @@ def update(repo: Optional[Path] = None, python_exe: Optional[str] = None) -> Dic
     if not info.get("ok"):
         return info
     if not info["updateAvailable"]:
-        return {**info, "updated": False, "message": "Already on the latest version."}
+        # Even with no code change, heal the global `rose` command:
+        # installs that only ever self-updated never got the shim/PATH
+        # the installer would have created (12 Dec 2026).
+        from src.core.command_shim import ensure_global_command
+
+        command = ensure_global_command(repo=repo, python_exe=python_exe)
+        return {
+            **info,
+            "updated": False,
+            "message": "Already on the latest version. " + command["message"],
+            "globalCommand": command,
+        }
     if info["dirtyFiles"]:
         return {
             **info,
@@ -169,6 +180,12 @@ def update(repo: Optional[Path] = None, python_exe: Optional[str] = None) -> Dic
         deps_updated = pip.returncode == 0
         if not deps_updated:
             deps_error = (pip.stderr or pip.stdout).strip()[-300:]
+    # Register/refresh the global `rose` command on every update —
+    # self-update must not depend on re-running the installer for the
+    # shim + user PATH entry (12 Dec 2026: `rose` not recognized).
+    from src.core.command_shim import ensure_global_command
+
+    command = ensure_global_command(repo=repo, python_exe=python_exe)
     return {
         "ok": True,
         "updated": True,
@@ -179,6 +196,8 @@ def update(repo: Optional[Path] = None, python_exe: Optional[str] = None) -> Dic
         "dependenciesUpdated": deps_updated,
         "dependenciesError": deps_error,
         "restartRequired": True,
+        "globalCommand": command,
+        "message": command["message"],
     }
 
 

@@ -2168,6 +2168,29 @@ class RosePcBackend:
             _self_update.startup_check_async(_on_update_available)
         except Exception:
             pass
+        # Global `rose` command self-heal: shim + user PATH were
+        # installer-only, so self-updated installs never got them and
+        # `rose` was "not recognized" (12 Dec 2026). Idempotent; log
+        # only when something actually changed.
+        def _ensure_rose_command() -> None:
+            try:
+                from src.core.command_shim import ensure_global_command
+
+                result = ensure_global_command()
+                if result.get("changed"):
+                    self._append_log(
+                        "System", result["message"], kind="system"
+                    )
+                elif not result.get("ok"):
+                    self._append_log(
+                        "System", result["message"], kind="system"
+                    )
+            except Exception:
+                pass
+
+        threading.Thread(
+            target=_ensure_rose_command, daemon=True, name="RoseCommandShim"
+        ).start()
         threading.Thread(target=self.rag_index.index_roots, daemon=True, name="RoseRagIndex").start()
         self.telegram_bridge.sync_with_settings()
         # Agent Link: detection shells out to the Tailscale CLI, so it

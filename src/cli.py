@@ -459,12 +459,31 @@ def cmd_status(settings: Any, out: Any = None) -> int:
     except Exception:
         ver, subject = "unknown", ""
     running = _dashboard_running()
+    try:
+        from src.core.command_shim import command_status
+
+        cmd = command_status()
+        if cmd["registered"] and cmd["onPath"]:
+            command_line = f"registered · {cmd['shimPath']}"
+        elif cmd["registered"]:
+            command_line = (
+                f"installed at {cmd['shimPath']} but {cmd['binDir']} "
+                "is not on PATH — open a NEW terminal after adding it"
+            )
+        else:
+            command_line = (
+                "not registered yet — start the dashboard or run "
+                "`rose update` once, then open a NEW terminal"
+            )
+    except Exception:
+        command_line = "unknown"
     out.write(banner(style, "status") + "\n")
     rows = [
         ("Version", f"{ver}" + (f" · {subject}" if subject else "")),
         ("Text brain", f"{label} · {model}"),
         ("Dashboard", f"running · http://127.0.0.1:{DASHBOARD_PORT}" if running else "not running (rose gui se start karo)"),
         ("Agent Link", "on" if getattr(settings, "agent_link_enabled", False) else "off"),
+        ("Command", command_line),
     ]
     for name, value in rows:
         dot = style.mint("●") if (name == "Dashboard" and running) else style.rose("●")
@@ -547,6 +566,9 @@ def cmd_update(check_only: bool = False, out: Any = None) -> int:
         f"  {style.mint('●')} Updated {info.get('fromCommit', '')} → {info.get('toCommit', '')}"
         f" ({len(info.get('commitsApplied', []))} commits).\n"
     )
+    command = info.get("globalCommand") or {}
+    if command.get("message"):
+        out.write(f"  {style.mint('●')} {command['message']}\n")
     if info.get("dependenciesError"):
         out.write(f"  {style.deep('⚠')} Dependencies: {info['dependenciesError']}\n")
     if _dashboard_running():
